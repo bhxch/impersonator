@@ -94,7 +94,7 @@ describe('buildSanitizedConfig', () => {
     };
     const ENDPOINTS = [{
         path: '/glm', default_backend: 'pass', protocol: 'anthropic',
-        stripPathPrefix: true, responseModel: 'requested',
+        stripPathPrefix: true, responseModel: 'requested', maxRetryAfter: 5,
         inboundBearer: 'inbound-bearer-secret-12345', inboundApiKey: 'k',
         mappings: [{ pattern: 'opus', target_backend: 'fixed-key', target_model: 'glm-5.3-flash', regex: /opus/ }],
     }];
@@ -119,6 +119,7 @@ describe('buildSanitizedConfig', () => {
         assert.equal(ep.path, '/glm');
         assert.equal(ep.inboundBearer, 'inbo...2345'); // 前4+后4（既有掩码规则）
         assert.equal(ep.inboundApiKey, 'k...'); // 短值
+        assert.equal(ep.maxRetryAfter, 5); // 端点级 maxRetryAfter 进白名单
         assert.deepEqual(ep.mappings, [{ pattern: 'opus', target_backend: 'fixed-key', target_model: 'glm-5.3-flash' }]);
     });
 });
@@ -167,5 +168,16 @@ describe('resolvePlayground', () => {
     it('模型名为空时按空处理（与代理行为一致：不命中映射）', () => {
         const r = admin.resolvePlayground(BACKENDS, ENDPOINTS, '/glm', '');
         assert.equal(r.matched, false);
+    });
+
+    it('映射 target_backend 指向不存在后端：backendExists=false 不抛异常', () => {
+        const localEndpoints = [{
+            path: '/ghost', default_backend: 'glm-b', protocol: 'openai',
+            mappings: [{ pattern: 'opus', target_backend: 'no-such-backend', regex: /opus/ }],
+        }];
+        const r = admin.resolvePlayground(BACKENDS, localEndpoints, '/ghost', 'claude-opus-4');
+        assert.equal(r.backendExists, false);
+        assert.equal(r.backendTarget, null);
+        assert.equal(r.targetBackendId, 'no-such-backend');
     });
 });

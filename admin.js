@@ -88,6 +88,7 @@ function buildSanitizedConfig(BACKENDS, ENDPOINTS) {
             protocol: ep.protocol || 'openai',
             stripPathPrefix: !!ep.stripPathPrefix,
             responseModel: ep.responseModel || 'upstream',
+            maxRetryAfter: ep.maxRetryAfter ?? null,
             default_backend: ep.default_backend || null,
             inboundBearer: maskTokenForDisplay(ep.inboundBearer),
             inboundApiKey: maskTokenForDisplay(ep.inboundApiKey),
