@@ -1,1 +1,491 @@
-<!DOCTYPE html><html><body>placeholder</body></html>
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Impersonator 配置查看</title>
+<style>
+:root {
+    --bg: #f5f6f8;
+    --fg: #1f2328;
+    --muted: #57606a;
+    --border: #d8dee4;
+    --card-bg: #ffffff;
+    --badge-bg: #e7ebf0;
+    --badge-fg: #24292f;
+    --accent-bg: #ddf4ff;
+    --accent-fg: #0969da;
+    --ok-bg: #dafbe1;
+    --ok-fg: #1a7f37;
+    --warn-bg: #fff8c5;
+    --warn-fg: #9a6700;
+    --danger-fg: #cf222e;
+}
+@media (prefers-color-scheme: dark) {
+    :root {
+        --bg: #0d1117;
+        --fg: #e6edf3;
+        --muted: #8b949e;
+        --border: #30363d;
+        --card-bg: #161b22;
+        --badge-bg: #21262d;
+        --badge-fg: #c9d1d9;
+        --accent-bg: #12233b;
+        --accent-fg: #58a6ff;
+        --ok-bg: #12261a;
+        --ok-fg: #3fb950;
+        --warn-bg: #2a2117;
+        --warn-fg: #d29922;
+        --danger-fg: #f85149;
+    }
+}
+* { box-sizing: border-box; }
+body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    line-height: 1.6;
+}
+.mono, code {
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+}
+.container { max-width: 1100px; margin: 0 auto; padding: 24px 16px 56px; }
+header { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+h1 { font-size: 18px; margin: 0; font-weight: 600; }
+h2 { font-size: 14px; margin: 30px 0 10px; color: var(--muted); font-weight: 600; letter-spacing: 0.08em; }
+.hidden { display: none !important; }
+.muted { color: var(--muted); }
+.card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+.badge {
+    display: inline-block; padding: 1px 9px; border-radius: 999px;
+    font-size: 12px; background: var(--badge-bg); color: var(--badge-fg); white-space: nowrap;
+}
+.badge-ok { background: var(--ok-bg); color: var(--ok-fg); }
+.badge-warn { background: var(--warn-bg); color: var(--warn-fg); }
+.badge-accent { background: var(--accent-bg); color: var(--accent-fg); }
+.error-line, .warn-line { color: var(--danger-fg); font-size: 13px; margin: 10px 0 0; }
+.table-card { padding: 6px 10px; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 7px 12px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+th { color: var(--muted); font-weight: 500; font-size: 12px; }
+tbody tr:last-child td { border-bottom: none; }
+.empty-note { color: var(--muted); font-size: 13px; margin: 8px 2px; }
+/* 口令卡片 */
+.auth-card { max-width: 380px; margin: 14vh auto 0; padding: 24px; }
+.auth-card h2 { margin: 0 0 6px; font-size: 16px; color: var(--fg); letter-spacing: normal; }
+.auth-hint { margin: 0 0 14px; color: var(--muted); font-size: 13px; }
+.auth-card form { display: flex; gap: 8px; }
+input, select {
+    background: var(--bg); color: var(--fg);
+    border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 10px; font-size: 14px; font-family: inherit;
+}
+input:focus, select:focus { outline: 2px solid var(--accent-fg); outline-offset: -1px; }
+button {
+    background: var(--accent-bg); color: var(--accent-fg);
+    border: 1px solid transparent; border-radius: 8px;
+    padding: 8px 16px; font-size: 14px; cursor: pointer; font-family: inherit;
+}
+button:disabled { opacity: 0.6; cursor: default; }
+/* 端点卡片 */
+.endpoint-card { margin-bottom: 14px; }
+.endpoint-path { margin: 0 0 10px; font-size: 17px; font-weight: 600; }
+.badge-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.inbound-row {
+    display: flex; flex-wrap: wrap; gap: 6px 18px;
+    background: var(--bg); border-radius: 8px;
+    padding: 8px 10px; margin-bottom: 12px; font-size: 13px;
+}
+.inbound-item { display: inline-flex; gap: 6px; align-items: baseline; }
+.inbound-label { color: var(--muted); font-size: 12px; }
+.mappings-wrap { border-top: 1px dashed var(--border); padding-top: 10px; }
+.mappings-title { margin: 0 0 4px; font-size: 12px; color: var(--muted); }
+/* Playground */
+.playground-form { display: flex; flex-wrap: wrap; gap: 8px; }
+.playground-form select { min-width: 220px; }
+.playground-form input[type="text"] { flex: 1 1 200px; }
+.pg-result { border-top: 1px dashed var(--border); margin-top: 14px; padding-top: 12px; }
+.pg-badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 10px; }
+.pg-pattern { font-size: 12px; color: var(--muted); }
+.pg-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; margin: 8px 0; }
+.pg-label { color: var(--muted); font-size: 12px; min-width: 72px; }
+.final-model { font-size: 20px; font-weight: 700; word-break: break-all; white-space: normal; }
+</style>
+</head>
+<body>
+<div class="container">
+    <header>
+        <h1>Impersonator 配置查看</h1>
+        <span class="badge badge-accent">只读</span>
+    </header>
+
+    <p id="global-error" class="error-line hidden"></p>
+
+    <div id="auth-card" class="card auth-card hidden">
+        <h2>需要访问口令</h2>
+        <p class="auth-hint">该管理页面已启用口令保护，请输入口令继续。</p>
+        <form id="login-form">
+            <input type="password" id="password-input" placeholder="访问口令" autocomplete="current-password" aria-label="访问口令">
+            <button type="submit" id="login-btn">登录</button>
+        </form>
+        <p id="login-error" class="error-line hidden"></p>
+    </div>
+
+    <div id="page-content" class="hidden">
+        <h2>后端</h2>
+        <div class="card table-card">
+            <div class="table-wrap">
+                <table id="backends-table">
+                    <thead>
+                        <tr><th>ID</th><th>Target</th><th>协议</th><th>apiKey</th><th>maxRetryAfter</th></tr>
+                    </thead>
+                    <tbody id="backends-tbody"></tbody>
+                </table>
+            </div>
+            <p id="backends-empty" class="empty-note hidden">无后端配置</p>
+        </div>
+
+        <h2>端点</h2>
+        <div id="endpoints-list"></div>
+        <p id="endpoints-empty" class="empty-note hidden">无端点配置</p>
+
+        <h2>Playground</h2>
+        <div class="card">
+            <div class="playground-form">
+                <select id="pg-endpoint" aria-label="选择端点"></select>
+                <input type="text" id="pg-model" placeholder="模型名，如 claude-opus-4-1" aria-label="模型名">
+                <button type="button" id="pg-resolve">解析</button>
+            </div>
+            <p id="pg-error" class="error-line hidden"></p>
+            <div id="pg-result" class="pg-result hidden">
+                <div class="pg-badges">
+                    <span id="pg-match-badge" class="badge"></span>
+                    <span id="pg-pattern" class="mono pg-pattern hidden"></span>
+                    <span id="pg-proto-badge" class="badge"></span>
+                </div>
+                <div class="pg-row">
+                    <span class="pg-label">最终模型名</span>
+                    <span id="pg-final-model" class="mono final-model"></span>
+                </div>
+                <div class="pg-row">
+                    <span class="pg-label">目标后端</span>
+                    <span id="pg-backend"></span>
+                </div>
+                <p id="pg-backend-warn" class="warn-line hidden">后端未配置（检查映射或 default_backend）</p>
+            </div>
+        </div>
+    </div>
+</div>
+<script>
+(function () {
+    'use strict';
+
+    // XSS 防护：所有 API 返回的动态字符串一律经 textContent 注入，
+    // 全文不使用 innerHTML（pattern 为用户可配正则，target/model 均外部可控）
+    function el(tag, cls, text) {
+        var node = document.createElement(tag);
+        if (cls) node.className = cls;
+        if (text !== null && text !== undefined) node.textContent = String(text);
+        return node;
+    }
+
+    function badge(text, extraCls) {
+        return el('span', extraCls ? 'badge ' + extraCls : 'badge', text);
+    }
+
+    function show(node) { node.classList.remove('hidden'); }
+    function hide(node) { node.classList.add('hidden'); }
+    function isNull(v) { return v === null || v === undefined; }
+
+    function setError(node, prefix, data) {
+        node.textContent = data && data.error ? prefix + '：' + data.error : prefix;
+        show(node);
+    }
+
+    async function fetchJSON(url, options) {
+        var resp;
+        try {
+            resp = await fetch(url, options); // 同源请求，浏览器自动携带 /_admin 作用域 Cookie
+        } catch (e) {
+            throw new Error('网络请求失败，请检查服务是否可达');
+        }
+        var data = null;
+        try { data = await resp.json(); } catch (e) { data = null; }
+        return { status: resp.status, data: data };
+    }
+
+    var authCard = document.getElementById('auth-card');
+    var loginForm = document.getElementById('login-form');
+    var passwordInput = document.getElementById('password-input');
+    var loginBtn = document.getElementById('login-btn');
+    var loginError = document.getElementById('login-error');
+    var pageContent = document.getElementById('page-content');
+    var globalError = document.getElementById('global-error');
+
+    var backendsTable = document.getElementById('backends-table');
+    var backendsTbody = document.getElementById('backends-tbody');
+    var backendsEmpty = document.getElementById('backends-empty');
+    var endpointsList = document.getElementById('endpoints-list');
+    var endpointsEmpty = document.getElementById('endpoints-empty');
+
+    var pgEndpoint = document.getElementById('pg-endpoint');
+    var pgModel = document.getElementById('pg-model');
+    var pgBtn = document.getElementById('pg-resolve');
+    var pgError = document.getElementById('pg-error');
+    var pgResult = document.getElementById('pg-result');
+    var pgMatchBadge = document.getElementById('pg-match-badge');
+    var pgPattern = document.getElementById('pg-pattern');
+    var pgProtoBadge = document.getElementById('pg-proto-badge');
+    var pgFinalModel = document.getElementById('pg-final-model');
+    var pgBackend = document.getElementById('pg-backend');
+    var pgBackendWarn = document.getElementById('pg-backend-warn');
+
+    // --- 区块 1：后端表格 ---
+    function renderBackends(backends) {
+        backendsTbody.textContent = '';
+        var ids = Object.keys(backends || {});
+        if (ids.length === 0) {
+            backendsTable.classList.add('hidden');
+            show(backendsEmpty);
+            return;
+        }
+        backendsTable.classList.remove('hidden');
+        hide(backendsEmpty);
+        ids.forEach(function (id) {
+            var b = backends[id] || {};
+            var tr = document.createElement('tr');
+            tr.appendChild(el('td', 'mono', id));
+            tr.appendChild(el('td', 'mono', b.target));
+            tr.appendChild(el('td', '', b.protocol));
+            var apiTd = document.createElement('td');
+            if (isNull(b.apiKey)) {
+                apiTd.appendChild(badge('透传模式', 'badge-warn'));
+            } else {
+                apiTd.appendChild(el('code', 'mono', b.apiKey));
+            }
+            tr.appendChild(apiTd);
+            tr.appendChild(el('td', 'mono', isNull(b.maxRetryAfter) ? '-' : String(b.maxRetryAfter)));
+            backendsTbody.appendChild(tr);
+        });
+    }
+
+    // --- 区块 2：端点卡片 ---
+    function inboundItem(label, masked) {
+        var item = el('span', 'inbound-item');
+        item.appendChild(el('span', 'inbound-label', label));
+        if (isNull(masked)) {
+            item.appendChild(el('span', 'muted', '未配置'));
+        } else {
+            item.appendChild(el('code', 'mono', masked));
+        }
+        return item;
+    }
+
+    function buildMappings(mappings) {
+        var wrap = el('div', 'mappings-wrap');
+        wrap.appendChild(el('p', 'mappings-title', '模型映射（mappings）'));
+        if (!mappings || mappings.length === 0) {
+            wrap.appendChild(el('p', 'empty-note', '无映射规则'));
+            return wrap;
+        }
+        var tableWrap = el('div', 'table-wrap');
+        var table = el('table', 'mappings-table');
+        var thead = document.createElement('thead');
+        var headRow = document.createElement('tr');
+        ['pattern', '→ target_backend', '→ target_model'].forEach(function (h) {
+            headRow.appendChild(el('th', '', h));
+        });
+        thead.appendChild(headRow);
+        table.appendChild(thead);
+        var tbody = document.createElement('tbody');
+        mappings.forEach(function (m) {
+            var tr = document.createElement('tr');
+            tr.appendChild(el('td', 'mono', m.pattern));
+            tr.appendChild(el('td', 'mono', isNull(m.target_backend) ? '-' : m.target_backend));
+            var modelTd = document.createElement('td');
+            if (isNull(m.target_model)) {
+                modelTd.appendChild(el('span', 'muted', '保留原名'));
+            } else {
+                modelTd.appendChild(el('code', 'mono', m.target_model));
+            }
+            tr.appendChild(modelTd);
+            tbody.appendChild(tr);
+        });
+        table.appendChild(tbody);
+        tableWrap.appendChild(table);
+        wrap.appendChild(tableWrap);
+        return wrap;
+    }
+
+    function renderEndpoints(endpoints) {
+        endpointsList.textContent = '';
+        var list = endpoints || [];
+        if (list.length === 0) {
+            show(endpointsEmpty);
+            return;
+        }
+        hide(endpointsEmpty);
+        list.forEach(function (ep) {
+            var card = el('div', 'card endpoint-card');
+            card.appendChild(el('h3', 'endpoint-path mono', ep.path));
+
+            var badges = el('div', 'badge-row');
+            badges.appendChild(badge('protocol: ' + (ep.protocol || 'openai'), 'badge-accent'));
+            badges.appendChild(badge('responseModel: ' + (ep.responseModel || 'upstream')));
+            if (ep.stripPathPrefix) badges.appendChild(badge('剥离前缀'));
+            if (!isNull(ep.default_backend)) badges.appendChild(badge('default_backend: ' + ep.default_backend));
+            if (!isNull(ep.maxRetryAfter)) badges.appendChild(badge('maxRetryAfter: ' + ep.maxRetryAfter));
+            card.appendChild(badges);
+
+            var inbound = el('div', 'inbound-row');
+            inbound.appendChild(inboundItem('inboundBearer', ep.inboundBearer));
+            inbound.appendChild(inboundItem('inboundApiKey', ep.inboundApiKey));
+            card.appendChild(inbound);
+
+            card.appendChild(buildMappings(ep.mappings));
+            endpointsList.appendChild(card);
+        });
+    }
+
+    // --- 区块 3：Playground ---
+    function fillEndpointSelect(endpoints) {
+        pgEndpoint.textContent = '';
+        (endpoints || []).forEach(function (ep) {
+            var opt = document.createElement('option');
+            opt.value = ep.path;
+            opt.textContent = ep.path + '（' + (ep.protocol || 'openai') + '）';
+            pgEndpoint.appendChild(opt);
+        });
+    }
+
+    function renderResolve(r) {
+        pgMatchBadge.textContent = r.matched ? '映射命中' : '默认后端兜底';
+        pgMatchBadge.className = r.matched ? 'badge badge-ok' : 'badge badge-warn';
+        if (r.matched && !isNull(r.pattern)) {
+            pgPattern.textContent = 'pattern: ' + r.pattern;
+            show(pgPattern);
+        } else {
+            hide(pgPattern);
+        }
+
+        pgFinalModel.textContent = r.finalModel ? r.finalModel : '（空）';
+
+        pgBackend.textContent = '';
+        if (!isNull(r.targetBackendId)) {
+            pgBackend.appendChild(el('code', 'mono', r.targetBackendId));
+            if (!isNull(r.backendTarget)) {
+                pgBackend.appendChild(el('span', 'muted', ' → ' + r.backendTarget));
+            }
+        } else {
+            pgBackend.appendChild(el('span', 'muted', '（无目标后端：映射与 default_backend 均未指定）'));
+        }
+        if (r.backendExists === false) show(pgBackendWarn); else hide(pgBackendWarn);
+
+        pgProtoBadge.textContent = r.protocolConversion ? 'Anthropic → OpenAI 协议转换' : '直连透传';
+        pgProtoBadge.className = r.protocolConversion ? 'badge badge-accent' : 'badge';
+
+        show(pgResult);
+    }
+
+    async function doResolve() {
+        hide(pgError);
+        hide(pgResult);
+        pgBtn.disabled = true;
+        try {
+            var res = await fetchJSON('/_admin/api/resolve', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ endpointPath: pgEndpoint.value, model: pgModel.value }),
+            });
+            if (res.status === 400) { setError(pgError, '入参错误', res.data); return; }
+            if (res.status === 404) { setError(pgError, '端点不存在', res.data); return; }
+            if (res.status !== 200 || !res.data || res.data.error) {
+                setError(pgError, '解析失败（HTTP ' + res.status + '）', res.data);
+                return;
+            }
+            renderResolve(res.data);
+        } catch (e) {
+            pgError.textContent = e.message;
+            show(pgError);
+        } finally {
+            pgBtn.disabled = false;
+        }
+    }
+
+    // --- 鉴权与加载 ---
+    async function loadConfig() {
+        hide(globalError);
+        var res;
+        try {
+            res = await fetchJSON('/_admin/api/config');
+        } catch (e) {
+            globalError.textContent = e.message;
+            show(globalError);
+            return;
+        }
+        if (res.status === 200 && res.data) {
+            hide(authCard);
+            show(pageContent);
+            renderBackends(res.data.backends);
+            renderEndpoints(res.data.endpoints);
+            fillEndpointSelect(res.data.endpoints);
+            hide(pgResult);
+            hide(pgError);
+            return;
+        }
+        if (res.status === 401) {
+            hide(pageContent);
+            show(authCard);
+            passwordInput.focus();
+            return;
+        }
+        if (res.status === 200) {
+            globalError.textContent = '配置响应格式错误';
+            show(globalError);
+            return;
+        }
+        setError(globalError, '加载配置失败（HTTP ' + res.status + '）', res.data);
+    }
+
+    loginForm.addEventListener('submit', async function (ev) {
+        ev.preventDefault();
+        hide(loginError);
+        loginBtn.disabled = true;
+        loginBtn.textContent = '登录中…';
+        try {
+            var res = await fetchJSON('/_admin/api/login', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ password: passwordInput.value }),
+            });
+            if (res.status === 200) {
+                passwordInput.value = '';
+                await loadConfig();
+            } else if (res.status === 401) {
+                loginError.textContent = '口令错误';
+                show(loginError);
+            } else {
+                setError(loginError, '登录失败（HTTP ' + res.status + '）', res.data);
+            }
+        } catch (e) {
+            loginError.textContent = e.message;
+            show(loginError);
+        } finally {
+            loginBtn.disabled = false;
+            loginBtn.textContent = '登录';
+        }
+    });
+
+    pgBtn.addEventListener('click', function () { doResolve(); });
+    pgModel.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter') doResolve();
+    });
+
+    loadConfig();
+})();
+</script>
+</body>
+</html>
