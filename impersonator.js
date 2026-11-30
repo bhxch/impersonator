@@ -3,6 +3,9 @@
 
 const http = require('http');
 const https = require('https');
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const converter = require('./converter');
 const admin = require('./admin');
 
@@ -13,6 +16,9 @@ const MAX_BODY_SIZE = 10 * 1024 * 1024; // 10MB
 const LOG_MODEL_MAPPING = process.env.LOG_MODEL_MAPPING !== 'false';
 const LOG_PROTOCOL_CONVERT = process.env.LOG_PROTOCOL_CONVERT !== 'false';
 const LOG_RATE_LIMIT = process.env.LOG_RATE_LIMIT !== 'false';
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
+const ADMIN_COOKIE = 'admin_session';
+const ADMIN_HTML = fs.readFileSync(path.join(__dirname, 'admin.html'), 'utf8');
 let BACKENDS = {};
 let ENDPOINTS = [];
 
@@ -90,6 +96,71 @@ async function readBody(req) {
     });
 }
 
+// --- 1.5 管理路由（/_admin） ---
+function parseCookies(req) {
+    const out = {};
+    (req.headers.cookie || '').split(';').forEach(p => {
+        const i = p.indexOf('=');
+        if (i > 0) out[p.slice(0, i).trim()] = p.slice(i + 1).trim();
+    });
+    return out;
+}
+
+function checkAdminAuth(req) {
+    if (!ADMIN_PASSWORD) return true; // 未配置口令：内网开放模式
+    return admin.verifySession(parseCookies(req)[ADMIN_COOKIE], ADMIN_PASSWORD);
+}
+
+function json(res, code, obj) {
+    res.writeHead(code, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(obj));
+}
+
+async function handleAdminRequest(req, res, pathname) {
+    try {
+        // 页面本体：总是返回，401 由页面 JS 处理
+        if (req.method === 'GET' && (pathname === '/_admin' || pathname === '/_admin/')) {
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+            res.end(ADMIN_HTML);
+            return;
+        }
+
+        if (pathname === '/_admin/api/login' && req.method === 'POST') {
+            if (!ADMIN_PASSWORD) return json(res, 200, { ok: true, openMode: true });
+            const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+            const a = crypto.createHash('sha256').update(typeof body.password === 'string' ? body.password : '').digest();
+            const b = crypto.createHash('sha256').update(ADMIN_PASSWORD).digest();
+            if (!crypto.timingSafeEqual(a, b)) return json(res, 401, { error: 'Wrong password' });
+            const token = admin.issueSession(ADMIN_PASSWORD, 7 * 24 * 3600);
+            res.writeHead(200, {
+                'Content-Type': 'application/json',
+                'Set-Cookie': `${ADMIN_COOKIE}=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${7 * 24 * 3600}`
+            });
+            res.end(JSON.stringify({ ok: true }));
+            return;
+        }
+
+        if (!checkAdminAuth(req)) return json(res, 401, { error: 'Unauthorized' });
+
+        if (pathname === '/_admin/api/config' && req.method === 'GET') {
+            return json(res, 200, admin.buildSanitizedConfig(BACKENDS, ENDPOINTS));
+        }
+        if (pathname === '/_admin/api/resolve' && req.method === 'POST') {
+            const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+            if (typeof body.endpointPath !== 'string' || typeof body.model !== 'string') {
+                return json(res, 400, { error: 'endpointPath 与 model 为必填字符串' });
+            }
+            const result = admin.resolvePlayground(BACKENDS, ENDPOINTS, body.endpointPath, body.model);
+            if (result.error === 'ENDPOINT_NOT_FOUND') return json(res, 404, result);
+            return json(res, 200, result);
+        }
+        return json(res, 404, { error: 'Not found' });
+    } catch (e) {
+        console.error(`[${new Date().toISOString()}] 管理接口异常: ${e.message}`);
+        if (!res.headersSent) json(res, 500, { error: 'Internal error' });
+    }
+}
+
 // --- 2. 核心服务逻辑 ---
 const maskToken = (t) => {
     if (!t) return '无';
@@ -104,6 +175,12 @@ const server = http.createServer(async (req, res) => {
     const logPrefix = `[${new Date().toISOString()}] [${req.socket.remoteAddress}]`;
     const url = new URL(req.url, `http://${req.headers.host}`);
     const pathname = url.pathname;
+
+    // [0] 管理页面分支：/_admin 前缀走只读配置页，不进入代理流程
+    if (pathname === '/_admin' || pathname.startsWith('/_admin/')) {
+        await handleAdminRequest(req, res, pathname);
+        return;
+    }
 
     // [A] 构建出口 Header 并保留原始大小写与顺序
     const hopByHop = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'host'];
