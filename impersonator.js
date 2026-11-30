@@ -18,7 +18,12 @@ const LOG_PROTOCOL_CONVERT = process.env.LOG_PROTOCOL_CONVERT !== 'false';
 const LOG_RATE_LIMIT = process.env.LOG_RATE_LIMIT !== 'false';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 const ADMIN_COOKIE = 'admin_session';
-const ADMIN_HTML = fs.readFileSync(path.join(__dirname, 'admin.html'), 'utf8');
+let ADMIN_HTML = null;
+try {
+    ADMIN_HTML = fs.readFileSync(path.join(__dirname, 'admin.html'), 'utf8');
+} catch (e) {
+    console.error(`[${new Date().toISOString()}] admin.html 读取失败，管理页面不可用（代理功能不受影响）: ${e.message}`);
+}
 let BACKENDS = {};
 let ENDPOINTS = [];
 
@@ -36,6 +41,9 @@ Object.keys(BACKENDS).forEach(id => {
 });
 ENDPOINTS.forEach(ep => {
     ep.protocol = ep.protocol || 'openai';
+    if (ep.path === '/_admin' || ep.path.startsWith('/_admin/')) {
+        console.warn(`[${new Date().toISOString()}] 端点 [${ep.path}] 与管理页面路径冲突，该端点将被管理分支遮蔽`);
+    }
 });
 
 // responseModel 合法取值：upstream=透传上游返回的模型名(默认) / requested=改写为客户端请求名
@@ -111,7 +119,7 @@ function checkAdminAuth(req) {
     return admin.verifySession(parseCookies(req)[ADMIN_COOKIE], ADMIN_PASSWORD);
 }
 
-function json(res, code, obj) {
+function adminJson(res, code, obj) {
     res.writeHead(code, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(obj));
 }
@@ -120,44 +128,52 @@ async function handleAdminRequest(req, res, pathname) {
     try {
         // 页面本体：总是返回，401 由页面 JS 处理
         if (req.method === 'GET' && (pathname === '/_admin' || pathname === '/_admin/')) {
+            if (ADMIN_HTML == null) return adminJson(res, 500, { error: 'admin.html missing' });
             res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
             res.end(ADMIN_HTML);
             return;
         }
 
         if (pathname === '/_admin/api/login' && req.method === 'POST') {
-            if (!ADMIN_PASSWORD) return json(res, 200, { ok: true, openMode: true });
+            if (!ADMIN_PASSWORD) return adminJson(res, 200, { ok: true, openMode: true });
             const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
             const a = crypto.createHash('sha256').update(typeof body.password === 'string' ? body.password : '').digest();
             const b = crypto.createHash('sha256').update(ADMIN_PASSWORD).digest();
-            if (!crypto.timingSafeEqual(a, b)) return json(res, 401, { error: 'Wrong password' });
+            if (!crypto.timingSafeEqual(a, b)) return adminJson(res, 401, { error: 'Wrong password' });
             const token = admin.issueSession(ADMIN_PASSWORD, 7 * 24 * 3600);
             res.writeHead(200, {
                 'Content-Type': 'application/json',
-                'Set-Cookie': `${ADMIN_COOKIE}=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${7 * 24 * 3600}`
+                'Set-Cookie': `${ADMIN_COOKIE}=${token}; HttpOnly; Path=/_admin; SameSite=Lax; Max-Age=${7 * 24 * 3600}`
             });
             res.end(JSON.stringify({ ok: true }));
             return;
         }
 
-        if (!checkAdminAuth(req)) return json(res, 401, { error: 'Unauthorized' });
+        if (!checkAdminAuth(req)) return adminJson(res, 401, { error: 'Unauthorized' });
 
         if (pathname === '/_admin/api/config' && req.method === 'GET') {
-            return json(res, 200, admin.buildSanitizedConfig(BACKENDS, ENDPOINTS));
+            return adminJson(res, 200, admin.buildSanitizedConfig(BACKENDS, ENDPOINTS));
         }
         if (pathname === '/_admin/api/resolve' && req.method === 'POST') {
             const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
             if (typeof body.endpointPath !== 'string' || typeof body.model !== 'string') {
-                return json(res, 400, { error: 'endpointPath 与 model 为必填字符串' });
+                return adminJson(res, 400, { error: 'endpointPath 与 model 为必填字符串' });
             }
             const result = admin.resolvePlayground(BACKENDS, ENDPOINTS, body.endpointPath, body.model);
-            if (result.error === 'ENDPOINT_NOT_FOUND') return json(res, 404, result);
-            return json(res, 200, result);
+            if (result.error === 'ENDPOINT_NOT_FOUND') return adminJson(res, 404, result);
+            return adminJson(res, 200, result);
         }
-        return json(res, 404, { error: 'Not found' });
+        return adminJson(res, 404, { error: 'Not found' });
     } catch (e) {
         console.error(`[${new Date().toISOString()}] 管理接口异常: ${e.message}`);
-        if (!res.headersSent) json(res, 500, { error: 'Internal error' });
+        if (res.headersSent) return;
+        if (e.message === 'Payload too large') {
+            return adminJson(res, 413, { error: 'Payload too large' });
+        }
+        if (e instanceof SyntaxError) {
+            return adminJson(res, 400, { error: 'Invalid JSON body' });
+        }
+        adminJson(res, 500, { error: 'Internal error' });
     }
 }
 
