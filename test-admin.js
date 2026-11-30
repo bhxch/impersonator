@@ -68,4 +68,104 @@ describe('JWT session', () => {
         assert.equal(admin.verifySession('abc', PASSWORD), false);
         assert.equal(admin.verifySession('a.b.c', PASSWORD), false);
     });
+
+    it('四段 token 校验失败（回归锁定：先检查段数）', () => {
+        const token = admin.issueSession(PASSWORD);
+        assert.equal(admin.verifySession(token + '.EXTRA', PASSWORD), false);
+    });
+
+    it('篡改签名段校验失败', () => {
+        const token = admin.issueSession(PASSWORD);
+        const [h, p, s] = token.split('.');
+        const forgedSig = s.slice(0, -1) + (s.endsWith('A') ? 'B' : 'A');
+        assert.equal(admin.verifySession(`${h}.${p}.${forgedSig}`, PASSWORD), false);
+    });
+
+    it('ttlSec=0 签发的 token 立即校验失败（exp==now 严格大于语义）', () => {
+        const token = admin.issueSession(PASSWORD, 0);
+        assert.equal(admin.verifySession(token, PASSWORD), false);
+    });
+});
+
+describe('buildSanitizedConfig', () => {
+    const BACKENDS = {
+        'fixed-key': { target: 'https://api.example.com/v1', apiKey: 'sk-backend-secret-9999', protocol: 'openai', maxRetryAfter: 1, _hostname: 'api.example.com' },
+        'pass': { target: 'https://openrouter.ai/api/v1', protocol: 'openai' },
+    };
+    const ENDPOINTS = [{
+        path: '/glm', default_backend: 'pass', protocol: 'anthropic',
+        stripPathPrefix: true, responseModel: 'requested',
+        inboundBearer: 'inbound-bearer-secret-12345', inboundApiKey: 'k',
+        mappings: [{ pattern: 'opus', target_backend: 'fixed-key', target_model: 'glm-5.3-flash', regex: /opus/ }],
+    }];
+
+    it('三类 token 全部掩码，完整值不出现', () => {
+        const out = JSON.stringify(admin.buildSanitizedConfig(BACKENDS, ENDPOINTS));
+        assert.ok(!out.includes('sk-backend-secret-9999'));
+        assert.ok(!out.includes('inbound-bearer-secret-12345'));
+        assert.ok(!out.includes('"k"'));
+    });
+
+    it('后端字段白名单输出，内部字段（_hostname 等）不外泄', () => {
+        const b = admin.buildSanitizedConfig(BACKENDS, ENDPOINTS).backends['fixed-key'];
+        assert.deepEqual(Object.keys(b).sort(), ['apiKey', 'maxRetryAfter', 'protocol', 'target']);
+        assert.equal(b.apiKey, 'sk-b...9999');
+        assert.equal(b.maxRetryAfter, 1);
+        assert.equal(admin.buildSanitizedConfig(BACKENDS, ENDPOINTS).backends['pass'].apiKey, null); // 透传模式
+    });
+
+    it('端点字段与 mappings 明文展示（pattern 非敏感）', () => {
+        const ep = admin.buildSanitizedConfig(BACKENDS, ENDPOINTS).endpoints[0];
+        assert.equal(ep.path, '/glm');
+        assert.equal(ep.inboundBearer, 'inbo...2345'); // 前4+后4（既有掩码规则）
+        assert.equal(ep.inboundApiKey, 'k...'); // 短值
+        assert.deepEqual(ep.mappings, [{ pattern: 'opus', target_backend: 'fixed-key', target_model: 'glm-5.3-flash' }]);
+    });
+});
+
+describe('resolvePlayground', () => {
+    const BACKENDS = {
+        'glm-b': { target: 'https://newapi.example.com', protocol: 'openai' },
+        'ds-b': { target: 'https://ds.example.com/v1', protocol: 'anthropic' },
+    };
+    const ENDPOINTS = [
+        { path: '/glm', default_backend: 'glm-b', protocol: 'anthropic',
+          mappings: [{ pattern: 'opus|sonnet', target_backend: 'glm-b', target_model: 'glm-5.3-flash', regex: /opus|sonnet/ }] },
+        { path: '/ds', default_backend: 'ds-b', protocol: 'anthropic',
+          mappings: [{ pattern: 'opus', target_backend: 'ds-b', regex: /opus/ }] }, // 无 target_model
+    ];
+    // 注：真实服务中 m.regex 由主文件预编译；单测直接手工构造。resolvePlayground 不依赖 regex 之外的字段。
+
+    it('端点不存在返回错误码', () => {
+        assert.equal(admin.resolvePlayground(BACKENDS, ENDPOINTS, '/nope', 'opus').error, 'ENDPOINT_NOT_FOUND');
+    });
+
+    it('命中映射：返回 pattern、目标后端、映射后模型名', () => {
+        const r = admin.resolvePlayground(BACKENDS, ENDPOINTS, '/glm', 'claude-opus-4');
+        assert.equal(r.matched, true);
+        assert.equal(r.pattern, 'opus|sonnet');
+        assert.equal(r.targetBackendId, 'glm-b');
+        assert.equal(r.finalModel, 'glm-5.3-flash');
+        assert.equal(r.protocolConversion, true); // anthropic 入口 + openai 后端
+        assert.equal(r.backendTarget, 'https://newapi.example.com');
+    });
+
+    it('未命中映射：走 default_backend，模型名原样', () => {
+        const r = admin.resolvePlayground(BACKENDS, ENDPOINTS, '/glm', 'glm-5.3-flash');
+        assert.equal(r.matched, false);
+        assert.equal(r.targetBackendId, 'glm-b');
+        assert.equal(r.finalModel, 'glm-5.3-flash');
+    });
+
+    it('命中但无 target_model：模型名保留原名', () => {
+        const r = admin.resolvePlayground(BACKENDS, ENDPOINTS, '/ds', 'claude-opus-4');
+        assert.equal(r.matched, true);
+        assert.equal(r.finalModel, 'claude-opus-4');
+        assert.equal(r.protocolConversion, false); // anthropic 入口 + anthropic 后端
+    });
+
+    it('模型名为空时按空处理（与代理行为一致：不命中映射）', () => {
+        const r = admin.resolvePlayground(BACKENDS, ENDPOINTS, '/glm', '');
+        assert.equal(r.matched, false);
+    });
 });

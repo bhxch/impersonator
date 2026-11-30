@@ -4,6 +4,7 @@
 const http = require('http');
 const https = require('https');
 const converter = require('./converter');
+const admin = require('./admin');
 
 // --- 1. 配置加载 ---
 const LISTEN_HOST = process.env.LISTEN_HOST || '127.0.0.1';
@@ -87,14 +88,6 @@ async function readBody(req) {
         req.on('end', () => resolve(Buffer.concat(body)));
         req.on('error', reject);
     });
-}
-
-function resolveMapping(endpoint, modelName) {
-    if (!endpoint.mappings || !modelName) return null;
-    for (const m of endpoint.mappings) {
-        if (m.regex.test(modelName)) return m;
-    }
-    return null;
 }
 
 // --- 2. 核心服务逻辑 ---

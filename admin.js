@@ -45,7 +45,9 @@ function issueSession(password, ttlSec = 7 * 24 * 3600) {
  */
 function verifySession(token, password) {
     if (typeof token !== 'string') return false;
-    const [h, p, s] = token.split('.');
+    const parts = token.split('.');
+    if (parts.length !== 3) return false;
+    const [h, p, s] = parts;
     if (!h || !p || !s) return false;
     const expected = sign(sessionKey(password), `${h}.${p}`);
     const a = Buffer.from(s), b = Buffer.from(expected);
@@ -58,4 +60,68 @@ function verifySession(token, password) {
     }
 }
 
-module.exports = { maskTokenForDisplay, issueSession, verifySession };
+/**
+ * 模型映射解析：按 mappings 顺序首个命中（与 impersonator.js 代理行为一致）。
+ * 依赖 endpoint.mappings[].regex（由主文件预编译）。
+ */
+function resolveMapping(endpoint, modelName) {
+    if (!endpoint.mappings || !modelName) return null;
+    for (const m of endpoint.mappings) {
+        if (m.regex.test(modelName)) return m;
+    }
+    return null;
+}
+
+/**
+ * 生成脱敏后的配置视图（白名单字段，内部字段如 _hostname/regex 不外泄）
+ */
+function buildSanitizedConfig(BACKENDS, ENDPOINTS) {
+    return {
+        backends: Object.fromEntries(Object.entries(BACKENDS).map(([id, b]) => [id, {
+            target: b.target,
+            protocol: b.protocol || 'openai',
+            maxRetryAfter: b.maxRetryAfter ?? null,
+            apiKey: maskTokenForDisplay(b.apiKey), // null = 透传模式
+        }])),
+        endpoints: ENDPOINTS.map(ep => ({
+            path: ep.path,
+            protocol: ep.protocol || 'openai',
+            stripPathPrefix: !!ep.stripPathPrefix,
+            responseModel: ep.responseModel || 'upstream',
+            default_backend: ep.default_backend || null,
+            inboundBearer: maskTokenForDisplay(ep.inboundBearer),
+            inboundApiKey: maskTokenForDisplay(ep.inboundApiKey),
+            mappings: (ep.mappings || []).map(m => ({
+                pattern: m.pattern,
+                target_backend: m.target_backend || null,
+                target_model: m.target_model || null,
+            })),
+        })),
+    };
+}
+
+/**
+ * playground 映射解析结果（只读预览，不发真实请求）
+ */
+function resolvePlayground(BACKENDS, ENDPOINTS, endpointPath, model) {
+    const ep = ENDPOINTS.find(e => e.path === endpointPath);
+    if (!ep) return { error: 'ENDPOINT_NOT_FOUND' };
+    const mapping = resolveMapping(ep, model);
+    const targetBackendId = mapping ? mapping.target_backend : ep.default_backend;
+    const backend = BACKENDS[targetBackendId];
+    const backendProtocol = backend ? (backend.protocol || 'openai') : null;
+    return {
+        endpoint: { path: ep.path, protocol: ep.protocol || 'openai' },
+        model: model || '',
+        matched: !!mapping,
+        pattern: mapping ? mapping.pattern : null,
+        viaDefault: !mapping,
+        targetBackendId: targetBackendId || null,
+        backendExists: !!backend,
+        backendTarget: backend ? backend.target : null,
+        finalModel: (mapping && mapping.target_model) ? mapping.target_model : (model || ''),
+        protocolConversion: !!(ep.protocol === 'anthropic' && backendProtocol === 'openai'),
+    };
+}
+
+module.exports = { maskTokenForDisplay, issueSession, verifySession, resolveMapping, buildSanitizedConfig, resolvePlayground };
