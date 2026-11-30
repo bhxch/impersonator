@@ -1,0 +1,345 @@
+// test-admin-integration.js
+// 管理页面集成测试：spawn 真实服务（bun impersonator.js）+ 同进程 echo 上游，端到端验证。
+// 运行：node --test test-admin-integration.js（需本机安装 bun）
+// 覆盖：鉴权与会话（Cookie 作用域/篡改/413/400）、config 脱敏、playground resolve、代理主路径回归。
+
+const { describe, it, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('http');
+const net = require('net');
+const { spawn } = require('child_process');
+
+const PASSWORD = 'integ-pass-123';
+const BACKEND_API_KEY = 'sk-integ-secret-9876';
+const INBOUND_BEARER = 'inbound-bearer-integ-1234567890';
+
+// --- echo 上游：记录收到的请求，返回最小合法 OpenAI 响应（协议转换响应路径可正常解析）---
+const upstreamRecords = [];
+const echoServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+        upstreamRecords.push({
+            method: req.method,
+            path: req.url,
+            headers: req.headers,
+            body: Buffer.concat(chunks).toString('utf8'),
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+            id: 'chatcmpl-echo',
+            object: 'chat.completion',
+            created: 1,
+            model: 'echo',
+            choices: [{ index: 0, message: { role: 'assistant', content: 'echo' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }));
+    });
+});
+
+let child = null;
+let baseUrl = '';
+
+// 从 18099 起探测空闲端口，占用则递增，避免与残留服务冲突
+function findFreePort(start) {
+    return new Promise((resolve, reject) => {
+        const tryPort = (p, left) => {
+            if (left <= 0) return reject(new Error(`18099 起未找到空闲端口`));
+            const srv = net.createServer();
+            srv.once('error', () => tryPort(p + 1, left - 1));
+            srv.once('listening', () => srv.close(() => resolve(p)));
+            srv.listen(p, '127.0.0.1');
+        };
+        tryPort(start, 50);
+    });
+}
+
+async function waitFor(fn, timeoutMs, label) {
+    const deadline = Date.now() + timeoutMs;
+    let lastErr = null;
+    while (Date.now() < deadline) {
+        try { await fn(); return; } catch (e) { lastErr = e; }
+        await new Promise(r => setTimeout(r, 100));
+    }
+    throw new Error(`等待超时(${label})：${lastErr}`);
+}
+
+async function login(password = PASSWORD) {
+    return fetch(`${baseUrl}/_admin/api/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+    });
+}
+
+function cookieOf(res) {
+    const sc = res.headers.get('set-cookie');
+    assert.ok(sc, '响应应包含 Set-Cookie 头');
+    return sc.split(';')[0];
+}
+
+async function getAdminCookie() {
+    const r = await login();
+    assert.equal(r.status, 200, 'login 应成功');
+    return cookieOf(r);
+}
+
+// 等待代理把请求转发到 echo 上游（fetch 响应返回时通常已记录，此处兜底轮询）
+async function waitForUpstreamRecord(prevCount) {
+    await waitFor(() => {
+        assert.ok(upstreamRecords.length > prevCount, 'echo 上游未收到请求');
+    }, 5000, '上游记录');
+    return upstreamRecords[upstreamRecords.length - 1];
+}
+
+before(async () => {
+    await new Promise(resolve => echoServer.listen(0, '127.0.0.1', resolve));
+    const echoPort = echoServer.address().port;
+
+    const port = await findFreePort(18099);
+    baseUrl = `http://127.0.0.1:${port}`;
+
+    const env = {
+        ...process.env,
+        LISTEN_HOST: '127.0.0.1',
+        LISTEN_PORT: String(port),
+        ADMIN_PASSWORD: PASSWORD,
+        BACKENDS: JSON.stringify({
+            up: { target: `http://127.0.0.1:${echoPort}`, protocol: 'openai', apiKey: BACKEND_API_KEY },
+        }),
+        ENDPOINTS: JSON.stringify([
+            {
+                path: '/glm', default_backend: 'up', protocol: 'anthropic', stripPathPrefix: true,
+                inboundBearer: INBOUND_BEARER,
+                mappings: [{ pattern: 'opus', target_backend: 'up', target_model: 'glm-5.3-flash' }],
+            },
+            {
+                path: '/oai', default_backend: 'up', protocol: 'openai',
+                mappings: [{ pattern: 'gpt-4', target_backend: 'up', target_model: 'oai-real' }],
+            },
+            { path: '/plain', default_backend: 'up', protocol: 'openai' },
+        ]),
+    };
+
+    child = spawn('bun', ['impersonator.js'], { env, cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'] });
+    child.stdout.resume(); // 服务日志量小，持续排空避免 pipe 缓冲阻塞
+    child.stderr.resume();
+
+    await waitFor(async () => {
+        const r = await fetch(`${baseUrl}/_admin`);
+        if (r.status !== 200) throw new Error(`status ${r.status}`);
+    }, 15000, 'impersonator 服务启动');
+});
+
+after(async () => {
+    if (child) {
+        child.kill('SIGTERM');
+        await new Promise(resolve => {
+            if (child.exitCode !== null) return resolve(); // 已退出
+            child.once('exit', resolve);
+            setTimeout(() => { try { child.kill('SIGKILL'); } catch {} resolve(); }, 2000); // 兜底强杀
+        });
+    }
+    // 断开 keep-alive 空闲连接后关闭 echo 上游，避免 close 挂起
+    if (typeof echoServer.closeIdleConnections === 'function') echoServer.closeIdleConnections();
+    await new Promise(resolve => echoServer.close(resolve));
+});
+
+// ---------- 鉴权与会话 ----------
+describe('鉴权与会话', () => {
+    it('GET /_admin 返回 200 页面（含 Playground）', async () => {
+        const r = await fetch(`${baseUrl}/_admin`);
+        assert.equal(r.status, 200, '管理页面应返回 200');
+        const text = await r.text();
+        assert.ok(text.includes('Playground'), '页面应包含 Playground 区块');
+    });
+
+    it('GET config 无 cookie → 401', async () => {
+        const r = await fetch(`${baseUrl}/_admin/api/config`);
+        assert.equal(r.status, 401, '未登录访问 config 应 401');
+    });
+
+    it('POST login 错误口令 → 401', async () => {
+        const r = await login('wrong-pass');
+        assert.equal(r.status, 401, '错误口令应 401');
+    });
+
+    it('POST login 正确口令 → 200 {ok:true}，Cookie 含 HttpOnly/Path=/_admin/SameSite=Lax', async () => {
+        const r = await login();
+        assert.equal(r.status, 200, '正确口令应 200');
+        const body = await r.json();
+        assert.deepEqual(body, { ok: true });
+        const sc = r.headers.get('set-cookie');
+        assert.ok(sc.includes('admin_session='), '应种 admin_session cookie');
+        assert.ok(sc.includes('HttpOnly'), 'Cookie 应 HttpOnly');
+        assert.ok(sc.includes('Path=/_admin'), 'Cookie 作用域应为 Path=/_admin（锁作用域修复）');
+        assert.ok(sc.includes('SameSite=Lax'), 'Cookie 应 SameSite=Lax');
+    });
+
+    it('带 cookie GET config → 脱敏且无完整 token 泄漏', async () => {
+        const cookie = await getAdminCookie();
+        const r = await fetch(`${baseUrl}/_admin/api/config`, { headers: { Cookie: cookie } });
+        assert.equal(r.status, 200, '带会话 cookie 应 200');
+        const text = await r.text();
+        assert.ok(!text.includes(BACKEND_API_KEY), 'config 不应泄漏后端 apiKey 完整值');
+        assert.ok(!text.includes(INBOUND_BEARER), 'config 不应泄漏 inboundBearer 完整值');
+        const cfg = JSON.parse(text);
+        assert.equal(cfg.backends.up.apiKey, 'sk-i...9876', 'apiKey 掩码应为前4+...+后4');
+        assert.equal(cfg.endpoints[0].inboundBearer, 'inbo...7890', 'inboundBearer 掩码应为前4+...+后4');
+    });
+
+    it('篡改 JWT（AAA.BBB.CCC）→ 401', async () => {
+        const cookie = await getAdminCookie();
+        const forged = cookie.replace(/=.+$/, '=AAA.BBB.CCC');
+        const r = await fetch(`${baseUrl}/_admin/api/config`, { headers: { Cookie: forged } });
+        assert.equal(r.status, 401, '篡改后的 JWT 应 401');
+    });
+
+    it('login 发非 JSON body（text/plain）→ 400', async () => {
+        const r = await fetch(`${baseUrl}/_admin/api/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain' },
+            body: 'not-json',
+        });
+        assert.equal(r.status, 400, '非 JSON body 应 400');
+    });
+
+    it('login 发 >10MB body → 413', async () => {
+        const bigBody = Buffer.alloc(10 * 1024 * 1024 + 1).toString('latin1'); // \0 序列，UTF-8 下仍 10MB+1 字节
+        const r = await fetch(`${baseUrl}/_admin/api/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: bigBody,
+        });
+        assert.equal(r.status, 413, '超过 10MB body 应 413');
+    });
+});
+
+// ---------- playground resolve ----------
+describe('playground resolve', () => {
+    it('命中映射：matched/pattern/targetBackendId/finalModel/protocolConversion', async () => {
+        const cookie = await getAdminCookie();
+        const r = await fetch(`${baseUrl}/_admin/api/resolve`, {
+            method: 'POST',
+            headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ endpointPath: '/glm', model: 'claude-opus-4-1' }),
+        });
+        assert.equal(r.status, 200);
+        const out = await r.json();
+        assert.equal(out.matched, true, '应命中 opus 映射');
+        assert.equal(out.pattern, 'opus');
+        assert.equal(out.targetBackendId, 'up');
+        assert.equal(out.finalModel, 'glm-5.3-flash');
+        assert.equal(out.protocolConversion, true, 'anthropic 入口 + openai 后端应判定协议转换');
+    });
+
+    it('未命中映射：matched false、viaDefault true、finalModel 原样', async () => {
+        const cookie = await getAdminCookie();
+        const r = await fetch(`${baseUrl}/_admin/api/resolve`, {
+            method: 'POST',
+            headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ endpointPath: '/glm', model: 'glm-5.3-flash' }),
+        });
+        assert.equal(r.status, 200);
+        const out = await r.json();
+        assert.equal(out.matched, false);
+        assert.equal(out.viaDefault, true);
+        assert.equal(out.finalModel, 'glm-5.3-flash', '未命中时模型名应原样');
+    });
+
+    it('端点不存在 → 404', async () => {
+        const cookie = await getAdminCookie();
+        const r = await fetch(`${baseUrl}/_admin/api/resolve`, {
+            method: 'POST',
+            headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ endpointPath: '/nope', model: 'x' }),
+        });
+        assert.equal(r.status, 404, 'ENDPOINT_NOT_FOUND 应映射为 404');
+    });
+
+    it('缺 model 字段 → 400', async () => {
+        const cookie = await getAdminCookie();
+        const r = await fetch(`${baseUrl}/_admin/api/resolve`, {
+            method: 'POST',
+            headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ endpointPath: '/glm' }),
+        });
+        assert.equal(r.status, 400, '缺少 model 字段应 400');
+    });
+
+    it('/oai 命中映射：protocolConversion false、finalModel oai-real', async () => {
+        const cookie = await getAdminCookie();
+        const r = await fetch(`${baseUrl}/_admin/api/resolve`, {
+            method: 'POST',
+            headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ endpointPath: '/oai', model: 'gpt-4-turbo' }),
+        });
+        assert.equal(r.status, 200);
+        const out = await r.json();
+        assert.equal(out.matched, true);
+        assert.equal(out.protocolConversion, false, 'openai 入口 + openai 后端无协议转换');
+        assert.equal(out.finalModel, 'oai-real');
+    });
+});
+
+// ---------- 代理路径回归（证明 resolveMapping 收敛到 admin.js 后代理主路径无回归）----------
+describe('代理路径回归', () => {
+    it('POST /oai 映射在代理路径生效：上游收到 model=oai-real，状态非 401/404', async () => {
+        const prev = upstreamRecords.length;
+        const r = await fetch(`${baseUrl}/oai/v1/chat/completions`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model: 'gpt-4-turbo', messages: [] }),
+        });
+        assert.notEqual(r.status, 401, '代理路径不应 401');
+        assert.notEqual(r.status, 404, '代理路径不应 404');
+        const rec = await waitForUpstreamRecord(prev);
+        const body = JSON.parse(rec.body);
+        assert.equal(body.model, 'oai-real', '映射应在代理转发路径生效（gpt-4* → oai-real）');
+    });
+
+    it('POST /plain 无映射不改写：上游收到 model=keep-me', async () => {
+        const prev = upstreamRecords.length;
+        const r = await fetch(`${baseUrl}/plain/v1/chat/completions`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model: 'keep-me', messages: [] }),
+        });
+        assert.notEqual(r.status, 401);
+        assert.notEqual(r.status, 404);
+        const rec = await waitForUpstreamRecord(prev);
+        const body = JSON.parse(rec.body);
+        assert.equal(body.model, 'keep-me', '无映射端点不应改写模型名');
+    });
+
+    it('GET /_admin 与代理共存；GET /notexist → 404 Endpoint not found', async () => {
+        const admin = await fetch(`${baseUrl}/_admin`);
+        assert.equal(admin.status, 200, '代理流量后管理页面仍可用');
+        const r = await fetch(`${baseUrl}/notexist`);
+        assert.equal(r.status, 404, '未匹配任何端点应 404');
+        const body = await r.json();
+        assert.equal(body.error, 'Endpoint not found');
+    });
+
+    it('/glm 全链路：Bearer 认证 + 映射 + 协议转换 + 剥离前缀', async () => {
+        const prev = upstreamRecords.length;
+        const r = await fetch(`${baseUrl}/glm/v1/messages`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${INBOUND_BEARER}`,
+            },
+            body: JSON.stringify({
+                model: 'opus-20240229',
+                max_tokens: 16,
+                messages: [{ role: 'user', content: 'hi' }],
+            }),
+        });
+        assert.notEqual(r.status, 401, '正确 inboundBearer 不应 401');
+        assert.notEqual(r.status, 404, '代理路径不应 404');
+        const rec = await waitForUpstreamRecord(prev);
+        assert.equal(rec.path, '/v1/chat/completions', 'anthropic /messages 应转换为 /chat/completions 且前缀已剥离');
+        const body = JSON.parse(rec.body);
+        assert.equal(body.model, 'glm-5.3-flash', 'opus* 应映射为 glm-5.3-flash 后转发');
+    });
+});
