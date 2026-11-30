@@ -167,7 +167,7 @@ const server = http.createServer(async (req, res) => {
             if (!detectedModel) detectedModel = bodyJson.model;
             if (!requestedModel) requestedModel = bodyJson.model;
 
-            const mapping = resolveMapping(endpoint, detectedModel);
+            const mapping = admin.resolveMapping(endpoint, detectedModel);
             if (mapping) {
                 targetBackendId = mapping.target_backend;
                 if (mapping.target_model) {
