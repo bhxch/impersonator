@@ -6,6 +6,7 @@
 <title>Impersonator 配置查看</title>
 <style>
 :root {
+    color-scheme: light dark;
     --bg: #f5f6f8;
     --fg: #1f2328;
     --muted: #57606a;
@@ -322,7 +323,7 @@ button:disabled { opacity: 0.6; cursor: default; }
 
     function renderEndpoints(endpoints) {
         endpointsList.textContent = '';
-        var list = endpoints || [];
+        var list = Array.isArray(endpoints) ? endpoints : [];
         if (list.length === 0) {
             show(endpointsEmpty);
             return;
@@ -353,12 +354,24 @@ button:disabled { opacity: 0.6; cursor: default; }
     // --- 区块 3：Playground ---
     function fillEndpointSelect(endpoints) {
         pgEndpoint.textContent = '';
-        (endpoints || []).forEach(function (ep) {
+        (Array.isArray(endpoints) ? endpoints : []).forEach(function (ep) {
             var opt = document.createElement('option');
             opt.value = ep.path;
             opt.textContent = ep.path + '（' + (ep.protocol || 'openai') + '）';
             pgEndpoint.appendChild(opt);
         });
+    }
+
+    function updatePlaygroundState(endpoints) {
+        var hasEndpoints = Array.isArray(endpoints) && endpoints.length > 0;
+        pgBtn.disabled = !hasEndpoints;
+        pgModel.disabled = !hasEndpoints;
+        if (hasEndpoints) {
+            hide(pgError);
+        } else {
+            pgError.textContent = '当前无端点配置';
+            show(pgError);
+        }
     }
 
     function renderResolve(r) {
@@ -382,15 +395,21 @@ button:disabled { opacity: 0.6; cursor: default; }
         } else {
             pgBackend.appendChild(el('span', 'muted', '（无目标后端：映射与 default_backend 均未指定）'));
         }
-        if (r.backendExists === false) show(pgBackendWarn); else hide(pgBackendWarn);
-
-        pgProtoBadge.textContent = r.protocolConversion ? 'Anthropic → OpenAI 协议转换' : '直连透传';
-        pgProtoBadge.className = r.protocolConversion ? 'badge badge-accent' : 'badge';
+        if (r.backendExists === false) {
+            show(pgBackendWarn);
+            hide(pgProtoBadge); // 后端不存在时 protocolConversion 恒为 false，"直连透传"徽标不渲染
+        } else {
+            hide(pgBackendWarn);
+            pgProtoBadge.textContent = r.protocolConversion ? 'Anthropic → OpenAI 协议转换' : '直连透传';
+            pgProtoBadge.className = r.protocolConversion ? 'badge badge-accent' : 'badge';
+            show(pgProtoBadge);
+        }
 
         show(pgResult);
     }
 
     async function doResolve() {
+        if (pgBtn.disabled) return; // 并发守卫：上次请求未结束时忽略新触发，防止旧响应覆盖新响应
         hide(pgError);
         hide(pgResult);
         pgBtn.disabled = true;
@@ -400,6 +419,7 @@ button:disabled { opacity: 0.6; cursor: default; }
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ endpointPath: pgEndpoint.value, model: pgModel.value }),
             });
+            if (res.status === 401) { setError(pgError, '会话已过期，请刷新页面重新登录'); return; }
             if (res.status === 400) { setError(pgError, '入参错误', res.data); return; }
             if (res.status === 404) { setError(pgError, '端点不存在', res.data); return; }
             if (res.status !== 200 || !res.data || res.data.error) {
@@ -429,11 +449,16 @@ button:disabled { opacity: 0.6; cursor: default; }
         if (res.status === 200 && res.data) {
             hide(authCard);
             show(pageContent);
-            renderBackends(res.data.backends);
-            renderEndpoints(res.data.endpoints);
-            fillEndpointSelect(res.data.endpoints);
             hide(pgResult);
-            hide(pgError);
+            try {
+                renderBackends(res.data.backends);
+                renderEndpoints(res.data.endpoints);
+                fillEndpointSelect(res.data.endpoints);
+                updatePlaygroundState(res.data.endpoints);
+            } catch (e) {
+                globalError.textContent = '页面渲染出错：' + e.message;
+                show(globalError);
+            }
             return;
         }
         if (res.status === 401) {
