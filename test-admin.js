@@ -16,8 +16,24 @@ describe('maskTokenForDisplay', () => {
         assert.equal(admin.maskTokenForDisplay('sk-abcdefgh12345678'), 'sk-a...5678');
     });
 
-    it('短 token（≤8）前2 + ...', () => {
+    it('短 token（3~8）前2 + ...', () => {
         assert.equal(admin.maskTokenForDisplay('abcdef12'), 'ab...');
+        assert.equal(admin.maskTokenForDisplay('abc'), 'ab...');
+    });
+
+    it('极短 token（≤2）整体掩码，不回显任何原字符', () => {
+        assert.equal(admin.maskTokenForDisplay('k'), '***');
+        assert.equal(admin.maskTokenForDisplay('ab'), '***');
+    });
+
+    it('掩码结果绝不包含完整原值（不变式，覆盖各长度与形态）', () => {
+        const samples = ['k', 'ab', 'abc', 'abcdef12', 'sk-abcdefgh12345678',
+            'eyJhbGciOiJIUzI1NiJ9.eyJmb28iOiJiYXIifQ.qQQzy8vBxT123456',
+            'ab...', '**', '***', 'a.b.c'];
+        for (const t of samples) {
+            const masked = admin.maskTokenForDisplay(t);
+            assert.ok(!masked.includes(t), `掩码泄漏完整值: ${t} -> ${masked}`);
+        }
     });
 
     it('剥离 Bearer 前缀后再掩码', () => {
@@ -103,7 +119,9 @@ describe('buildSanitizedConfig', () => {
         const out = JSON.stringify(admin.buildSanitizedConfig(BACKENDS, ENDPOINTS));
         assert.ok(!out.includes('sk-backend-secret-9999'));
         assert.ok(!out.includes('inbound-bearer-secret-12345'));
+        // 短 token（'k'）同样不得原样出现：断言针对完整值本身，而非 JSON 引号形态
         assert.ok(!out.includes('"k"'));
+        assert.ok(!out.includes('k...'), `短 token 完整值泄漏: ${out}`);
     });
 
     it('后端字段白名单输出，内部字段（_hostname 等）不外泄', () => {
@@ -118,7 +136,7 @@ describe('buildSanitizedConfig', () => {
         const ep = admin.buildSanitizedConfig(BACKENDS, ENDPOINTS).endpoints[0];
         assert.equal(ep.path, '/glm');
         assert.equal(ep.inboundBearer, 'inbo...2345'); // 前4+后4（既有掩码规则）
-        assert.equal(ep.inboundApiKey, 'k...'); // 短值
+        assert.equal(ep.inboundApiKey, '***'); // 短值（≤2 字符）：整体掩码，不回显原字符
         assert.equal(ep.maxRetryAfter, 5); // 端点级 maxRetryAfter 进白名单
         assert.deepEqual(ep.mappings, [{ pattern: 'opus', target_backend: 'fixed-key', target_model: 'glm-5.3-flash' }]);
     });

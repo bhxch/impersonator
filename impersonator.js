@@ -178,11 +178,10 @@ async function handleAdminRequest(req, res, pathname) {
 }
 
 // --- 2. 核心服务逻辑 ---
+// 日志侧掩码复用 admin.maskToken 单一实现（分隔符用 ***，与页面展示的 ... 区分）
 const maskToken = (t) => {
-    if (!t) return '无';
-    const s = t.replace(/^(?:Bearer\s+)?/i, '');
-    if (s.length <= 8) return s.slice(0, 2) + '***';
-    return s.slice(0, 4) + '***' + s.slice(-4);
+    const masked = admin.maskToken(t, '***');
+    return masked === null ? '无' : masked;
 };
 const server = http.createServer(async (req, res) => {
     let needsConversion = false;

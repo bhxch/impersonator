@@ -4,10 +4,42 @@
 const crypto = require('crypto');
 
 /**
- * token 掩码展示：完整值不出服务端。
- * - JWT 三段式（两个点）：header 段保留 + payload 整段掩码 + 尾段末4位
- * - 普通值：>8 位前4+...+后4；≤8 位前2+...
- * - 空值返回 null（页面标注"未配置"）
+ * 完全掩码：用 s 中不存在的字符重复填充，保证结果不含原值
+ * （用于极短值兜底，以及原值形似掩码的自指情形）
+ */
+function fullMask(s) {
+    const ch = ['*', '#', '@', '%', '~'].find(c => !s.includes(c)) || 'X';
+    return ch.repeat(Math.min(Math.max(s.length, 3), 8));
+}
+
+/**
+ * token 掩码核心（页面与日志共用唯一实现）：
+ * - 剥离 Bearer 前缀
+ * - 长度 1~2：整体掩码（回显前 2 位会等于回显完整值，违反"完整值不出服务端"）
+ * - 长度 3~8：前2 + 分隔符
+ * - 长度 >8：前4 + 分隔符 + 后4
+ * - 空值返回 null
+ * 不变式：返回值绝不包含完整原值
+ */
+function maskToken(value, sep = '...') {
+    if (!value || !String(value).trim()) return null;
+    const s = String(value).replace(/^(?:Bearer\s+)?/i, '');
+    if (!s) return null;
+    let masked;
+    if (s.length <= 2) {
+        masked = '***';
+    } else if (s.length <= 8) {
+        masked = s.slice(0, 2) + sep;
+    } else {
+        masked = s.slice(0, 4) + sep + s.slice(-4);
+    }
+    // 兜底：原值本身形似掩码时（如含 '...' 的串），回退到完全掩码，杜绝自指泄漏
+    return masked.includes(s) ? fullMask(s) : masked;
+}
+
+/**
+ * token 掩码展示（管理页面）：在核心规则之上额外处理 JWT 三段式形态，
+ * 保留 header 段与签名段末 4 位，payload 整段掩码。
  */
 function maskTokenForDisplay(t) {
     if (!t || !String(t).trim()) return null;
@@ -15,10 +47,10 @@ function maskTokenForDisplay(t) {
     if (!s) return null;
     const parts = s.split('.');
     if (parts.length === 3 && parts.every(p => p.length > 0)) {
-        return `${parts[0]}.***.${parts[2].slice(-4)}`;
+        const jwtMask = `${parts[0]}.***.${parts[2].slice(-4)}`;
+        return jwtMask.includes(s) ? fullMask(s) : jwtMask;
     }
-    if (s.length <= 8) return s.slice(0, 2) + '...';
-    return s.slice(0, 4) + '...' + s.slice(-4);
+    return maskToken(s);
 }
 
 const sessionKey = (password) =>
@@ -125,4 +157,4 @@ function resolvePlayground(BACKENDS, ENDPOINTS, endpointPath, model) {
     };
 }
 
-module.exports = { maskTokenForDisplay, issueSession, verifySession, resolveMapping, buildSanitizedConfig, resolvePlayground };
+module.exports = { maskToken, maskTokenForDisplay, issueSession, verifySession, resolveMapping, buildSanitizedConfig, resolvePlayground };
