@@ -132,6 +132,20 @@ describe('buildSanitizedConfig', () => {
         assert.equal(admin.buildSanitizedConfig(BACKENDS, ENDPOINTS).backends['pass'].apiKey, null); // 透传模式
     });
 
+    it('backend.target 内嵌凭据被剥离，完整口令不出现在输出中', () => {
+        const credBackends = { cred: { target: 'https://user:secret-pass@host.example.com/api', protocol: 'openai' } };
+        const out = admin.buildSanitizedConfig(credBackends, []);
+        assert.equal(out.backends.cred.target, 'https://host.example.com/api');
+        assert.ok(!JSON.stringify(out).includes('secret-pass'), 'userinfo 口令不得出现在脱敏输出');
+
+        // 无凭据时原样保留（含端口/路径/query）
+        const plain = { p: { target: 'https://host.example.com:8443/api?x=1' } };
+        assert.equal(
+            admin.buildSanitizedConfig(plain, []).backends.p.target,
+            'https://host.example.com:8443/api?x=1'
+        );
+    });
+
     it('端点字段与 mappings 明文展示（pattern 非敏感）', () => {
         const ep = admin.buildSanitizedConfig(BACKENDS, ENDPOINTS).endpoints[0];
         assert.equal(ep.path, '/glm');

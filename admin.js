@@ -105,12 +105,30 @@ function resolveMapping(endpoint, modelName) {
 }
 
 /**
+ * 剥离 target 中的内嵌凭据（userinfo），如 https://user:pass@host/api → https://host/api。
+ * 代理转发用的是解析后的 _hostname，凭据不会外发，但展示页若原样回显会把口令泄露给
+ * 所有能打开管理页的人。无凭据或解析失败时原样返回（解析失败的配置在启动时即被拒绝）。
+ */
+function sanitizeTarget(t) {
+    if (typeof t !== 'string' || !t.includes('@')) return t;
+    try {
+        const u = new URL(/^https?:\/\//i.test(t) ? t : 'https://' + t);
+        if (!u.username && !u.password) return t;
+        u.username = '';
+        u.password = '';
+        return u.origin + u.pathname + u.search + u.hash;
+    } catch {
+        return t;
+    }
+}
+
+/**
  * 生成脱敏后的配置视图（白名单字段，内部字段如 _hostname/regex 不外泄）
  */
 function buildSanitizedConfig(BACKENDS, ENDPOINTS) {
     return {
         backends: Object.fromEntries(Object.entries(BACKENDS).map(([id, b]) => [id, {
-            target: b.target,
+            target: sanitizeTarget(b.target),
             protocol: b.protocol || 'openai',
             maxRetryAfter: b.maxRetryAfter ?? null,
             apiKey: maskTokenForDisplay(b.apiKey), // null = 透传模式
