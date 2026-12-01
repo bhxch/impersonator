@@ -1,5 +1,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
 const admin = require('./admin');
 
 describe('maskTokenForDisplay', () => {
@@ -223,5 +225,38 @@ describe('resolvePlayground', () => {
         assert.equal(r.backendExists, false, 'constructor 不是配置的后端');
         assert.equal(r.backendTarget, null);
         assert.equal(r.protocolConversion, false, '后端不存在时不得误报协议转换');
+    });
+});
+
+describe('admin.html 静态校验', () => {
+    const html = fs.readFileSync(path.join(__dirname, 'admin.html'), 'utf8');
+    const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
+
+    it('内联 script 存在且语法合法（编译期校验，不执行）', () => {
+        assert.ok(scripts.length > 0, '应存在内联 script');
+        for (const code of scripts) new Function(code); // 语法错误时抛 SyntaxError
+    });
+
+    it('JS 引用的 DOM id 均存在于 HTML，且 id 无重复', () => {
+        const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]);
+        const dup = ids.filter((v, i) => ids.indexOf(v) !== i);
+        assert.deepEqual(dup, [], `HTML 存在重复 id: ${dup.join(', ')}`);
+        const refs = [...scripts.join('\n').matchAll(/getElementById\('([^']+)'\)/g)].map(m => m[1]);
+        assert.ok(refs.length > 0, '应存在 getElementById 引用');
+        const missing = refs.filter(id => !ids.includes(id));
+        assert.deepEqual(missing, [], `JS 引用了不存在的 id: ${missing.join(', ')}`);
+    });
+
+    it('不使用 innerHTML/outerHTML/insertAdjacentHTML/document.write/eval（XSS 防护约束）', () => {
+        const code = scripts.join('\n');
+        assert.ok(!/\.(innerHTML|outerHTML|insertAdjacentHTML)\s*=/.test(code), '不得对 HTML 注入属性赋值');
+        assert.ok(!/document\.write\s*\(/.test(code), '不得使用 document.write');
+        assert.ok(!/\beval\s*\(/.test(code), '不得使用 eval');
+    });
+
+    it('HTML 不引用外部资源（零依赖契约）', () => {
+        assert.ok(!/<link\b/i.test(html), '不得有外部 <link>');
+        assert.ok(!/<script[^>]*\bsrc=/i.test(html), '不得有外部 <script src>');
+        assert.ok(!/\bsrc="(?!data:)[^"]*https?:/i.test(html), '不得引用外部 URL 资源');
     });
 });
