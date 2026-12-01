@@ -33,6 +33,8 @@ Impersonator 是常驻代理网关，配置（BACKENDS/ENDPOINTS）全部来自�
 - 签发：HS256，密钥取 `sha256(ADMIN_PASSWORD)` 派生值（避免口令明文直接作 key）；payload 含 `iat`、`exp`（7 天）。
 - 校验：验签 + 验 exp，失败或缺失返回 401；页面收到 401 显示口令输入框。
 - 无状态：服务端不存会话，重启不掉登录；改口令即全体失效。
+- 登录失败限流：按来源 IP 计数，15 分钟窗口内连续失败 5 次锁定 5 分钟（返回 429 + Retry-After），仅作用于 login 端点。
+- 会话 Cookie 作用域 `Path=/_admin`（避免代理请求把会话令牌带给上游）；`ADMIN_COOKIE_SECURE=true` 可选加 `Secure` 标志。
 - 实现用 Node 内置 `crypto` 手写签发/校验，不引依赖。
 
 ## 脱敏规则
@@ -40,14 +42,16 @@ Impersonator 是常驻代理网关，配置（BACKENDS/ENDPOINTS）全部来自�
 脱敏对象仅三类：`backend.apiKey`、`endpoint.inboundBearer`、`endpoint.inboundApiKey`。
 
 - JWT 形态（含两个 `.`）：保留 header 段 + 尾段末 4 位，payload 段整体掩码。
-- 普通 token：复用现有 `maskToken` 语义（>8 位前 4 + `...` + 后 4；≤8 位前 2 + `...`；空为"未配置"）。
-- 其余字段（target、protocol、path、mappings 的 pattern/target_model、responseModel 等）明文返回。
+- 普通 token：复用现有 `maskToken` 语义（>8 位前 4 + `...` + 后 4；3~8 位前 2 + `...`；≤2 位整体掩码——回显前 2 位会等于回显完整值，违反"完整值永不出服务端"的不变式；空为"未配置"）。掩码结果保证不含完整原值。
+- 其余字段（protocol、path、mappings 的 pattern/target_model、responseModel 等）明文返回。
+- `backend.target` 经展示层剥离内嵌凭据（userinfo），口令不随页面外泄。
 
 ## Playground
 
 - 端点下拉框（path + protocol 标注）+ 模型名输入框 → 调 `/_admin/api/resolve`。
 - 服务端复用现有 `resolveMapping`（按 mappings 顺序首个命中），保证与代理行为一致。
 - 返回并展示：命中规则 pattern（未命中则标注 default_backend 兜底）、target_backend、最终模型名（命中且 target_model 存在时为 target_model，否则原样）、是否触发 Anthropic→OpenAI 协议转换。
+- 已知边角：代理在模型名来自 `x-model-id`/`x-model-name` 头且 body 无 `model` 字段时会按头中的名字选路但**不改写** body；Playground 按模型名输入预览，不覆盖这一差异。
 
 ## 页面结构
 
