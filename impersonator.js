@@ -284,7 +284,9 @@ const server = http.createServer(async (req, res) => {
         detectedModel = parts[parts.length - 1];
     }
 
-    const backendConfig = BACKENDS[targetBackendId];
+    // 仅取自有属性：targetBackendId 来自配置，若恰为 'constructor' 等原型链属性名，
+    // 直接下标会取到 Object.prototype 上的函数/对象而非后端配置
+    const backendConfig = Object.hasOwn(BACKENDS, targetBackendId) ? BACKENDS[targetBackendId] : undefined;
     if (!backendConfig) {
         res.writeHead(502, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: "Backend not configured" }));

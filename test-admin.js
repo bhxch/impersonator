@@ -198,4 +198,16 @@ describe('resolvePlayground', () => {
         assert.equal(r.backendTarget, null);
         assert.equal(r.targetBackendId, 'no-such-backend');
     });
+
+    it('target_backend 为原型链属性名时不误命中 Object.prototype', () => {
+        // 回归锁定：BACKENDS 来自 JSON.parse，直接下标会取到 Object.prototype.constructor
+        const localEndpoints = [{
+            path: '/proto', default_backend: 'constructor', protocol: 'anthropic',
+            mappings: [],
+        }];
+        const r = admin.resolvePlayground(BACKENDS, localEndpoints, '/proto', 'some-model');
+        assert.equal(r.backendExists, false, 'constructor 不是配置的后端');
+        assert.equal(r.backendTarget, null);
+        assert.equal(r.protocolConversion, false, '后端不存在时不得误报协议转换');
+    });
 });
