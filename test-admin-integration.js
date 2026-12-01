@@ -215,6 +215,94 @@ describe('鉴权与会话', () => {
     });
 });
 
+// ---------- 登录失败限流（独立服务实例，避免限流计数污染主实例） ----------
+describe('登录失败限流', () => {
+    let throttledChild = null;
+    let throttledUrl = '';
+
+    before(async () => {
+        const port = await findFreePort(18299);
+        throttledUrl = `http://127.0.0.1:${port}`;
+        const env = {
+            ...process.env,
+            LISTEN_HOST: '127.0.0.1',
+            LISTEN_PORT: String(port),
+            ADMIN_PASSWORD: PASSWORD,
+            BACKENDS: JSON.stringify({}),
+            ENDPOINTS: JSON.stringify([]),
+        };
+        throttledChild = spawn('bun', ['impersonator.js'], { env, cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'] });
+        throttledChild.stdout.resume();
+        throttledChild.stderr.resume();
+        await waitFor(async () => {
+            const r = await fetch(`${throttledUrl}/_admin`);
+            if (r.status !== 200) throw new Error(`status ${r.status}`);
+        }, 15000, '限流测试服务启动');
+    });
+
+    after(async () => {
+        if (throttledChild) {
+            throttledChild.kill('SIGTERM');
+            await new Promise(resolve => {
+                if (throttledChild.exitCode !== null) return resolve();
+                throttledChild.once('exit', resolve);
+                setTimeout(() => { try { throttledChild.kill('SIGKILL'); } catch {} resolve(); }, 2000);
+            });
+        }
+    });
+
+    it('连续 5 次错误口令后锁定，第 6 次返回 429', async () => {
+        for (let i = 0; i < 5; i++) {
+            const r = await fetch(`${throttledUrl}/_admin/api/login`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ password: 'wrong-pass' }),
+            });
+            assert.equal(r.status, 401, `第 ${i + 1} 次错误口令应 401`);
+        }
+        const locked = await fetch(`${throttledUrl}/_admin/api/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: PASSWORD }),
+        });
+        assert.equal(locked.status, 429, '锁定期间即便口令正确也应 429');
+        assert.ok(locked.headers.get('retry-after'), '429 应带 Retry-After 头');
+    });
+
+    it('锁定不影响其他管理 API 的鉴权：config 仍 401（无绕过路径）', async () => {
+        // 锁定仅作用于 login 端点（爆破面），其余管理 API 仍走会话鉴权。
+        // 若把锁定扩到整个管理面，反代/NAT 下已持有效会话的正常管理员会被误锁。
+        const r = await fetch(`${throttledUrl}/_admin/api/config`);
+        assert.equal(r.status, 401, '无有效会话仍应 401，锁定不得成为绕过鉴权的通道');
+    });
+});
+
+// ---------- 响应头与 HEAD ----------
+describe('管理接口响应头', () => {
+    it('HTML 响应带 no-store / nosniff / X-Frame-Options / CSP', async () => {
+        const r = await fetch(`${baseUrl}/_admin`);
+        assert.equal(r.status, 200);
+        assert.equal(r.headers.get('cache-control'), 'no-store', 'HTML 应带 Cache-Control: no-store');
+        assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+        assert.equal(r.headers.get('x-frame-options'), 'DENY', '应防点击劫持');
+        assert.ok(r.headers.get('content-security-policy'), '应带 CSP');
+    });
+
+    it('JSON 响应带 no-store / nosniff', async () => {
+        const cookie = await getAdminCookie();
+        const r = await fetch(`${baseUrl}/_admin/api/config`, { headers: { Cookie: cookie } });
+        assert.equal(r.status, 200);
+        assert.equal(r.headers.get('cache-control'), 'no-store', 'JSON 应带 Cache-Control: no-store');
+        assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+    });
+
+    it('HEAD /_admin 返回 200 且无响应体', async () => {
+        const r = await fetch(`${baseUrl}/_admin`, { method: 'HEAD' });
+        assert.equal(r.status, 200, 'HEAD 应返回 200');
+        assert.equal((await r.text()).length, 0, 'HEAD 响应不应有 body');
+    });
+});
+
 // ---------- playground resolve ----------
 describe('playground resolve', () => {
     it('命中映射：matched/pattern/targetBackendId/finalModel/protocolConversion', async () => {

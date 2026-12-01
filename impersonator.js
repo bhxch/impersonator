@@ -18,6 +18,9 @@ const LOG_PROTOCOL_CONVERT = process.env.LOG_PROTOCOL_CONVERT !== 'false';
 const LOG_RATE_LIMIT = process.env.LOG_RATE_LIMIT !== 'false';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 const ADMIN_COOKIE = 'admin_session';
+// 会话 Cookie 的 Secure 标志：服务自身为明文 HTTP 时不可无条件开启，
+// 仅在确认对外链路为 HTTPS（如前置 TLS 反代）时由运维显式开启
+const ADMIN_COOKIE_SECURE = process.env.ADMIN_COOKIE_SECURE === 'true';
 let ADMIN_HTML = null;
 try {
     ADMIN_HTML = fs.readFileSync(path.join(__dirname, 'admin.html'), 'utf8');
@@ -119,31 +122,96 @@ function checkAdminAuth(req) {
     return admin.verifySession(parseCookies(req)[ADMIN_COOKIE], ADMIN_PASSWORD);
 }
 
+// --- 登录失败限流：按来源 IP 计数，超阈值后短暂锁定，抵御口令在线爆破 ---
+const LOGIN_MAX_FAILS = 5;          // 窗口内允许的连续失败次数
+const LOGIN_WINDOW_MS = 15 * 60 * 1000; // 失败计数窗口
+const LOGIN_LOCK_MS = 5 * 60 * 1000;    // 触发阈值后的锁定时长
+const loginFailures = new Map();   // ip -> { count, firstFailAt, lockedUntil }
+
+function loginClientKey(req) {
+    // 经反向代理时 remoteAddress 为代理 IP；同一代理下的攻击者会共享计数，属保守方向
+    return req.socket.remoteAddress || 'unknown';
+}
+
+function isLoginLocked(ip, now) {
+    const rec = loginFailures.get(ip);
+    if (!rec) return false;
+    if (rec.lockedUntil && rec.lockedUntil > now) return true;
+    if (rec.lockedUntil && rec.lockedUntil <= now) {
+        // 锁定已过期，重置计数
+        loginFailures.set(ip, { count: 0, firstFailAt: now, lockedUntil: 0 });
+    }
+    return false;
+}
+
+function recordLoginFailure(ip, now) {
+    const rec = loginFailures.get(ip);
+    if (!rec || now - rec.firstFailAt > LOGIN_WINDOW_MS) {
+        loginFailures.set(ip, { count: 1, firstFailAt: now, lockedUntil: 0 });
+        return;
+    }
+    rec.count += 1;
+    if (rec.count >= LOGIN_MAX_FAILS) rec.lockedUntil = now + LOGIN_LOCK_MS;
+}
+
+function clearLoginFailures(ip) {
+    loginFailures.delete(ip);
+}
+
 function adminJson(res, code, obj) {
-    res.writeHead(code, { 'Content-Type': 'application/json' });
+    res.writeHead(code, {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+    });
     res.end(JSON.stringify(obj));
 }
 
 async function handleAdminRequest(req, res, pathname) {
     try {
         // 页面本体：总是返回，401 由页面 JS 处理
-        if (req.method === 'GET' && (pathname === '/_admin' || pathname === '/_admin/')) {
+        if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/_admin' || pathname === '/_admin/')) {
             if (ADMIN_HTML == null) return adminJson(res, 500, { error: 'admin.html missing' });
-            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-            res.end(ADMIN_HTML);
+            res.writeHead(200, {
+                'Content-Type': 'text/html; charset=utf-8',
+                'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff',
+                'X-Frame-Options': 'DENY',          // 防点击劫持
+                'Referrer-Policy': 'no-referrer',
+                'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            });
+            res.end(req.method === 'HEAD' ? undefined : ADMIN_HTML);
             return;
         }
 
         if (pathname === '/_admin/api/login' && req.method === 'POST') {
             if (!ADMIN_PASSWORD) return adminJson(res, 200, { ok: true, openMode: true });
+            const ip = loginClientKey(req);
+            const now = Date.now();
+            if (isLoginLocked(ip, now)) {
+                const rec = loginFailures.get(ip);
+                const retryAfter = Math.max(1, Math.ceil((rec.lockedUntil - now) / 1000));
+                res.writeHead(429, {
+                    'Content-Type': 'application/json',
+                    'Cache-Control': 'no-store',
+                    'Retry-After': String(retryAfter),
+                });
+                res.end(JSON.stringify({ error: 'Too many failed attempts, try again later', retryAfter }));
+                return;
+            }
             const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
             const a = crypto.createHash('sha256').update(typeof body.password === 'string' ? body.password : '').digest();
             const b = crypto.createHash('sha256').update(ADMIN_PASSWORD).digest();
-            if (!crypto.timingSafeEqual(a, b)) return adminJson(res, 401, { error: 'Wrong password' });
+            if (!crypto.timingSafeEqual(a, b)) {
+                recordLoginFailure(ip, now);
+                return adminJson(res, 401, { error: 'Wrong password' });
+            }
+            clearLoginFailures(ip);
             const token = admin.issueSession(ADMIN_PASSWORD, 7 * 24 * 3600);
             res.writeHead(200, {
                 'Content-Type': 'application/json',
-                'Set-Cookie': `${ADMIN_COOKIE}=${token}; HttpOnly; Path=/_admin; SameSite=Lax; Max-Age=${7 * 24 * 3600}`
+                'Cache-Control': 'no-store',
+                'Set-Cookie': `${ADMIN_COOKIE}=${token}; HttpOnly; Path=/_admin; SameSite=Lax; Max-Age=${7 * 24 * 3600}${ADMIN_COOKIE_SECURE ? '; Secure' : ''}`
             });
             res.end(JSON.stringify({ ok: true }));
             return;
@@ -166,7 +234,11 @@ async function handleAdminRequest(req, res, pathname) {
         return adminJson(res, 404, { error: 'Not found' });
     } catch (e) {
         console.error(`[${new Date().toISOString()}] 管理接口异常: ${e.message}`);
-        if (res.headersSent) return;
+        if (res.headersSent) {
+            // 响应头已发出：仅收尾，不再写新头，避免连接悬挂
+            res.end();
+            return;
+        }
         if (e.message === 'Payload too large') {
             return adminJson(res, 413, { error: 'Payload too large' });
         }
