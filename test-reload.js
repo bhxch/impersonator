@@ -47,6 +47,28 @@ describe('parseEnvFile', () => {
     it('值含 =(按首个 = 切分)', () => {
         assert.deepEqual(config.parseEnvFile('U=a=b'), { U: 'a=b' });
     });
+
+    it('末行漏闭引号:值吞到 EOF 且发出告警', () => {
+        const warns = [];
+        const out = config.parseEnvFile("K='abc", m => warns.push(m));
+        assert.equal(out.K, 'abc');
+        assert.ok(warns.length === 1 && warns[0].includes('K'), '应发出含 key 名的未闭合告警');
+    });
+
+    it('中间漏闭引号:吞掉后续 key 且发出告警', () => {
+        const warns = [];
+        const out = config.parseEnvFile("A='x\nB=2", m => warns.push(m));
+        assert.equal(out.A, 'x\nB=2', '未闭合引号吞至文件末尾(既有吞并行为,方向为漏配)');
+        assert.equal(out.B, undefined, 'B 被吞掉');
+        assert.ok(warns.length === 1 && warns[0].includes('A'), '应发出含 key 名的未闭合告警');
+    });
+
+    it('正常闭合不告警', () => {
+        const warns = [];
+        const out = config.parseEnvFile("A='x'\nB=2", m => warns.push(m));
+        assert.deepEqual(out, { A: 'x', B: '2' });
+        assert.deepEqual(warns, []);
+    });
 });
 
 describe('buildConfig', () => {

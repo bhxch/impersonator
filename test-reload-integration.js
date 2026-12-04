@@ -211,6 +211,23 @@ describe('SIGHUP 热重载', () => {
         }
     });
 
+    it('env 引号未闭合经日志告警且配置照常生效', async () => {
+        // ENDPOINTS 漏闭引号(末行),JSON 本身仍合法:重载生效 + 告警进日志
+        fs.writeFileSync(baseEnvPath,
+            `ADMIN_PASSWORD=integ-pass\n` +
+            `BACKENDS='${JSON.stringify({ up: { target: `http://127.0.0.1:${echoPort}`, protocol: 'openai' } })}'\n` +
+            `ENDPOINTS='${JSON.stringify(PLAIN_AND_EXTRA)}\n`);
+        hup();
+        // 以告警日志出现为重载已处理的信号(接线缺失则此处超时失败)
+        await waitFor(() => {
+            assert.ok(/引号值未闭合/.test(stderrText), '应记录引号未闭合告警');
+        }, 5000, '引号未闭合告警');
+        await proxyOk('/plain/v1/chat/completions'); // 配置照常服务
+        writeBaseEnv(PLAIN_AND_EXTRA); // 恢复规范文件
+        hup();
+        await new Promise(r => setTimeout(r, 300));
+    });
+
     it('修改 admin.html 后重载页面刷新', async () => {
         const original = fs.readFileSync(ADMIN_HTML_PATH, 'utf8');
         try {

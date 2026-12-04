@@ -11,8 +11,9 @@ const SENSITIVE_KEYS = ['BACKENDS', 'ADMIN_PASSWORD', 'ADMIN_COOKIE_SECURE', 'LI
  * 规则:'#'/';' 整行注释;按首个 '=' 切分,无 '=' 或空 key 的行跳过;
  * 单/双引号值内部字面量原样(可跨行,含换行与 '#'),无变量展开、无转义处理;
  * 闭引号后剩余内容忽略;未加引号值中"前置空白符后的 '#'"起尾部剥离(行内注释),两端空白裁剪(兼收 \r)。
+ * 引号值未闭合(吞至文件末尾)不抛错,经 onWarning(message) 回调上报,由调用方记日志。
  */
-function parseEnvFile(text) {
+function parseEnvFile(text, onWarning) {
     const out = {};
     let i = 0;
     const n = text.length;
@@ -42,6 +43,13 @@ function parseEnvFile(text) {
             const q = text[i++];
             const start = i;
             while (i < n && text[i] !== q) i++;
+            if (i >= n) {
+                // 未闭合:吞至 EOF(方向为漏配),经回调上报
+                if (onWarning) {
+                    const line = text.slice(0, start).split('\n').length;
+                    onWarning(`KEY [${key}] 的引号值未闭合,自第 ${line} 行起吞至文件末尾(可能吞掉后续配置)`);
+                }
+            }
             out[key] = text.slice(start, i);
             if (i < n) i++; // 越过闭引号
             while (i < n && text[i] !== '\n') i++; // 闭引号后剩余内容忽略

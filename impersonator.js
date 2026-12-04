@@ -23,7 +23,7 @@ function readEnvFiles() {
         : [];
     const parsed = [], failures = [];
     for (const f of list) {
-        try { parsed.push({ path: f, env: configMod.parseEnvFile(fs.readFileSync(f, 'utf8')) }); }
+        try { parsed.push({ path: f, env: configMod.parseEnvFile(fs.readFileSync(f, 'utf8'), m => console.warn(`[${new Date().toISOString()}] ${f}: ${m}`)) }); }
         catch (e) { failures.push(`${f}: ${e.message}`); }
     }
     return { parsed, failures };
