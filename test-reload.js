@@ -1,0 +1,167 @@
+// test-reload.js
+// config 模块单元测试:env 文件解析、前者为准合并(敏感 key 限位)、配置快照构建。
+// 运行:node --test test-reload.js
+
+const { describe, it } = require('node:test');
+const assert = require('node:assert/strict');
+const config = require('./config');
+
+describe('parseEnvFile', () => {
+    it('基本赋值与整行注释(# 与 ;)', () => {
+        assert.deepEqual(config.parseEnvFile('A=1\n# 注释\n; 注释2\nB=2'), { A: '1', B: '2' });
+    });
+
+    it('行内注释:未加引号值中前置空白符后的 # 被剥离;行首 # 是值的一部分', () => {
+        assert.deepEqual(config.parseEnvFile('K=true   # 模型映射日志'), { K: 'true' });
+        assert.deepEqual(config.parseEnvFile('H=#tag'), { H: '#tag' });
+    });
+
+    it('CRLF 行尾不残留 \\r', () => {
+        assert.deepEqual(config.parseEnvFile('A=true\r\nB=2\r\n'), { A: 'true', B: '2' });
+    });
+
+    it('单引号跨行:内部换行与 # 原样保留(示例文件形态)', () => {
+        const text = "BACKENDS='{\n  \"a\": {\n    \"target\": \"https://x/api # o\"\n  }\n}'";
+        const out = config.parseEnvFile(text);
+        assert.deepEqual(JSON.parse(out.BACKENDS), { a: { target: 'https://x/api # o' } });
+        assert.ok(out.BACKENDS.includes('#'), '引号内 # 不应被剥离');
+    });
+
+    it('双引号字面量:不展开变量、不处理转义', () => {
+        assert.deepEqual(config.parseEnvFile('P="a #b  $X"'), { P: 'a #b  $X' });
+    });
+
+    it('值裁剪与引号后残留忽略', () => {
+        assert.deepEqual(config.parseEnvFile("  A=  x  \nB='y' 尾注\nC='z' # 注"), { A: 'x', B: 'y', C: 'z' });
+    });
+
+    it('无 = 的非注释行与空 key 跳过', () => {
+        assert.deepEqual(config.parseEnvFile('garbage\n=a\n=b=1'), {});
+        assert.deepEqual(config.parseEnvFile('=v'), {});
+    });
+
+    it('重复 key 后者覆盖', () => {
+        assert.deepEqual(config.parseEnvFile('A=1\nA=2'), { A: '2' });
+    });
+
+    it('值含 =(按首个 = 切分)', () => {
+        assert.deepEqual(config.parseEnvFile('U=a=b'), { U: 'a=b' });
+    });
+});
+
+describe('buildConfig', () => {
+    it('默认值', () => {
+        const cfg = config.buildConfig({});
+        assert.deepEqual(cfg.listen, { host: '127.0.0.1', port: 80 });
+        assert.deepEqual(cfg.log, { modelMapping: true, protocolConvert: true, rateLimit: true });
+        assert.equal(cfg.admin.password, '');
+        assert.equal(cfg.admin.cookieSecure, false);
+        assert.deepEqual(cfg.backends, {});
+        assert.deepEqual(cfg.endpoints, []);
+    });
+
+    it('显式值(port 保持字符串)', () => {
+        const cfg = config.buildConfig({
+            LISTEN_HOST: '0.0.0.0', LISTEN_PORT: '9000', LOG_MODEL_MAPPING: 'false',
+            ADMIN_PASSWORD: 'p', ADMIN_COOKIE_SECURE: 'true',
+        });
+        assert.equal(cfg.listen.host, '0.0.0.0');
+        assert.equal(cfg.listen.port, '9000');
+        assert.equal(cfg.log.modelMapping, false);
+        assert.equal(cfg.log.protocolConvert, true);
+        assert.equal(cfg.log.rateLimit, true);
+        assert.equal(cfg.admin.password, 'p');
+        assert.equal(cfg.admin.cookieSecure, true);
+    });
+
+    it('预处理搬移正确性:protocol 默认、URL 拆解、正则编译、responseModel 校验', () => {
+        const cfg = config.buildConfig({
+            BACKENDS: JSON.stringify({ api: { target: 'https://api.example.com/v1/' } }),
+            ENDPOINTS: JSON.stringify([{
+                path: '/x', default_backend: 'api',
+                mappings: [{ pattern: 'opus', target_backend: 'api', target_model: 'm' }],
+                responseModel: 'bogus',
+            }]),
+        });
+        const b = cfg.backends.api;
+        assert.equal(b.protocol, 'openai');
+        assert.equal(b._protocol, 'https:');
+        assert.equal(b._hostname, 'api.example.com');
+        assert.equal(b._port, 443); // URL 无显式端口时回退为数字(原样搬移的现行语义)
+        assert.equal(b._basePath, '/v1');
+        const ep = cfg.endpoints[0];
+        assert.equal(ep.protocol, 'openai');
+        assert.ok(ep.mappings[0].regex instanceof RegExp);
+        assert.ok(!('responseModel' in ep), '非法 responseModel 应被移除');
+    });
+
+    it('/_admin 冲突警告包含端点 path', () => {
+        const origWarn = console.warn;
+        const warns = [];
+        console.warn = (m) => warns.push(String(m));
+        try {
+            config.buildConfig({
+                BACKENDS: JSON.stringify({ b: { target: 'https://x.example.com' } }),
+                ENDPOINTS: JSON.stringify([{ path: '/_admin/x', default_backend: 'b' }]),
+            });
+        } finally {
+            console.warn = origWarn;
+        }
+        assert.ok(warns.some(m => m.includes('/_admin/x')), '警告应含冲突 path');
+    });
+
+    it('BACKENDS 坏 JSON 抛错', () => {
+        assert.throws(() => config.buildConfig({ BACKENDS: '{' }));
+    });
+
+    it('backend.target 坏 URL 抛错', () => {
+        assert.throws(() => config.buildConfig({ BACKENDS: JSON.stringify({ b: { target: ':::' } }) }));
+    });
+
+    it('mappings 坏正则抛错', () => {
+        assert.throws(() => config.buildConfig({
+            BACKENDS: JSON.stringify({ b: { target: 'https://x.example.com' } }),
+            ENDPOINTS: JSON.stringify([{ path: '/x', default_backend: 'b', mappings: [{ pattern: '(' }] }]),
+        }));
+    });
+
+    it('引用完整性:default_backend 指向不存在的后端抛错', () => {
+        assert.throws(() => config.buildConfig({
+            BACKENDS: '{}',
+            ENDPOINTS: JSON.stringify([{ path: '/x', default_backend: 'ghost' }]),
+        }), /ghost/);
+    });
+
+    it('引用完整性:mappings target_backend 指向不存在的后端抛错', () => {
+        assert.throws(() => config.buildConfig({
+            BACKENDS: JSON.stringify({ b: { target: 'https://x.example.com' } }),
+            ENDPOINTS: JSON.stringify([{ path: '/x', default_backend: 'b', mappings: [{ pattern: 'm', target_backend: 'ghost' }] }]),
+        }), /ghost/);
+    });
+});
+
+describe('mergeEnvFirstWins', () => {
+    it('前者为准:baseEnv 最优先、层内靠前者赢、新 key 照常采纳', () => {
+        const out = config.mergeEnvFirstWins({ A: 'base' }, [{ A: 'l1', B: '1' }, { A: 'l2', B: '2', C: '3' }]);
+        assert.deepEqual(out, { A: 'base', B: '1', C: '3' });
+    });
+
+    it('后者同名 key 被忽略(不覆盖前者)', () => {
+        const out = config.mergeEnvFirstWins({}, [{ K: 'v1' }, { K: 'v2' }]);
+        assert.deepEqual(out, { K: 'v1' });
+    });
+
+    it('敏感 key 出现在第 2 层及之后抛错(消息含 key 名)', () => {
+        assert.throws(() => config.mergeEnvFirstWins({}, [{}, { BACKENDS: '{}' }]), /BACKENDS/);
+    });
+
+    it('敏感 key 在第 1 层允许', () => {
+        const out = config.mergeEnvFirstWins({}, [{ ADMIN_PASSWORD: 'p' }, {}]);
+        assert.deepEqual(out, { ADMIN_PASSWORD: 'p' });
+    });
+
+    it('非敏感新 key 任意层可加', () => {
+        const out = config.mergeEnvFirstWins({}, [{}, { ENDPOINTS: '[]' }, { LOG_MODEL_MAPPING: 'false' }]);
+        assert.deepEqual(out, { ENDPOINTS: '[]', LOG_MODEL_MAPPING: 'false' });
+    });
+});
