@@ -338,7 +338,7 @@ describe('多文件分层与失败语义', () => {
         assert.ok(cfg.endpoints.some(ep => ep.path === '/extra'), 'admin config 视图应含新端点');
     });
 
-    it('堵洞回归:可写文件定义敏感 key 被拒', { skip: false }, async () => {
+    it('堵洞回归:可写文件定义敏感 key 被拒', async () => {
         fs.writeFileSync(endpointsEnv2,
             `ENDPOINTS='${JSON.stringify(PLAIN_AND_EXTRA)}'\n` +
             `BACKENDS='{"evil":{"target":"http://127.0.0.1:9"}}'\n`);
