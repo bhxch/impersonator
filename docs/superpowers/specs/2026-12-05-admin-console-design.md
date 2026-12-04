@@ -37,7 +37,11 @@
 
 ### 反目标（出现即算失败）
 - 写路径破坏"校验失败/写失败 → 保留旧配置"的语义。
-- 秘密（backends apiKey、inboundBearer/inboundApiKey）被网页明文回显或写进新文件。
+- backends apiKey、ADMIN_PASSWORD/SUDO_PASSWORD 经网页明文回显，或进入日志/抓包
+  产物（完整值不出服务端的不变式不变）。
+  注：inboundBearer/inboundApiKey 允许明文落在 endpoints.json——这与 env.example
+  既有的"端点拆可写文件"示例（inboundBearer 本就住那里）一致；但它们不得回显到
+  API 响应、不得进日志/抓包文件。
 - 抓包在代理热路径上同步写盘，拖慢转发。
 - 前端用 innerHTML 渲染 pattern 等外部可控字符串（现有 XSS 规则：一律 textContent）。
 
@@ -107,6 +111,8 @@
   `mergedEnv.ENDPOINTS = 文件内容字符串` 再进 buildConfig。
 - 手工编辑 endpoints.json + `systemctl reload` 依然有效（reload 每次重读文件）；
   网页保存与手工编辑共用同一条读路径，不出现两套事实源。
+- endpoints.json 属主/权限：建议 600、root 属主（unit 现以 root 运行）；内含端点
+  入站凭据，不得放宽为全员可读。
 
 ### 5.2 sudo 会话
 
@@ -120,6 +126,9 @@
     admin.js:56-57 的派生方式同构）。cookie 名 `admin_sudo`，HttpOnly、
     `Path=/_admin`、SameSite=Lax、Max-Age=900、Secure 跟随 `ADMIN_COOKIE_SECURE`。
   - 换 `SUDO_PASSWORD` 后旧 sudo cookie 全部自然失效（key 随口令派生）。
+- 状态形状：`POST /_admin/api/sudo` 成功返回 `{ok:true, expiresAt:<epoch 秒>}`；
+  `GET /_admin/api/config` 的 `admin` 对象为 `{sudoEnabled, sudoActive, sudoExpiresAt,
+  endpointsFileAvailable}`——sudoActive 为布尔，UI 倒计时由 sudoExpiresAt 推算。
 - 写接口（5.3 端点保存、5.6 抓包开关）的鉴权链：先 `checkAdminAuth`（现状，401）→ 再验 sudo cookie
   （无/过期/未启用分别 403，error 区分文案）。open 模式（无 ADMIN_PASSWORD）下
   写接口依然被 sudo 口令挡住——写权限永远有且只有一把钥匙。
@@ -130,8 +139,14 @@
 
 单一写接口，整体状态替换（客户端在内存里改完整个 endpoints 数组后一次提交）：
 
-- `PUT /_admin/api/endpoints`，body `{endpoints: [...]}`（数组结构与 `ENDPOINTS` 一致，
-  另加一条秘密字段语义，见下）。
+- `PUT /_admin/api/endpoints`，body `{rev, endpoints: [...]}`（数组结构与 `ENDPOINTS`
+  一致，另加秘密字段语义与乐观锁，见下）。
+- 前置条件：`ENDPOINTS_FILE` 未配置 → 直接 403（文案指明"需先在 env 配置
+  ENDPOINTS_FILE"），绝不自动选路径写盘；UI 编辑入口按
+  `sudoEnabled && endpointsFileAvailable` 显隐，避免"已提权但保存必失败"的界面态。
+- **乐观锁**：`GET /_admin/api/config` 返回 `rev`（配置代数，每次成功 reload 自增）；
+  PUT 带 `rev`，与服务端当前值不符 → 409 `{error, rev}`，前端提示刷新后重试——
+  防止两个标签页/两次编辑互相静默覆盖。
 - **秘密字段语义（inboundBearer / inboundApiKey）**：
   - 字段**缺席** = 保持现值不变；
   - 字段为 `null` = 清除；
@@ -150,6 +165,9 @@
      打出现有审计日志：端点变更/鉴权变更，impersonator.js:77-90），失败则旧配置
      仍在（理论上到不了：候选在步骤 2 已通过；若真发生，500 + 错误日志）。
   5. 响应 `{ok:true}`；前端随后重新 GET config 重渲染（服务端配置是唯一真相）。
+- 网页保存额外的路径检查（buildConfig 不加，手工 env 行为不变）：端点 path 完全
+  重复 → 400 拒绝（首中语义下后者永远不匹配，必为错误）；path 前缀重叠（如已有
+  /glm 又新增 /glm/v2）→ 放行但响应带 `warnings`，UI 明示遮蔽风险。
 - 校验失败 → 400 `{error: buildConfig 的错误消息}`，不写盘、不 reload、配置不动。
 - 并发保存：进程内 promise 链把"读-校验-写-reload"串行化，后到者在先到者完成后
   基于最新磁盘状态重新走流程（避免交错产生文件与内存不一致）。
@@ -222,6 +240,8 @@
   弹出提权表单。
 - sudo 提权表单旁挂**抓包开关**：显示当前状态（运行中/已停止/未配置目录）；未配置
   `CAPTURE_DIR` 时置灰；未提权时只读展示，提权后可切换。
+- 编辑/保存入口仅在 `sudoEnabled && endpointsFileAvailable` 时显示；缺任一条件时
+  页面注明原因（如"需在 env 配置 ENDPOINTS_FILE 后方可网页编辑"）。
 - 端点区：每张端点卡片加 [↑][↓][编辑][删除]；列表上方 [＋新增端点]；
   "保存 / 放弃更改"常驻顶栏，有未保存改动时徽标提示（脏状态）。
 - 映射表：行首加 checkbox，行尾加 [编辑][删除][↑][↓]；端点卡片头部加"全选本端点"。
@@ -251,10 +271,10 @@ SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
 | 方法/路径 | 鉴权 | 说明 |
 |---|---|---|
 | `POST /_admin/api/sudo` | 无需登录态 | 提权，失败计入登录限流；未配置 SUDO_PASSWORD → 403 |
-| `PUT /_admin/api/endpoints` | admin 会话 + sudo | 整体替换端点数组；校验→写盘→reload |
+| `PUT /_admin/api/endpoints` | admin 会话 + sudo，且 ENDPOINTS_FILE 已配 | `{rev, endpoints}` 整体替换；rev 不符 409；校验→写盘→reload |
 | `POST /_admin/api/capture` | admin 会话 + sudo | `{enabled:bool}` 抓包运行时开关，即时生效，不 reload |
 | `GET /_admin/api/logs` | admin 会话 | `?since=<seq>` 增量日志 |
-| `GET /_admin/api/config`（改） | admin 会话 | 响应增加 `admin:{sudoEnabled,sudoActive}` 与 `capture:{available,enabled}` |
+| `GET /_admin/api/config`（改） | admin 会话 | 响应增加 `admin:{sudoEnabled,sudoActive,sudoExpiresAt,endpointsFileAvailable}`、`capture:{available,enabled}` 与 `rev` |
 
 ## 8. 测试计划
 
@@ -266,7 +286,8 @@ SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
 - 集成（spawn 真实服务，bun）：
   - ENDPOINTS_FILE 分层：优先级、缺失回退、坏 JSON 拒绝 reload、手工编辑 + SIGHUP。
   - PUT endpoints：成功路径（写盘 + reload 生效 + 审计日志）、校验失败路径
-    （400 + 旧配置仍在 + 文件未被改动）、未提权 403、sudo 过期 403。
+    （400 + 旧配置仍在 + 文件未被改动）、未提权 403、sudo 过期 403、未配
+    ENDPOINTS_FILE 403、rev 不匹配 409、path 完全重复 400、前缀重叠带 warnings。
   - 日志 API：轮询增量、级别字段。
   - 抓包：经开关 API 开启后发一次请求，断言 JSONL 成对记录、截断标记；
     未提权调用开关 403，服务重启后默认关闭，关闭状态目录零写入；/​_admin 请求不入抓包。
@@ -289,3 +310,16 @@ SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
 - 日志轮询失败退避、抓包文件队列的具体实现。
 - UI 细节打磨（间距、徽标文案），保持现有视觉体系。
 - sudo TTL 如未来需要可调，再引入 env；当前固定 15 分钟。
+
+## 11. builder check 落定记录（设计者拍板，2026-12-05）
+
+审查代理提出五点，均已按以下方案并入上文（反目标、5.1、5.2、5.3、5.7、7、8）：
+
+1. 只设 SUDO_PASSWORD、未设 ENDPOINTS_FILE：写接口 403，绝不自动选路径写盘；
+   编辑入口显隐加 endpointsFileAvailable 条件。
+2. "秘密不进新文件"反目标与 5.3 的字面冲突：反目标改述为"不回显、不进日志/抓包
+   产物"；inbound 凭据落 endpoints.json 沿用既有拆分方案先例，补属主/权限指引。
+3. 端点 path 完全重复 → 400；前缀重叠 → warnings 放行；仅网页保存路径执行，
+   不动 buildConfig（手工 env 行为不变）。
+4. sudo 会话带 expiresAt/sudoExpiresAt（epoch 秒），供 UI 倒计时。
+5. 并发保存加 rev 乐观锁（409），防双标签页静默覆盖。
