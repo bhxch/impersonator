@@ -1,0 +1,291 @@
+# 管理控制台：sudo 写入 / 滚动日志 / 可选抓包 — 设计文档
+
+日期：2026-12-05
+状态：待评审
+前置：2026-12-04-hot-reload-design.md（配置热重载，已落地）
+
+## 1. 背景与动机
+
+`/_admin` 页面目前完全只读（登录、脱敏看配置、Playground 试解析）。运维者（单人）
+每次调整模型映射都要 SSH 改 env 文件再 `systemctl reload`。本次改造目标：
+
+1. **sudo 模式**：网页上直接增/改/删端点与映射，支持按当前映射名搜索多选后批量调整
+   （典型场景：上游模型换代改名，如 `glm-5.3-flash` → `glm-5.4-flash`，需要把散布在
+   多个端点里的旧名一次性替换），保存后自动 reload，失败自动回滚。
+2. **滚动日志页**：网页上实时滚动查看服务日志（当前只进 journald，远程看不到）。
+3. **可选抓包**：开启后成对落盘"收到的请求报文 + 后端返回的报文"，用于排查映射/
+   协议转换问题。默认关闭。
+
+## 2. 目标 / 非目标 / 反目标
+
+### 目标
+- 端点级与映射级的完整增删改（含端点排序、映射排序——两者都是顺序敏感的）。
+- 多选 + 批量操作：改 target_backend、改 target_model、文本替换（作用于 pattern
+  和/或 target_model），支持按名称筛选后全选。
+- 保存 = 校验 → 原子写映射文件 → 进程内 reload → 结果回显；任一步失败旧配置原样保留。
+- 日志页：内存环形缓冲 + 轮询增量拉取，按级别过滤。
+- 抓包：落盘目录由 env 配置，网页 sudo 区随时开/关（运行时即时生效），每日 JSONL
+  文件，一行一个请求对。
+
+### 非目标
+- BACKENDS 及其 apiKey 不进网页写路径（秘密只住 env）。
+- 抓包不在网页上浏览内容（只落盘文件）；抓包目录不进网页（路径由 env 配置）；
+  不做按端点的抓包开关。
+- 日志不做持久化（journald 仍是完整归档）；不做 WebSocket 推送（轮询够用）。
+- 不做多人/角色体系（单 sudo 口令）。
+- 不改变现有代理转发、协议转换、reload 的任何行为。
+
+### 反目标（出现即算失败）
+- 写路径破坏"校验失败/写失败 → 保留旧配置"的语义。
+- 秘密（backends apiKey、inboundBearer/inboundApiKey）被网页明文回显或写进新文件。
+- 抓包在代理热路径上同步写盘，拖慢转发。
+- 前端用 innerHTML 渲染 pattern 等外部可控字符串（现有 XSS 规则：一律 textContent）。
+
+## 3. 约束（来自现状，实现时不可违背）
+
+- 纯 CommonJS、零 npm 依赖、无构建链；Bun 运行（`impersonator.service:15`），
+  测试用 `node --test`（integration 用例 spawn 真实服务，需 bun）。
+- `admin.html` 单文件、内联 JS/CSS，CSP `script-src 'unsafe-inline'`（impersonator.js:195）；
+  reload 时整个重读（refreshAdminHtml，impersonator.js:43-49），UI 改动随 reload 生效。
+- 配置快照模型：请求级 `const cfg = config`（impersonator.js:273），reload 整体替换。
+  所有新配置字段走同一快照模式。
+- `parseEnvFile` 引号值"字面量原样、无任何转义"（config.js:41-55）——JSON 直接写进
+  env 值会破坏文件（JSON 自带双引号，正则可能含单引号/`#`/换行）。
+- 敏感 key 只允许出现在 ENV_FILE 第一个文件（config.js:7,74-88）。
+- `maskToken` 不变式：完整秘密值绝不回传浏览器（admin.js:24-38,128-152）。
+- 映射解析是顺序首中（admin.js:99-105）；端点匹配也是顺序首中（impersonator.js:315-325）。
+- reload 语义：任一 env 文件读取失败且还有可读文件 → 中止保留旧配置（impersonator.js:54-57）；
+  buildConfig 抛错 → 保留旧配置（impersonator.js:68-72）。
+
+## 4. 方案取舍
+
+### 4.1 网页改动的落盘位置（已定：B，独立 JSON 文件）
+- **A. 写回 env 文件**：first-wins 定位属主文件后行级重写。保持单一事实源，但要处理
+  env 引号转义（见约束：无转义机制，正则含引号即写坏），且服务用户需要 env 写权限。
+- **B. 独立映射文件（选定）**：新 env `ENDPOINTS_FILE` 指向一个裸 JSON 文件，内容就是
+  现在 `ENDPOINTS` 的数组本身。网页只写这个文件；reload 时读取并覆盖 env 里的
+  `ENDPOINTS`。无转义问题、diff 友好、与 env.example 里已有的"端点拆可写文件"方向
+  （impersonator.env.example:182-197）一致。代价：配置分两处（env 管后端/密钥，文件管
+  端点），首次启用要做一次迁移（把 ENDPOINTS 数组搬进文件）。
+- 子决策：文件是**裸 JSON**（数组本身），不是 env 风格的 `ENDPOINTS='[...]'` 文件——
+  理由同上，绕开 env 转义雷区。
+
+### 4.2 sudo 口令（已定：独立 `SUDO_PASSWORD`）
+- 复用 ADMIN_PASSWORD 被否：查看与写入应可独立轮换，写权限单独一把钥匙。
+- `SUDO_PASSWORD` 未设置 → 所有写接口 403，sudo 模式整体关闭（页面上也不出现编辑入口）。
+
+### 4.3 写范围（已定：连端点一起管）
+- 端点本身的增删改（path、protocol、stripPathPrefix、responseModel、maxRetryAfter、
+  default_backend、inbound 凭据的设/清）全部纳入；BACKENDS 仍只读展示。
+- 映射必须挂在端点上，新增客户端接入路径 = 新增端点，不开放端点管理则需求自相矛盾。
+
+### 4.4 日志来源（已定：进程内环形缓冲）
+- 读 journald（child_process journalctl）被否：与 systemd 耦合、需要额外权限、
+  输出解析脆弱。进程内 monkey-patch `console.log/warn/error` 双写环形缓冲，
+  零侵入覆盖所有现有日志点。
+
+### 4.5 抓包启停方式（已定：网页运行时开关）
+- 仅 env（`CAPTURE_DIR` 设置即抓）被否：抓包是排障用的间歇动作，要求随时开/关而不
+  动配置、不重启。落盘目录仍由 env 固定（网页不指定路径，避免路径注入面），启停
+  为 sudo 区的运行时开关；重启后默认关闭。
+
+## 5. 设计明细
+
+### 5.1 ENDPOINTS_FILE 分层
+
+- 新 env `ENDPOINTS_FILE`（**加入 SENSITIVE_KEYS**，限第一文件）：映射文件绝对路径。
+- 读取点：与 `readEnvFiles` 并列新增 `readEndpointsFile()`（impersonator.js），启动与
+  每次 reload 都重读。语义：
+  - `ENDPOINTS_FILE` 未设置 → 行为与现状完全一致（env `ENDPOINTS` 生效）。
+  - 设置且文件存在 → 文件内容作为 `ENDPOINTS` 的值参与 buildConfig（覆盖 env 层）；
+    若 env 里同时还有 `ENDPOINTS` → 启动/reload 时 console.warn 提示被文件覆盖。
+  - 设置但文件不存在（ENOENT）→ console.warn 后回退 env `ENDPOINTS`（零迁移兼容：
+    先配 ENDPOINTS_FILE 再建文件的过程中服务不空转）。
+  - 文件存在但不可读/JSON 非法 → 视为配置失败：启动即退出，reload 保留旧配置
+    （与 env 文件失败语义对齐）。
+- 实现上不改 `buildConfig` 签名：impersonator.js 在合并后的 env 对象上直接赋值
+  `mergedEnv.ENDPOINTS = 文件内容字符串` 再进 buildConfig。
+- 手工编辑 endpoints.json + `systemctl reload` 依然有效（reload 每次重读文件）；
+  网页保存与手工编辑共用同一条读路径，不出现两套事实源。
+
+### 5.2 sudo 会话
+
+- `POST /_admin/api/sudo`，body `{password}`：
+  - 未配置 `SUDO_PASSWORD` → 403 `{error:'sudo 模式未启用'}`。
+  - 校验方式与登录一致：sha256 + timingSafeEqual（impersonator.js:217-222）；
+    失败复用同一套 IP 限流（LOGIN_MAX_FAILS/锁定，impersonator.js:140-173），
+    sudo 失败与登录失败共享计数。
+  - 成功 → 签发独立 sudo JWT（HS256，payload `{iat, exp, sudo:true}`，TTL 固定
+    15 分钟），HMAC key 从 `impersonator-sudo:<SUDO_PASSWORD>` 派生（与
+    admin.js:56-57 的派生方式同构）。cookie 名 `admin_sudo`，HttpOnly、
+    `Path=/_admin`、SameSite=Lax、Max-Age=900、Secure 跟随 `ADMIN_COOKIE_SECURE`。
+  - 换 `SUDO_PASSWORD` 后旧 sudo cookie 全部自然失效（key 随口令派生）。
+- 写接口（5.3 端点保存、5.6 抓包开关）的鉴权链：先 `checkAdminAuth`（现状，401）→ 再验 sudo cookie
+  （无/过期/未启用分别 403，error 区分文案）。open 模式（无 ADMIN_PASSWORD）下
+  写接口依然被 sudo 口令挡住——写权限永远有且只有一把钥匙。
+- `GET /_admin/api/config` 响应新增 `admin: {sudoEnabled, sudoActive}`（布尔，
+  不含任何秘密），前端据此显隐编辑入口与提权表单。
+
+### 5.3 写接口与保存流程
+
+单一写接口，整体状态替换（客户端在内存里改完整个 endpoints 数组后一次提交）：
+
+- `PUT /_admin/api/endpoints`，body `{endpoints: [...]}`（数组结构与 `ENDPOINTS` 一致，
+  另加一条秘密字段语义，见下）。
+- **秘密字段语义（inboundBearer / inboundApiKey）**：
+  - 字段**缺席** = 保持现值不变；
+  - 字段为 `null` = 清除；
+  - 字段为字符串 = 设置新值。
+  脱敏值（`****abcd` 形态）绝不从客户端回传——编辑表单对已配置的凭据只显示
+  "已配置（尾 4 位）"，提供 [保持不变 | 清除 | 输入新值] 三态。服务端合并逻辑：
+  从当前配置取现值，按上述语义覆盖后一起校验、写盘。
+- 保存流程（顺序固定）：
+  1. 读当前 env 层 + 现有映射文件 → 构造候选 merged env，`ENDPOINTS` = 提交数组
+     JSON.stringify 的结果。
+  2. `buildConfig(候选)` 全量校验（坏正则、坏后端引用在此被拒）。buildConfig 会
+     改写入参（预编译 regex、填默认值），因此校验对象是"将要写盘的那个字符串"
+     现场重新 parse 出的副本，写盘的是提交原文，不受变异污染。
+  3. 校验通过 → 同目录 tmp 文件 + `fs.renameSync` 原子替换 endpoints.json。
+  4. 调用进程内 `reloadConfig()`（重读全部来源，含刚写好的文件；成功即生效并
+     打出现有审计日志：端点变更/鉴权变更，impersonator.js:77-90），失败则旧配置
+     仍在（理论上到不了：候选在步骤 2 已通过；若真发生，500 + 错误日志）。
+  5. 响应 `{ok:true}`；前端随后重新 GET config 重渲染（服务端配置是唯一真相）。
+- 校验失败 → 400 `{error: buildConfig 的错误消息}`，不写盘、不 reload、配置不动。
+- 并发保存：进程内 promise 链把"读-校验-写-reload"串行化，后到者在先到者完成后
+  基于最新磁盘状态重新走流程（避免交错产生文件与内存不一致）。
+- 保存成功额外打一条审计日志：`配置已通过管理页面更新（sudo 会话）`。
+- 请求体大小沿用 readBody 的 10MB 上限。
+
+### 5.4 批量操作语义
+
+- **筛选**：输入子串（大小写不敏感的普通文本匹配，非正则），匹配对象为每条映射的
+  `pattern` 与 `target_model` 文本；命中的行高亮，"全选匹配项"一键勾选全部命中行
+  （跨所有端点）。
+- **批量改 target_model**：选中行统一设置（输入留空 = 清除，即"保留原名"）。
+- **批量改 target_backend**：选中行统一设置，取值来自 BACKENDS 现有 id 下拉。
+- **批量文本替换**：查找串 + 替换串 + 作用域勾选（pattern / target_model，可同时），
+  字面量全量替换（split/join，非正则，避免转义歧义）；执行前 UI 显示"将影响 N 处"。
+- 所有批量操作只改客户端内存副本，点"保存"才生效。
+
+### 5.5 滚动日志
+
+- 新模块（建议 `logbuf.js`）：启动时 monkey-patch `console.log/warn/error`，
+  原行为不变（透传 util.format 后调用原函数），同时 push
+  `{seq, t(ISO), level(info/warn/error), msg}` 进环形数组。
+  容量 env `LOG_BUFFER_SIZE`，默认 1000，钳制到 [100, 100000]。
+- `GET /_admin/api/logs?since=<seq>`（仅需 admin 会话）：返回
+  `{entries: [...seq > since 的条目, 单次最多 500], lastSeq}`；不传 since 返回缓冲
+  尾部。缓冲满后序号不回绕（单调递增），客户端发现条目不连续即全量重拉。
+- 前端：管理页新增"日志"区块，2 秒轮询；级别过滤（info/warn/error 多选）、暂停/继续、
+  清屏（仅本地）；自动滚底，向上滚动时暂停自动滚。msg 全部走 textContent 渲染。
+- 缓冲随进程重启清空，页面顶部注明"仅最近 N 条，完整日志见 journald"。
+
+### 5.6 抓包（默认关）
+
+- `CAPTURE_DIR`（**加入 SENSITIVE_KEYS**，限第一文件）：抓包落盘目录；只有配置了它，
+  网页开关才可用；未设置时代价为零（不进任何热路径分支）。`CAPTURE_MAX_BODY`：
+  单侧报文捕获上限字节数，默认 1MB，超出截断并标记。
+- **运行时开关（放网页 sudo 区，随时开/关）**：抓包启停是进程内独立布尔状态——不进
+  配置快照、不等 reload，切换即时生效；重启后默认关闭（宁可少抓，不经操作不自动
+  落盘）。开/关动作打审计日志。
+- 落盘：`<CAPTURE_DIR>/capture-YYYYMMDD.jsonl`，按天一个文件；一行一个 JSON 对象，
+  请求与响应天然成对：
+
+  ```json
+  {"t":"...","id":"...","method":"POST","path":"/glm/v1/messages","endpoint":"/glm",
+   "backend":"newapi","modelRequested":"claude-opus-4-1","modelFinal":"glm-5.3-flash",
+   "status":200,"protocolConverted":true,"stream":true,"durationMs":1234,
+   "requestBodyTruncated":false,"responseBodyTruncated":false,
+   "requestBody":"{...收到的原始请求体...}","responseBody":"{...后端返回的原始响应体...}"}
+  ```
+
+  发生协议转换时，`requestBody` 仍记**收到的**原始报文，另加
+  `upstreamRequestBody`（发给上游的转换后报文）字段——排查转换 bug 的核心诉求。
+- 挂点（均为"capture 开启时才生效"的旁路）：
+  - 请求体：POST JSON 路径已有全量缓冲（impersonator.js:342-358，`rawBody`）；
+    非 JSON/GET 的 pipe 路径（impersonator.js:599-604）在 capture 开启时加 capped tee
+    （PassThrough 分流，只收前 CAPTURE_MAX_BODY 字节），不改变转发行为与流式语义。
+  - 响应体：proxyRes 四条出口路径（直连 pipe :539-540、改写 SSE :510-514、改写 JSON
+    缓冲 :517-536、转换 SSE :550-560 / 转换 JSON 缓冲 :562-587）同样经 capped tee；
+    SSE 场景捕获的是上游返回的原始 SSE 文本（截断于上限）。
+  - `/_admin` 请求永不抓包（管理分支在 :282 提前 return，天然隔离；登录口令不得落盘）。
+- 写盘：响应 end/close（含 proxyReq error 的失败记录）后 `fs.appendFile` 异步追加，
+  文件内串行化（per-file promise 队列）；任何写盘失败只 console.warn，绝不影响代理。
+- 隐私：只记 body 与元数据，**不记任何 header**（凭据都在 header）；文件含用户对话
+  内容，env.example 与 README 明确警告目录权限（建议 700、root 属主）。
+- 改 `CAPTURE_DIR` 路径需改 env + reload；启停走运行时开关接口，不重启不重载。
+
+### 5.7 前端（admin.html 内演进）
+
+- 页头徽标从固定"只读"改为动态：`sudo 未启用` / `只读` / `已提权`（提权时显示剩余
+  分钟数）；旁挂一个小提权表单（输 SUDO_PASSWORD → POST sudo）。写接口返回 403 时
+  弹出提权表单。
+- sudo 提权表单旁挂**抓包开关**：显示当前状态（运行中/已停止/未配置目录）；未配置
+  `CAPTURE_DIR` 时置灰；未提权时只读展示，提权后可切换。
+- 端点区：每张端点卡片加 [↑][↓][编辑][删除]；列表上方 [＋新增端点]；
+  "保存 / 放弃更改"常驻顶栏，有未保存改动时徽标提示（脏状态）。
+- 映射表：行首加 checkbox，行尾加 [编辑][删除][↑][↓]；端点卡片头部加"全选本端点"。
+- 批量栏：选中数 ≥1 时出现常驻底栏（选中 N 项）：[改 target_backend]
+  [改 target_model] [文本替换] [取消选择]。
+- 编辑表单（复用一个隐藏 card，新增/编辑共用）：端点字段 path/protocol(下拉)/
+  stripPathPrefix(勾选)/responseModel(下拉)/maxRetryAfter/default_backend(下拉)/
+  inbound 凭据三态控件（见 5.3）；映射字段 pattern/target_backend(下拉)/target_model。
+  pattern 旁给即时校验提示（`new RegExp` try/catch），但服务端仍是权威。
+- 所有动态字符串仍走 textContent（XSS 规则不变）。
+
+## 6. 新 env 键汇总
+
+| 键 | 敏感 | 默认 | 说明 |
+|---|---|---|---|
+| `ENDPOINTS_FILE` | 是 | 未设 | 端点/映射 JSON 文件绝对路径；设置后覆盖 env `ENDPOINTS` |
+| `SUDO_PASSWORD` | 是 | 未设 | sudo 提权口令；未设则写功能整体关闭 |
+| `LOG_BUFFER_SIZE` | 否 | 1000 | 日志环形缓冲条数，钳制 [100,100000] |
+| `CAPTURE_DIR` | 是 | 未设 | 抓包落盘目录；未设则网页开关不可用（抓包整体不可用） |
+| `CAPTURE_MAX_BODY` | 否 | 1048576 | 单侧报文捕获上限（字节），超出截断 |
+
+SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
+（行为塑形键统一限第一文件，与 LISTEN_* 同理）。
+
+## 7. 新 API 汇总
+
+| 方法/路径 | 鉴权 | 说明 |
+|---|---|---|
+| `POST /_admin/api/sudo` | 无需登录态 | 提权，失败计入登录限流；未配置 SUDO_PASSWORD → 403 |
+| `PUT /_admin/api/endpoints` | admin 会话 + sudo | 整体替换端点数组；校验→写盘→reload |
+| `POST /_admin/api/capture` | admin 会话 + sudo | `{enabled:bool}` 抓包运行时开关，即时生效，不 reload |
+| `GET /_admin/api/logs` | admin 会话 | `?since=<seq>` 增量日志 |
+| `GET /_admin/api/config`（改） | admin 会话 | 响应增加 `admin:{sudoEnabled,sudoActive}` 与 `capture:{available,enabled}` |
+
+## 8. 测试计划
+
+- 单元（node --test，延续现有风格）：
+  - sudo 会话：签发/验签/过期/换口令失效（admin.js）。
+  - endpoints 提交校验：坏正则/坏后端引用 → 拒绝；秘密字段三态合并语义。
+  - 日志缓冲：容量钳制、seq 单调、since 增量。
+  - 替换/筛选等纯函数。
+- 集成（spawn 真实服务，bun）：
+  - ENDPOINTS_FILE 分层：优先级、缺失回退、坏 JSON 拒绝 reload、手工编辑 + SIGHUP。
+  - PUT endpoints：成功路径（写盘 + reload 生效 + 审计日志）、校验失败路径
+    （400 + 旧配置仍在 + 文件未被改动）、未提权 403、sudo 过期 403。
+  - 日志 API：轮询增量、级别字段。
+  - 抓包：经开关 API 开启后发一次请求，断言 JSONL 成对记录、截断标记；
+    未提权调用开关 403，服务重启后默认关闭，关闭状态目录零写入；/​_admin 请求不入抓包。
+- 手工验证：浏览器走通 提权 → 新增端点 → 批量换名 → 保存自动生效（resolve
+  playground 验证）→ 日志页滚动 → 抓包文件落盘。
+
+## 9. 文档更新
+
+- `impersonator.env.example`：新键 + ENDPOINTS_FILE 与 env ENDPOINTS 的覆盖关系警示
+  （"文件存在时 env 里的 ENDPOINTS 不再生效"）。
+- `README.md` / `README.en.md`：sudo 模式、日志页、抓包章节。
+- `impersonator.service`：注释示例加 `Environment=ENDPOINTS_FILE=/etc/impersonator/endpoints.json`
+  等可选行。
+
+## 10. 留给实现者的决策
+
+- 新模块命名与拆分（建议：sudo 会话函数进 admin.js；logbuf、capture 各自独立小模块；
+  endpoints 写盘/校验逻辑单独模块便于测试）。
+- tmp 文件命名、utf8 截断的边界处理（Buffer 切到字节边界，容忍尾字符损毁）。
+- 日志轮询失败退避、抓包文件队列的具体实现。
+- UI 细节打磨（间距、徽标文案），保持现有视觉体系。
+- sudo TTL 如未来需要可调，再引入 env；当前固定 15 分钟。
