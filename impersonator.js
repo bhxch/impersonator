@@ -9,83 +9,41 @@ const path = require('path');
 const converter = require('./converter');
 const admin = require('./admin');
 
-// --- 1. 配置加载 ---
-const LISTEN_HOST = process.env.LISTEN_HOST || '127.0.0.1';
-const LISTEN_PORT = process.env.LISTEN_PORT || 80;
-const MAX_BODY_SIZE = 10 * 1024 * 1024; // 10MB
-const LOG_MODEL_MAPPING = process.env.LOG_MODEL_MAPPING !== 'false';
-const LOG_PROTOCOL_CONVERT = process.env.LOG_PROTOCOL_CONVERT !== 'false';
-const LOG_RATE_LIMIT = process.env.LOG_RATE_LIMIT !== 'false';
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
+// --- 1. 配置加载(快照) ---
+const configMod = require('./config');
 const ADMIN_COOKIE = 'admin_session';
-// 会话 Cookie 的 Secure 标志：服务自身为明文 HTTP 时不可无条件开启，
-// 仅在确认对外链路为 HTTPS（如前置 TLS 反代）时由运维显式开启
-const ADMIN_COOKIE_SECURE = process.env.ADMIN_COOKIE_SECURE === 'true';
+const MAX_BODY_SIZE = 10 * 1024 * 1024; // 10MB
+
+// 按 ENV_FILE 列表(冒号分隔,前者为准)读取全部 env 文件;
+// ENV_FILE 未设置时仅当默认路径 __dirname/impersonator.env 存在才读取(无文件 = 现状,手动运行不受影响)
+function readEnvFiles() {
+    const list = process.env.ENV_FILE
+        ? process.env.ENV_FILE.split(':').map(s => s.trim()).filter(Boolean)
+        : (fs.existsSync(path.join(__dirname, 'impersonator.env')) ? [path.join(__dirname, 'impersonator.env')] : []);
+    const parsed = [], failures = [];
+    for (const f of list) {
+        try { parsed.push({ path: f, env: configMod.parseEnvFile(fs.readFileSync(f, 'utf8')) }); }
+        catch (e) { failures.push(`${f}: ${e.message}`); }
+    }
+    return { parsed, failures };
+}
+
+let config; // 配置快照;SIGHUP 热重载时整体替换
+try {
+    const { parsed, failures } = readEnvFiles();
+    if (failures.length) throw new Error(failures.join('; ')); // 启动时任一文件失败即退出
+    config = configMod.buildConfig(configMod.mergeEnvFirstWins(process.env, parsed.map(p => p.env)));
+} catch (e) {
+    console.error(`[${new Date().toISOString()}] 配置解析失败: ${e.message}`);
+    process.exit(1);
+}
+
 let ADMIN_HTML = null;
 try {
     ADMIN_HTML = fs.readFileSync(path.join(__dirname, 'admin.html'), 'utf8');
 } catch (e) {
     console.error(`[${new Date().toISOString()}] admin.html 读取失败，管理页面不可用（代理功能不受影响）: ${e.message}`);
 }
-let BACKENDS = {};
-let ENDPOINTS = [];
-
-try {
-    BACKENDS = JSON.parse(process.env.BACKENDS || '{}');
-    ENDPOINTS = JSON.parse(process.env.ENDPOINTS || '[]');
-} catch (e) {
-    console.error(`[${new Date().toISOString()}] 配置文件解析失败: ${e.message}`);
-    process.exit(1);
-}
-
-// 设置默认 protocol
-Object.keys(BACKENDS).forEach(id => {
-    BACKENDS[id].protocol = BACKENDS[id].protocol || 'openai';
-});
-ENDPOINTS.forEach(ep => {
-    ep.protocol = ep.protocol || 'openai';
-    if (ep.path === '/_admin' || ep.path.startsWith('/_admin/')) {
-        console.warn(`[${new Date().toISOString()}] 端点 [${ep.path}] 与管理页面路径冲突，该端点将被管理分支遮蔽`);
-    }
-});
-
-// responseModel 合法取值：upstream=透传上游返回的模型名(默认) / requested=改写为客户端请求名
-const RESPONSE_MODEL_MODES = ['upstream', 'requested'];
-
-// 预编译正则 & 解析后端URL
-ENDPOINTS.forEach(ep => {
-    if (ep.mappings) {
-        ep.mappings.forEach(m => {
-            m.regex = new RegExp(m.pattern);
-        });
-    }
-    if (ep.responseModel && !RESPONSE_MODEL_MODES.includes(ep.responseModel)) {
-        console.warn(`[${new Date().toISOString()}] 端点 [${ep.path}] responseModel 取值无效: ${ep.responseModel}，回退为 upstream`);
-        delete ep.responseModel;
-    }
-});
-
-// 解析后端target为结构化配置
-Object.keys(BACKENDS).forEach(id => {
-    const backend = BACKENDS[id];
-    let targetUrl = backend.target;
-    
-    // 如果target不包含协议，默认添加https://
-    if (!targetUrl.match(/^https?:\/\//)) {
-        targetUrl = 'https://' + targetUrl;
-    }
-    
-    try {
-        const parsed = new URL(targetUrl);
-        backend._protocol = parsed.protocol; // 'http:' or 'https:'
-        backend._hostname = parsed.hostname;
-        backend._port = parsed.port || (parsed.protocol === 'https:' ? 443 : 80);
-        backend._basePath = parsed.pathname.replace(/\/$/, ''); // 移除末尾斜杠
-    } catch (e) {
-        console.error(`[${new Date().toISOString()}] 后端URL解析失败 [${id}]: ${backend.target}`);
-        process.exit(1);
-    }
-});
 
 /**
  * 读取请求体并限制大小
@@ -117,9 +75,9 @@ function parseCookies(req) {
     return out;
 }
 
-function checkAdminAuth(req) {
-    if (!ADMIN_PASSWORD) return true; // 未配置口令：内网开放模式
-    return admin.verifySession(parseCookies(req)[ADMIN_COOKIE], ADMIN_PASSWORD);
+function checkAdminAuth(req, cfg) {
+    if (!cfg.admin.password) return true; // 未配置口令：内网开放模式
+    return admin.verifySession(parseCookies(req)[ADMIN_COOKIE], cfg.admin.password);
 }
 
 // --- 登录失败限流：按来源 IP 计数，超阈值后短暂锁定，抵御口令在线爆破 ---
@@ -167,7 +125,7 @@ function adminJson(res, code, obj) {
     res.end(JSON.stringify(obj));
 }
 
-async function handleAdminRequest(req, res, pathname) {
+async function handleAdminRequest(req, res, pathname, cfg) {
     try {
         // 页面本体：总是返回，401 由页面 JS 处理
         if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/_admin' || pathname === '/_admin/')) {
@@ -185,7 +143,7 @@ async function handleAdminRequest(req, res, pathname) {
         }
 
         if (pathname === '/_admin/api/login' && req.method === 'POST') {
-            if (!ADMIN_PASSWORD) return adminJson(res, 200, { ok: true, openMode: true });
+            if (!cfg.admin.password) return adminJson(res, 200, { ok: true, openMode: true });
             const ip = loginClientKey(req);
             const now = Date.now();
             if (isLoginLocked(ip, now)) {
@@ -201,33 +159,33 @@ async function handleAdminRequest(req, res, pathname) {
             }
             const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
             const a = crypto.createHash('sha256').update(typeof body.password === 'string' ? body.password : '').digest();
-            const b = crypto.createHash('sha256').update(ADMIN_PASSWORD).digest();
+            const b = crypto.createHash('sha256').update(cfg.admin.password).digest();
             if (!crypto.timingSafeEqual(a, b)) {
                 recordLoginFailure(ip, now);
                 return adminJson(res, 401, { error: 'Wrong password' });
             }
             clearLoginFailures(ip);
-            const token = admin.issueSession(ADMIN_PASSWORD, 7 * 24 * 3600);
+            const token = admin.issueSession(cfg.admin.password, 7 * 24 * 3600);
             res.writeHead(200, {
                 'Content-Type': 'application/json',
                 'Cache-Control': 'no-store',
-                'Set-Cookie': `${ADMIN_COOKIE}=${token}; HttpOnly; Path=/_admin; SameSite=Lax; Max-Age=${7 * 24 * 3600}${ADMIN_COOKIE_SECURE ? '; Secure' : ''}`
+                'Set-Cookie': `${ADMIN_COOKIE}=${token}; HttpOnly; Path=/_admin; SameSite=Lax; Max-Age=${7 * 24 * 3600}${cfg.admin.cookieSecure ? '; Secure' : ''}`
             });
             res.end(JSON.stringify({ ok: true }));
             return;
         }
 
-        if (!checkAdminAuth(req)) return adminJson(res, 401, { error: 'Unauthorized' });
+        if (!checkAdminAuth(req, cfg)) return adminJson(res, 401, { error: 'Unauthorized' });
 
         if (pathname === '/_admin/api/config' && req.method === 'GET') {
-            return adminJson(res, 200, admin.buildSanitizedConfig(BACKENDS, ENDPOINTS));
+            return adminJson(res, 200, admin.buildSanitizedConfig(cfg.backends, cfg.endpoints));
         }
         if (pathname === '/_admin/api/resolve' && req.method === 'POST') {
             const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
             if (typeof body.endpointPath !== 'string' || typeof body.model !== 'string') {
                 return adminJson(res, 400, { error: 'endpointPath 与 model 为必填字符串' });
             }
-            const result = admin.resolvePlayground(BACKENDS, ENDPOINTS, body.endpointPath, body.model);
+            const result = admin.resolvePlayground(cfg.backends, cfg.endpoints, body.endpointPath, body.model);
             if (result.error === 'ENDPOINT_NOT_FOUND') return adminJson(res, 404, result);
             return adminJson(res, 200, result);
         }
@@ -256,6 +214,7 @@ const maskToken = (t) => {
     return masked === null ? '无' : masked;
 };
 const server = http.createServer(async (req, res) => {
+    const cfg = config; // 请求级配置快照:整条请求链路只用 cfg.*,跨 await 不受重载影响
     let needsConversion = false;
     let anthropicInputTokens = 0;
     let bodyJson = null;
@@ -265,7 +224,7 @@ const server = http.createServer(async (req, res) => {
 
     // [0] 管理页面分支：/_admin 前缀走只读配置页，不进入代理流程
     if (pathname === '/_admin' || pathname.startsWith('/_admin/')) {
-        await handleAdminRequest(req, res, pathname);
+        await handleAdminRequest(req, res, pathname, cfg);
         return;
     }
 
@@ -297,7 +256,7 @@ const server = http.createServer(async (req, res) => {
     const authHeader = req.headers['authorization'];
     const apiKeyHeader = req.headers['x-api-key'];
 
-    const endpoint = ENDPOINTS.find(ep => {
+    const endpoint = cfg.endpoints.find(ep => {
         if (!pathname.startsWith(ep.path)) return false;
         // 端点无认证配置时，仅按路径匹配（透传模式）
         if (!ep.inboundBearer && !ep.inboundApiKey) return true;
@@ -310,7 +269,7 @@ const server = http.createServer(async (req, res) => {
     });
 
     if (!endpoint) {
-        const pathExists = ENDPOINTS.some(ep => pathname.startsWith(ep.path));
+        const pathExists = cfg.endpoints.some(ep => pathname.startsWith(ep.path));
         res.writeHead(pathExists ? 401 : 404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: pathExists ? "Unauthorized" : "Endpoint not found" }));
         return;
@@ -335,7 +294,7 @@ const server = http.createServer(async (req, res) => {
             if (mapping) {
                 targetBackendId = mapping.target_backend;
                 if (mapping.target_model) {
-                    if (LOG_MODEL_MAPPING) console.log(`${logPrefix} 模型映射: ${detectedModel} -> ${mapping.target_model}, 入口: ${endpoint.path}, 后端: ${targetBackendId}${!(endpoint.inboundBearer || endpoint.inboundApiKey) ? `, Token: ${maskToken(authHeader || apiKeyHeader)}` : ''}`);
+                    if (cfg.log.modelMapping) console.log(`${logPrefix} 模型映射: ${detectedModel} -> ${mapping.target_model}, 入口: ${endpoint.path}, 后端: ${targetBackendId}${!(endpoint.inboundBearer || endpoint.inboundApiKey) ? `, Token: ${maskToken(authHeader || apiKeyHeader)}` : ''}`);
                     if (bodyJson.model) bodyJson.model = mapping.target_model;
                 }
             }
@@ -358,7 +317,7 @@ const server = http.createServer(async (req, res) => {
 
     // 仅取自有属性：targetBackendId 来自配置，若恰为 'constructor' 等原型链属性名，
     // 直接下标会取到 Object.prototype 上的函数/对象而非后端配置
-    const backendConfig = Object.hasOwn(BACKENDS, targetBackendId) ? BACKENDS[targetBackendId] : undefined;
+    const backendConfig = Object.hasOwn(cfg.backends, targetBackendId) ? cfg.backends[targetBackendId] : undefined;
     if (!backendConfig) {
         res.writeHead(502, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: "Backend not configured" }));
@@ -378,7 +337,7 @@ const server = http.createServer(async (req, res) => {
         anthropicInputTokens = converter.estimateInputTokens(bodyJson);
         bodyJson = converter.convertAnthropicToOpenaiRequest(bodyJson);
         bodyData = JSON.stringify(bodyJson);
-        if (LOG_PROTOCOL_CONVERT) console.log(`${logPrefix} 协议转换: Anthropic→OpenAI, 入口: ${endpoint.path}, 后端: ${targetBackendId}${!(endpoint.inboundBearer || endpoint.inboundApiKey) ? `, Token: ${maskToken(authHeader || apiKeyHeader)}` : ''}`);
+        if (cfg.log.protocolConvert) console.log(`${logPrefix} 协议转换: Anthropic→OpenAI, 入口: ${endpoint.path}, 后端: ${targetBackendId}${!(endpoint.inboundBearer || endpoint.inboundApiKey) ? `, Token: ${maskToken(authHeader || apiKeyHeader)}` : ''}`);
     }
 
     // [D] 计算目标路径
@@ -482,10 +441,10 @@ const server = http.createServer(async (req, res) => {
                 const maxRetry = endpoint.maxRetryAfter ?? backendConfig.maxRetryAfter;
                 if (maxRetry != null && retryAfterSec > maxRetry) {
                     responseHeaders['retry-after'] = String(maxRetry);
-                    if (LOG_RATE_LIMIT) retryInfo += ` -> ${maxRetry}s`;
+                    if (cfg.log.rateLimit) retryInfo += ` -> ${maxRetry}s`;
                 }
             }
-            if (LOG_RATE_LIMIT) console.warn(`${logPrefix} 限流/过载: 后端返回 ${proxyRes.statusCode}, Retry-After: ${retryInfo}, 模型: ${detectedModel || 'unknown'}, 入口: ${endpoint.path}, 后端: ${targetBackendId}${isPassthrough ? `, Token: ${tokenInfo}` : ''}`);
+            if (cfg.log.rateLimit) console.warn(`${logPrefix} 限流/过载: 后端返回 ${proxyRes.statusCode}, Retry-After: ${retryInfo}, 模型: ${detectedModel || 'unknown'}, 入口: ${endpoint.path}, 后端: ${targetBackendId}${isPassthrough ? `, Token: ${tokenInfo}` : ''}`);
         }
 
         if (!needsConversion) {
@@ -589,7 +548,7 @@ const server = http.createServer(async (req, res) => {
     }
 });
 
-server.listen(LISTEN_PORT, LISTEN_HOST, () => {
+server.listen(config.listen.port, config.listen.host, () => {
     console.log(`[${new Date().toISOString()}] Impersonator Proxy (Bun 极致伪装版) 启动成功`);
-    console.log(`[监听地址] http://${LISTEN_HOST}:${LISTEN_PORT}`);
+    console.log(`[监听地址] http://${config.listen.host}:${config.listen.port}`);
 });
