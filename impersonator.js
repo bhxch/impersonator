@@ -15,11 +15,12 @@ const ADMIN_COOKIE = 'admin_session';
 const MAX_BODY_SIZE = 10 * 1024 * 1024; // 10MB
 
 // 按 ENV_FILE 列表(冒号分隔,前者为准)读取全部 env 文件;
-// ENV_FILE 未设置时仅当默认路径 __dirname/impersonator.env 存在才读取(无文件 = 现状,手动运行不受影响)
+// ENV_FILE 未设置时不读任何文件(= spec 现状:直接用进程 env,手动运行不受影响;
+// 不做默认路径回退——同目录残留文件会静默覆盖显式 env)
 function readEnvFiles() {
     const list = process.env.ENV_FILE
         ? process.env.ENV_FILE.split(':').map(s => s.trim()).filter(Boolean)
-        : (fs.existsSync(path.join(__dirname, 'impersonator.env')) ? [path.join(__dirname, 'impersonator.env')] : []);
+        : [];
     const parsed = [], failures = [];
     for (const f of list) {
         try { parsed.push({ path: f, env: configMod.parseEnvFile(fs.readFileSync(f, 'utf8')) }); }

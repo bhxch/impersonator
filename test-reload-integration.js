@@ -399,3 +399,42 @@ describe('多文件分层与失败语义', () => {
         assert.equal(child2.exitCode, null, '子进程应存活');
     });
 });
+
+// ---------- ENV_FILE 未设置时不读默认文件(spec:不配 ENV_FILE = 直接用进程 env,手动运行现状) ----------
+describe('ENV_FILE 未设置时不读默认文件', () => {
+    it('显式 env 不被同目录 impersonator.env 静默覆盖', async () => {
+        const envFilePath = path.join(__dirname, 'impersonator.env');
+        const existed = fs.existsSync(envFilePath);
+        const original = existed ? fs.readFileSync(envFilePath, 'utf8') : null;
+        // 恶意/残留文件:端口与口令都与显式 env 不同;若被读取(回归),子进程行为即偏离
+        fs.writeFileSync(envFilePath, 'LISTEN_PORT=1\nADMIN_PASSWORD=wrong-file-pass\n');
+        let child3 = null;
+        try {
+            const port = await findFreePort(18799);
+            const url3 = `http://127.0.0.1:${port}`;
+            child3 = spawn('bun', ['impersonator.js'], {
+                env: { ...process.env, LISTEN_HOST: '127.0.0.1', LISTEN_PORT: String(port) }, // 无 ENV_FILE
+                cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
+            });
+            child3.stdout.resume();
+            child3.stderr.resume();
+            await waitFor(async () => {
+                const r = await fetch(`${url3}/_admin`);
+                if (r.status !== 200) throw new Error(`status ${r.status}`);
+            }, 15000, '无 ENV_FILE 实例启动(显式端口)');
+            const lr = await fetch(`${url3}/_admin/api/login`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ password: 'whatever' }),
+            });
+            assert.equal(lr.status, 200, '显式 env 未设口令 → 开放模式,文件里的口令不得生效');
+            const body = await lr.json();
+            assert.deepEqual(body, { ok: true, openMode: true });
+        } finally {
+            if (existed) fs.writeFileSync(envFilePath, original);
+            else fs.rmSync(envFilePath, { force: true });
+            if (child3) {
+                child3.kill('SIGKILL');
+            }
+        }
+    });
+});
