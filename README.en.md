@@ -29,8 +29,28 @@ Note: `admin.html` is a runtime-required page file and must be deployed alongsid
 ## Deployment
 
 - Runtime: Bun
-- Management: systemd (`systemctl restart/stop/status impersonator`)
-- Logs: `journalctl -u impersonator`
+- Management: systemd (`systemctl restart/stop/status/reload impersonator`; `reload` hot-reloads config without dropping in-flight requests)
+- Logs: `journalctl -u impersonator` (the reload audit log — endpoint add/remove, auth changes — lands here too)
+
+### Config hot reload
+
+After editing config, run `systemctl reload impersonator` (sends SIGHUP): the new config applies to subsequent requests while in-flight streaming requests are untouched; invalid config keeps the old one and logs the error, leaving the service unaffected. See the header of `impersonator.env.example` for what is reloadable.
+
+One-time enablement: update `impersonator.service` (adds `Environment=ENV_FILE=...` and `ExecReload=/bin/kill -HUP $MAINPID`) → `systemctl daemon-reload` → `systemctl restart impersonator` once; from then on, config changes no longer need a restart.
+
+⚠️ The pre-upgrade process has no SIGHUP handler — a bare `kill -HUP` will terminate it via the default signal disposition. Do not send HUP manually before the upgrade is deployed.
+
+### Multi-file split & permissions
+
+`ENV_FILE` (set in the unit) accepts colon-separated files, **first file wins**:
+
+- The first entry must be a root-trusted file: it carries **all sensitive keys** (`BACKENDS`/`ADMIN_PASSWORD`/`LISTEN_*`, root-owned with strict permissions) and must NOT contain ENDPOINTS;
+- Writable files may follow, holding only non-sensitive keys like `ENDPOINTS`, owned by whoever maintains endpoints;
+- Same-key changes conflicting with the first file are ignored — adding ENDPOINTS back to the first file revokes endpoint-management power at any time.
+
+Trust boundary: endpoint maintainers may change endpoints/mappings/inbound auth within non-sensitive keys (quota-theft risk if the service is exposed publicly), but cannot override keys the first file defines, cannot define sensitive keys (violations are rejected at reload and logged to `journalctl`), and cannot read backend credentials (they live in the backend file).
+
+Note: with `User=` set in the unit, the service user needs read access to **every** file in the ENV_FILE list — startup injection runs as systemd(root) while reload reads files as the service user; a missing read permission shows up as "starts fine, reload always fails".
 
 ## Files
 
@@ -40,8 +60,11 @@ Note: `admin.html` is a runtime-required page file and must be deployed alongsid
 | `converter.js` | Anthropic↔OpenAI protocol conversion module |
 | `admin.js` | Admin page pure-function module (token masking / JWT sessions / mapping resolution) |
 | `admin.html` | Read-only config admin page (runtime-required, deploy with the main program) |
+| `config.js` | Config parsing & snapshot building (env file parsing / first-file-wins merge / validation) |
 | `impersonator.env.example` | Configuration example (annotated) |
 | `impersonator.service` | systemd service unit file |
 | `test-converter.js` | Protocol conversion unit tests |
 | `test-admin.js` | Admin module unit tests (incl. admin.html static checks) |
 | `test-admin-integration.js` | Admin page integration tests (spawns the real service) |
+| `test-reload.js` | Config module unit tests |
+| `test-reload-integration.js` | Config hot-reload integration tests (spawns the real service + SIGHUP) |

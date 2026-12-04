@@ -6,7 +6,14 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=/opt/impersonator/impersonator.env
+# 配置热重载:进程按 ENV_FILE 列表重读文件(systemctl reload,不中断在途请求)
+# 可选拆分:列表第一项必须是 root 全信任文件(敏感 key 只允许在这里定义,且不含 ENDPOINTS),
+# 其后可接可写文件(只放 ENDPOINTS 等非敏感 key);ENV_FILE 列表须与上方 EnvironmentFile= 各行一致、同序
+#EnvironmentFile=/etc/impersonator/endpoints.env
+Environment=ENV_FILE=/opt/impersonator/impersonator.env
+#Environment=ENV_FILE=/opt/impersonator/impersonator.env:/etc/impersonator/endpoints.env
 ExecStart=/usr/local/bin/bun /opt/impersonator/impersonator.js
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
 LimitNOFILE=65536
