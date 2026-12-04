@@ -38,6 +38,61 @@ try {
     process.exit(1);
 }
 
+// --- 1.5 配置热重载(SIGHUP,全部同步) ---
+function refreshAdminHtml() {
+    try {
+        ADMIN_HTML = fs.readFileSync(path.join(__dirname, 'admin.html'), 'utf8');
+    } catch (e) {
+        console.warn(`[${new Date().toISOString()}] admin.html 重读失败,保留旧内容: ${e.message}`);
+    }
+}
+
+function reloadConfig() {
+    const { parsed, failures } = readEnvFiles();
+    // 部分失败:不套用残缺配置(对齐 nginx),保留旧配置并指明出错文件
+    if (failures.length && parsed.length) {
+        console.error(`[${new Date().toISOString()}] 配置重载中止,文件读取失败,保留旧配置: ${failures.join('; ')}`);
+        return;
+    }
+    // 全部不可读:视为无文件部署,降级为仅刷新管理页面
+    if (!parsed.length) {
+        console.warn(`[${new Date().toISOString()}] ENV_FILE 均不可读,跳过配置重载,仅刷新管理页面`);
+        refreshAdminHtml();
+        return;
+    }
+    let next;
+    try {
+        const merged = configMod.mergeEnvFirstWins(process.env, parsed.map(p => p.env));
+        next = configMod.buildConfig(merged);
+    } catch (e) {
+        // 坏 JSON/坏 URL/坏正则/坏引用/敏感 key 违规放置都在此被拒
+        console.error(`[${new Date().toISOString()}] 配置重载失败,保留旧配置: ${e.message}`);
+        return;
+    }
+    if (next.listen.host !== config.listen.host || String(next.listen.port) !== String(config.listen.port)) {
+        console.warn(`[${new Date().toISOString()}] 监听配置变更需重启才能生效`);
+    }
+    // 审计日志:路由改动可见,不静默生效
+    const oldPaths = new Set(config.endpoints.map(ep => ep.path));
+    const newPaths = new Set(next.endpoints.map(ep => ep.path));
+    const added = [...newPaths].filter(p => !oldPaths.has(p));
+    const removed = [...oldPaths].filter(p => !newPaths.has(p));
+    if (added.length || removed.length) {
+        const parts = [...added.map(p => '+' + p), ...removed.map(p => '-' + p)].join(' ');
+        console.log(`[${new Date().toISOString()}] 端点变更: ${parts}`);
+    }
+    const authState = (ep) => !!(ep.inboundBearer || ep.inboundApiKey);
+    const oldAuth = new Map(config.endpoints.map(ep => [ep.path, authState(ep)]));
+    const authChanged = next.endpoints
+        .filter(ep => oldAuth.has(ep.path) && oldAuth.get(ep.path) !== authState(ep))
+        .map(ep => ep.path);
+    if (authChanged.length) console.log(`[${new Date().toISOString()}] 鉴权变更: ${authChanged.join(' ')}`);
+    config = next; // 单次赋值原子替换;在途请求持旧快照跑完,新请求用新配置
+    refreshAdminHtml();
+    console.log(`[${new Date().toISOString()}] 配置已重载: ${next.endpoints.length} 个端点, ${Object.keys(next.backends).length} 个后端`);
+}
+process.on('SIGHUP', reloadConfig);
+
 let ADMIN_HTML = null;
 try {
     ADMIN_HTML = fs.readFileSync(path.join(__dirname, 'admin.html'), 'utf8');

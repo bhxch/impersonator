@@ -141,9 +141,19 @@ describe('buildConfig', () => {
 });
 
 describe('mergeEnvFirstWins', () => {
-    it('前者为准:baseEnv 最优先、层内靠前者赢、新 key 照常采纳', () => {
+    it('文件层前者为准:靠前者赢、新 key 照常采纳', () => {
         const out = config.mergeEnvFirstWins({ A: 'base' }, [{ A: 'l1', B: '1' }, { A: 'l2', B: '2', C: '3' }]);
-        assert.deepEqual(out, { A: 'base', B: '1', C: '3' });
+        assert.deepEqual(out, { A: 'l1', B: '1', C: '3' });
+    });
+
+    it('文件覆盖启动注入值(文件为权威源,否则重载无法生效)', () => {
+        const out = config.mergeEnvFirstWins({ K: 'env' }, [{ K: 'file' }]);
+        assert.deepEqual(out, { K: 'file' });
+    });
+
+    it('所有文件都不定义的 key 回退启动注入值(删行回退)', () => {
+        const out = config.mergeEnvFirstWins({ D: 'env' }, [{}, {}]);
+        assert.deepEqual(out, { D: 'env' });
     });
 
     it('后者同名 key 被忽略(不覆盖前者)', () => {

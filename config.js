@@ -59,20 +59,23 @@ function parseEnvFile(text) {
 }
 
 /**
- * 前者为准的多层合并:同 key 以 baseEnv 或更早层为准,靠后层同名定义一律忽略;
- * 敏感 key 出现在 layers[1] 及之后(常为可写文件)→ 抛错,堵"可写文件覆盖/新增敏感配置"漏洞。
+ * 多层合并:文件层前者为准(同 key 以靠前文件为准,靠后层同名定义一律忽略),
+ * baseEnv(启动注入值)仅作兜底——所有文件都不再定义的 key 回退 baseEnv(删行回退启动值)。
+ * 敏感 key 出现在 layers[1] 及之后(常为可写文件)→ 抛错,堵"可写文件定义敏感配置"漏洞。
  */
 function mergeEnvFirstWins(baseEnv, layers) {
-    const out = { ...baseEnv };
+    const out = {};
     layers.forEach((layer, idx) => {
         for (const key of Object.keys(layer)) {
             if (idx >= 1 && SENSITIVE_KEYS.includes(key)) {
                 throw new Error(`敏感 key [${key}] 只允许出现在 ENV_FILE 列表第一个文件`);
             }
-            if (Object.hasOwn(out, key)) continue;
-            out[key] = layer[key];
+            if (!Object.hasOwn(out, key)) out[key] = layer[key];
         }
     });
+    for (const key of Object.keys(baseEnv)) {
+        if (!Object.hasOwn(out, key)) out[key] = baseEnv[key];
+    }
     return out;
 }
 
