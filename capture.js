@@ -1,12 +1,16 @@
 // capture.js
 // 抓包模块。按功能区组织，后续任务在同一文件追加：
-//   1. 纯函数区（本任务）：目录探测 / header 掩码 / 文件名日期
-//   2. 状态机区（Task 5/6）：会话录制状态与生命周期
-//   3. 写流水线区（Task 12）：zstd 落盘
+//   1. 纯函数区（Task 4）：目录探测 / header 掩码 / 文件名日期
+//   2. 状态机区（Task 5）：会话录制状态与生命周期
+//   3. 写流水线区（Task 6）：zstd 落盘队列 / 滚动 / 过期清理（Task 12 集成调用）
 
 const fs = require('fs');
 const path = require('path');
+const zlib = require('node:zlib');
 const { maskToken } = require('./admin');
+
+// 异步文件操作（清理链路用；落盘主链走流式 API）
+const fsp = fs.promises;
 
 // ---------------------------------------------------------------------------
 // 纯函数区
@@ -96,6 +100,10 @@ function createState() {
     return {
         enabled: false, expiresAt: 0, timer: null, mem: [], memBytes: 0,
         lastStreamAt: 0, lastSeq: 0, activeRequests: 0,
+        // 写盘链：files=当前文件句柄组，queue=写操作 promise 链尾，pending=在队条数，
+        // warnedFull=队列满告警闩，dirResolved/dirError=目录探测缓存与停摆标记
+        files: null, queue: Promise.resolve(), pending: 0, warnedFull: false,
+        dirResolved: null, dirError: null,
     };
 }
 
@@ -120,20 +128,27 @@ function armTimer(state) {
     state.timer.unref();
 }
 
-// 开启抓包：截止时刻 = now + durationMin 分钟
+// 开启抓包：截止时刻 = now + durationMin 分钟。
+// 每次开启重置写盘链：旧文件收尾（积压记录仍排空落盘）、目录缓存失效待重探测
 function enable(state, durationMin) {
     if (!checkDuration(durationMin)) return { error: 'durationMin 需为正整数分钟' };
+    closeCurrent(state);
     state.enabled = true;
     state.expiresAt = Date.now() + durationMin * 60000;
+    state.dirResolved = null;
+    state.dirError = null;
+    state.files = null;
     armTimer(state);
     return {};
 }
 
-// 停止抓包：清计时器与截止时刻（内存缓冲保留供查看，另有清理途径）
+// 停止抓包：清计时器与截止时刻（内存缓冲保留供查看，另有清理途径）；
+// 当前抓包文件收尾，落盘即刻停笔
 function disable(state) {
     state.enabled = false;
     if (state.timer) { clearTimeout(state.timer); state.timer = null; }
     state.expiresAt = 0;
+    closeCurrent(state);
 }
 
 // 续期：截止时刻重置为 now + durationMin，不叠加
@@ -180,10 +195,171 @@ const getDetail = (state, id) => state.mem.find(r => r.id === id) || null;
 const reqInc = (state) => { state.activeRequests += 1; };
 const reqDec = (state) => { state.activeRequests = Math.max(0, state.activeRequests - 1); };
 
+// ---------------------------------------------------------------------------
+// 写流水线区（Task 6）：zstd 压缩落盘 / 有界写队列 / 滚动 / 过期清理
+// ---------------------------------------------------------------------------
+
+// 写盘队列容量：pending 达上限丢新记录并告警一次（纪律：宁可丢抓包绝不堆积内存）
+const QUEUE_MAX = 64;
+
+// 当日本地日期串 YYYYMMDD（文件名日期段 / keepDays 截断点共用）
+const dayStr = (d = new Date()) =>
+    `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+
+// 日期串 ±N 天：纯 UTC 历法运算，不受本地时区夏令时影响
+function dayShift(day, delta) {
+    const d = new Date(Date.UTC(
+        day.slice(0, 4) - 0, day.slice(4, 6) - 1, day.slice(6, 8) - 0 + delta));
+    return `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, '0')}${String(d.getUTCDate()).padStart(2, '0')}`;
+}
+
+// 打开新序号文件：zstd 压缩器管道入追加写流，一文件一压缩器，开文件时建、滚动时收尾。
+// startSeq 由调用方确定性给出（同会话滚动 = 上一文件 seq+1，跨日/首开 = 1）；
+// 序号碰撞（崩溃残留）则顺延——永不向旧文件追加：截断文件不修复，新记录一律进新序号
+// 文件（降级语义）。注意 createWriteStream 的 open 是异步的，同会话滚动绝不能靠
+// existsSync 推断（同步批次内刚开的文件还不在盘上），必须走确定性 seq。
+function openFile(state, day, startSeq) {
+    let seq = startSeq;
+    while (fs.existsSync(path.join(state.dirResolved, makeName(day, seq)))) seq += 1;
+    const name = makeName(day, seq);
+    const stream = fs.createWriteStream(path.join(state.dirResolved, name), { flags: 'a' });
+    const zstd = zlib.createZstdCompress();
+    zstd.pipe(stream);
+    const file = { day, seq, bytes: 0, stream, zstd, poisoned: false, closed: false };
+    // 压缩器/写流故障（ENOSPC 等）：告警一次、标毒、销毁释放 fd；下一条 ingest 滚动新序号
+    const fault = (e) => {
+        if (file.poisoned) return;
+        file.poisoned = true;
+        console.warn(`[${new Date().toISOString()}] 抓包: ${name} 写盘故障(${e.code || e.message})，后续记录滚动新序号`);
+        file.zstd.destroy();
+        file.stream.destroy();
+    };
+    zstd.on('error', fault);
+    stream.on('error', fault);
+    return file;
+}
+
+// 收尾单文件：压空压缩器即可——pipe 默认 end:true，源读完自动结束写流，
+// 等写流 'finish'（flush 到 OS）落地；故障销毁的文件由 'close' 兜底，绝不悬挂。
+// 不可手工调 stream.end()：压缩器尾包经 pipe 送达可能晚于 end 回调，会造成 write-after-end
+function closeFileNow(file) {
+    if (!file || file.closed) return Promise.resolve();
+    file.closed = true;
+    return new Promise((resolve) => {
+        file.stream.once('finish', resolve);
+        file.stream.once('close', resolve);
+        try { file.zstd.end(); } catch { /* 已销毁：等待 close 兜底 */ }
+    });
+}
+
+// 收尾当前文件（测试与停机用）：收尾操作排在全部待写记录之后（promise 链保证顺序），
+// files 置空后下一条 ingest 重开新序号文件。返回排空完成的 Promise（不 reject）
+function closeCurrent(state) {
+    const file = state.files;
+    state.files = null;
+    state.queue = state.queue.then(() => closeFileNow(file));
+    return state.queue;
+}
+
+// 入队一条写操作：容量 64，pending 超限丢新并告警一次（排空后复位）；
+// 链尾恒为 fulfilled（每环吞错），故障已在流 error 事件处理，队列永不中断。
+// 返回是否受理（未受理不占字节估算）
+function enqueue(state, op) {
+    if (state.pending >= QUEUE_MAX) {
+        if (!state.warnedFull) {
+            state.warnedFull = true;
+            console.warn(`[${new Date().toISOString()}] 抓包: 写队列已满(${QUEUE_MAX} 条未落盘)，丢弃新记录`);
+        }
+        return false;
+    }
+    state.pending += 1;
+    const settle = () => {
+        state.pending -= 1;
+        if (state.pending === 0) state.warnedFull = false;
+    };
+    state.queue = state.queue.then(op).then(settle, settle);
+    return true;
+}
+
+// 清理过期抓包文件：开启/跨天滚动时调用；删除日期段 < today-keepDays 的 capture-* 文件
+// （日期串字典序比较即时间序）。异步 unlink，单文件失败仅告警不中断；
+// 目录不可用/keepDays 非法直接跳过，绝不抛出
+async function cleanupOld(state, cfg) {
+    const cap = cfg && cfg.capture;
+    if (!cap || !cap.dir) return;
+    if (!Number.isInteger(cap.keepDays) || cap.keepDays < 0) return;
+    if (!state.dirResolved) {
+        const r = resolveCaptureDir(cap.dir);
+        if (r.error) return;
+        state.dirResolved = r.dir;
+    }
+    const cutoff = dayShift(dayStr(), -cap.keepDays);
+    let names;
+    try { names = await fsp.readdir(state.dirResolved); } catch { return; }
+    for (const name of names) {
+        const day = fileDateOf(name);
+        if (!/^capture-/.test(name) || !day || day >= cutoff) continue;
+        try { await fsp.unlink(path.join(state.dirResolved, name)); }
+        catch (e) {
+            console.warn(`[${new Date().toISOString()}] 抓包清理: 删除 ${name} 失败(${e.code || e.message})`);
+        }
+    }
+}
+
+// 写盘入口（同步，绝不抛入调用方）：未开启或目录为空直接返回（空闲不变式：
+// 无目录无副作用，空串目录绝不进 resolveCaptureDir）。惰性解析目录（每次开启一次，
+// 失败告警一次并停摆至重新开启）；跨天或 (已写字节+本条) > maxFileSize 时滚动新序号
+// 文件；记录走 64 上界写队列，逐条 JSON 行压入 zstd。
+function ingest(state, cfg, record) {
+    try {
+        const cap = cfg && cfg.capture;
+        if (!state.enabled || !cap || !cap.dir) return;
+        if (state.dirError) return;                              // 目录不可用：本会话停摆
+        if (!state.dirResolved) {
+            const r = resolveCaptureDir(cap.dir);
+            if (r.error) {
+                state.dirError = r.error;
+                console.warn(`[${new Date().toISOString()}] 抓包: 目录创建失败(${r.error})，本会话不再落盘`);
+                return;
+            }
+            state.dirResolved = r.dir;
+            state.files = null;
+            cleanupOld(state, cap).catch(() => {});              // 开启时清理（不阻塞入口）
+        }
+        let line;
+        try { line = JSON.stringify(record); } catch { return; } // 循环引用等坏记录：丢本条
+        const size = Buffer.byteLength(line) + 1;                // 含换行的未压缩字节
+        const day = dayStr();
+        const prev = state.files;
+        // 滚动：跨天 / 上文件标毒 / 已有内容且放不下本条。空文件不滚动（否则死循环）
+        if (!prev || prev.poisoned || prev.day !== day
+            || (prev.bytes > 0 && cap.maxFileSize > 0 && prev.bytes + size > cap.maxFileSize)) {
+            if (prev) closeCurrent(state);
+            const startSeq = prev && prev.day === day ? prev.seq + 1 : 1;
+            state.files = openFile(state, day, startSeq);
+            if (prev && prev.day !== day) {
+                cleanupOld(state, cap).catch(() => {});          // 跨天清理（不阻塞入口）
+            }
+        }
+        const file = state.files;
+        const buf = Buffer.from(line + '\n', 'utf8');
+        if (enqueue(state, () => new Promise((resolve) => {
+            if (!file.zstd || file.poisoned || file.closed) return resolve(); // 已收尾/故障：丢
+            file.zstd.write(buf, () => resolve());               // 回调即下游已消化，天然背压
+        }))) {
+            file.bytes += size;                                  // 仅计入受理记录，滚动估算不失真
+        }
+    } catch (e) {
+        console.warn(`[${new Date().toISOString()}] 抓包: 写盘入口异常(${e.message})，丢弃本条`);
+    }
+}
+
 module.exports = {
     // 纯函数区
     resolveCaptureDir, maskHeaders, fileDateOf, makeName,
     // 状态机区（checkExpiry/armTimer 供测试假计时与缩短窗口重挂）
     createState, enable, disable, extend, checkExpiry, armTimer,
     noteStreamPoll, pushMem, memMetaSince, getDetail, reqInc, reqDec,
+    // 写流水线区（dayStr 供测试对齐文件名日期段）
+    ingest, closeCurrent, cleanupOld, dayStr,
 };

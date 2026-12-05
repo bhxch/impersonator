@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const zlib = require('node:zlib');
 const capture = require('./capture');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'capture-test-'));
@@ -43,11 +44,23 @@ describe('文件名', () => {
 });
 
 describe('抓包状态机', () => {
-    it('createState 初始态', () => {
-        assert.deepEqual(capture.createState(), {
-            enabled: false, expiresAt: 0, timer: null, mem: [], memBytes: 0,
-            lastStreamAt: 0, lastSeq: 0, activeRequests: 0,
-        });
+    it('createState 初始态(状态机 + 写盘链)', () => {
+        const s = capture.createState();
+        assert.equal(s.enabled, false);
+        assert.equal(s.expiresAt, 0);
+        assert.equal(s.timer, null);
+        assert.deepEqual(s.mem, []);
+        assert.equal(s.memBytes, 0);
+        assert.equal(s.lastStreamAt, 0);
+        assert.equal(s.lastSeq, 0);
+        assert.equal(s.activeRequests, 0);
+        // 写盘链初始态:未开文件 / 空队列 / 目录未探测
+        assert.equal(s.files, null);
+        assert.ok(s.queue instanceof Promise);
+        assert.equal(s.pending, 0);
+        assert.equal(s.warnedFull, false);
+        assert.equal(s.dirResolved, null);
+        assert.equal(s.dirError, null);
     });
 
     it('enable: durationMin=10080(一周分钟数)接受, expiresAt 为分钟毫秒映射', () => {
@@ -211,5 +224,190 @@ describe('抓包状态机', () => {
         assert.equal(s.activeRequests, 1);
         capture.reqDec(s); capture.reqDec(s);
         assert.equal(s.activeRequests, 0);                         // 不为负
+    });
+});
+
+// ---------------------------------------------------------------------------
+// 写盘链(Task 6): zstd 压缩落盘 / 有界写队列 / 滚动 / 过期清理
+// ---------------------------------------------------------------------------
+
+// 解压 .zst 文件为文本(读流管道收集)
+const readZst = (p) => new Promise((resolve, reject) => {
+    const chunks = [];
+    fs.createReadStream(p)
+        .pipe(zlib.createZstdDecompress())
+        .on('data', c => chunks.push(c))
+        .on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+        .on('error', reject);
+});
+
+// 轮询等待条件成立(createWriteStream 的 open 是异步的,文件名在盘上有时延)
+const until = async (fn, ms = 2000) => {
+    const t0 = Date.now();
+    while (!fn()) {
+        if (Date.now() - t0 > ms) throw new Error(`until 超时: ${fn}`);
+        await new Promise(r => setTimeout(r, 5));
+    }
+};
+
+describe('写盘链', () => {
+    const today = (() => {
+        const d = new Date();
+        return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+    })();
+
+    // 组装带掩码 header 的记录(生产中掩码发生在上游记录组装,测试对齐该形态)
+    const mkRecord = (id, tag) => ({
+        v: 1, t: 'T1', id, method: 'POST', path: '/v1/chat', endpoint: '/e', backend: 'b',
+        requestHeaders: capture.maskHeaders(['authorization', 'Bearer sk-secret-abcdef123456',
+            'content-type', 'application/json']),
+        responseHeaders: capture.maskHeaders(['set-cookie', 'sid=TOPSECRET-987654', 'x-ok', '1']),
+        requestBody: `{"tag":"${tag}"}`,
+    });
+
+    it('ingest 落盘: zstd 流成对记录/掩码保效/size 滚动新序号', async () => {
+        const s = capture.createState();
+        const cfg = { capture: { dir: path.join(tmp, 'pipe'), maxFileSize: 200, keepDays: 7 } };
+        capture.enable(s, 1);
+        try {
+            capture.ingest(s, cfg, mkRecord('a', 'a'.repeat(120)));   // 每条 >200B
+            capture.ingest(s, cfg, mkRecord('b', 'b'.repeat(120)));
+            capture.ingest(s, cfg, mkRecord('c', 'c'.repeat(120)));
+            await capture.closeCurrent(s);                            // 排空写队列再读盘
+            const files = fs.readdirSync(s.dirResolved)
+                .filter(n => /^capture-.*\.zst$/.test(n)).sort();
+            assert.ok(files.includes(`capture-${today}-001.zst`), files.join(','));
+            assert.ok(files.includes(`capture-${today}-002.zst`), files.join(','));
+            assert.ok(files.includes(`capture-${today}-003.zst`), files.join(','));
+            let all = '';
+            for (const f of files) {
+                const text = await readZst(path.join(s.dirResolved, f));
+                const lines = text.split('\n').filter(Boolean);
+                assert.equal(lines.length, 1, `${f}: 一文件一记录`);
+                const rec = JSON.parse(lines[0]);                     // 每行均可解析
+                assert.ok(Array.isArray(rec.requestHeaders));
+                assert.ok(Array.isArray(rec.responseHeaders));
+                all += text;
+            }
+            for (const leak of ['sk-secret-abcdef123456', 'TOPSECRET-987654']) {
+                assert.ok(!all.includes(leak), `明文凭据泄漏: ${leak}`);
+            }
+            assert.ok(all.includes('Bearer sk-s...3456'));            // 掩码形态在盘
+        } finally { capture.disable(s); }
+    });
+
+    it('空闲不变式: 未开启/空目录/无 cfg 不探测不落盘, 目录失败停摆, 坏记录不抛', () => {
+        const s = capture.createState();
+        const before = fs.readdirSync(tmp).sort();
+        capture.ingest(s, { capture: { dir: path.join(tmp, 'idle') } }, { id: 'x' }); // 未开启
+        assert.equal(fs.existsSync(path.join(tmp, 'idle')), false);
+        capture.enable(s, 1);
+        capture.ingest(s, { capture: { dir: '' } }, { id: 'x' });     // 空目录: 空串不进 resolveCaptureDir
+        capture.ingest(s, null, { id: 'x' });                         // 无 cfg: 不抛
+        capture.ingest(s, { capture: { dir: '/proc/nope/deeper' } }, { id: 'x' }); // 目录失败
+        assert.ok(s.dirError);                                        // 停摆至重新开启
+        capture.ingest(s, { capture: { dir: path.join(tmp, 'idle') } }, { id: 'x' }); // 停摆后不再探测
+        assert.equal(fs.existsSync(path.join(tmp, 'idle')), false);
+        assert.deepEqual(fs.readdirSync(tmp).sort(), before);         // 全程零目录副作用
+        capture.disable(s);
+        // 循环引用记录: 丢弃不抛(JSON.stringify 失败被吞)
+        const s2 = capture.createState();
+        capture.enable(s2, 1);
+        const cyc = {}; cyc.self = cyc;
+        capture.ingest(s2, { capture: { dir: path.join(tmp, 'circ'), maxFileSize: 1e9 } }, cyc);
+        // 目录建了但无文件(坏记录在 stringify 即被丢,未入队)
+        assert.deepEqual(fs.readdirSync(path.join(tmp, 'circ', 'impersonator')), []);
+        capture.disable(s2);
+    });
+
+    it('队列容量 64: 超限丢新记录仅告警一次, 排空后复位', async () => {
+        const s = capture.createState();
+        capture.enable(s, 1);
+        const cfg = { capture: { dir: path.join(tmp, 'cap'), maxFileSize: 1e9 } };
+        const warns = [];
+        const ow = console.warn; console.warn = m => warns.push(String(m));
+        try {
+            capture.ingest(s, cfg, mkRecord('first', 'HEAD'));
+            let gate;                                                 // 可控闸门卡住队头制造积压
+            const blocked = new Promise(r => { gate = r; });
+            s.queue = s.queue.then(() => blocked);
+            for (let i = 0; i < 70; i++) {
+                // pending 达 64 前受理 63 条(i=0..62),其余 7 条(i=63..69)被丢
+                capture.ingest(s, cfg, mkRecord(`drop-${i}`, i < 63 ? `KEEP-${i}` : 'DROPTAG'));
+            }
+            assert.equal(s.pending, 64);                              // 上界恰为 64
+            assert.equal(s.warnedFull, true);
+            assert.equal(warns.filter(w => w.includes('写队列已满')).length, 1); // 仅一次
+            gate();                                                   // 放行排空
+            await capture.closeCurrent(s);
+            assert.equal(s.pending, 0);
+            assert.equal(s.warnedFull, false);                        // 复位可再告警
+        } finally { console.warn = ow; capture.disable(s); }
+        const files = fs.readdirSync(s.dirResolved).filter(n => n.endsWith('.zst'));
+        assert.equal(files.length, 1);
+        const text = await readZst(path.join(s.dirResolved, files[0]));
+        assert.ok(text.includes('HEAD'));                             // 受理记录全部落盘
+        assert.ok(text.includes('KEEP-0'));
+        assert.ok(!text.includes('DROPTAG'));                         // 超限记录被丢
+    });
+
+    it('写盘故障降级: 流故障告警标毒, 下一条滚动新序号', async () => {
+        const s = capture.createState();
+        const cfg = { capture: { dir: path.join(tmp, 'fault'), maxFileSize: 1e9 } };
+        capture.enable(s, 1);
+        try {
+            capture.ingest(s, cfg, mkRecord('a', 'GOOD-A'));
+            s.files.stream.emit('error', Object.assign(new Error('boom'), { code: 'EIO' }));
+            assert.equal(s.files.poisoned, true);
+            capture.ingest(s, cfg, mkRecord('b', 'GOOD-B'));          // 毒文件不再写入
+            assert.equal(s.files.seq, 2);
+            await capture.closeCurrent(s);
+            const text = await readZst(path.join(s.dirResolved, `capture-${today}-002.zst`));
+            assert.ok(text.includes('GOOD-B'));
+            assert.ok(!text.includes('GOOD-A'));                      // 标毒文件的在途记录已丢
+        } finally { capture.disable(s); }
+    });
+
+    it('跨天滚动: files.day 落后时关旧开新, 序号顺延', async () => {
+        const s = capture.createState();
+        const cfg = { capture: { dir: path.join(tmp, 'day'), maxFileSize: 1e9 } };
+        capture.enable(s, 1);
+        try {
+            capture.ingest(s, cfg, mkRecord('a', 'OLD-DAY'));
+            await until(() => fs.existsSync(path.join(s.dirResolved, `capture-${today}-001.zst`)));
+            s.files.day = '19990101';                                 // 伪装为旧日期文件
+            capture.ingest(s, cfg, mkRecord('b', 'NEW-DAY'));         // 触发跨天滚动
+            await capture.closeCurrent(s);
+            const text1 = await readZst(path.join(s.dirResolved, `capture-${today}-001.zst`));
+            const text2 = await readZst(path.join(s.dirResolved, `capture-${today}-002.zst`));
+            assert.ok(text1.includes('OLD-DAY'));
+            assert.ok(text2.includes('NEW-DAY'));
+        } finally { capture.disable(s); }
+    });
+
+    it('KEEP_DAYS 清理: 预置过期文件被删, 今日文件与非 capture 文件不动', async () => {
+        const s = capture.createState();
+        const dir = capture.resolveCaptureDir(path.join(tmp, 'clean')).dir;
+        s.dirResolved = dir;
+        fs.writeFileSync(path.join(dir, 'capture-20260101-001.zst'), 'dummy');   // 过期
+        fs.writeFileSync(path.join(dir, `capture-${today}-009.zst`), 'dummy');   // 今日
+        fs.writeFileSync(path.join(dir, 'impersonator.env'), 'keep');            // 非 capture 前缀
+        await capture.cleanupOld(s, { capture: { dir, keepDays: 7 } });
+        assert.equal(fs.existsSync(path.join(dir, 'capture-20260101-001.zst')), false);
+        assert.equal(fs.existsSync(path.join(dir, `capture-${today}-009.zst`)), true);
+        assert.equal(fs.existsSync(path.join(dir, 'impersonator.env')), true);
+    });
+
+    it('清理单文件失败仅告警: 目录伪装的 capture-* 不删不中断', async () => {
+        const s = capture.createState();
+        const dir = capture.resolveCaptureDir(path.join(tmp, 'cleanfail')).dir;
+        s.dirResolved = dir;
+        fs.mkdirSync(path.join(dir, 'capture-20260101-002.zst'));     // 目录伪装成过期文件
+        const warns = [];
+        const ow = console.warn; console.warn = m => warns.push(String(m));
+        try { await capture.cleanupOld(s, { capture: { dir, keepDays: 7 } }); }
+        finally { console.warn = ow; }
+        assert.ok(fs.existsSync(path.join(dir, 'capture-20260101-002.zst')));
+        assert.ok(warns.some(w => w.includes('抓包清理')), warns.join('|'));
     });
 });
