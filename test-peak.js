@@ -194,6 +194,49 @@ describe('DST 结束时刻歧义（真实时区 America/New_York）', () => {
         assert.equal(peak.retryAfterSec(p, now), 2400);
     });
 
+    it('F5: 起点落缺口（start 02:30 被跳过）——切换前一日窗外 once 赦免不崩，终点为真实关窗', () => {
+        // 窗 [02:30,05:00) NY。03-14 快拨（02:00 EST→03:00 EDT）使 startMin=150 当日不存在
+        // → 旧实现切换日起点候选空 → 窗次被丢弃 → nextWindowOccurrence=null → 空指针（必红）。
+        // 起点回退 = guess_start(02:30Z) − offset(now=03-13 20:00Z，EST −5h) = 07:30Z；
+        // 物理开窗 = 跳变时刻 07:00Z（墙钟跳入 [03:00,05:00)），回退方向不早于物理起点、误差 ≤ δ，
+        // 且起点仅参与窗次选择/结束过滤，不影响计费终点。
+        // 终点：endMin=05:00 当日真实存在 = 05:00 EDT = 09:00Z（精确值，非近似）。
+        const p = winPeak(150, 300);
+        const now = Date.UTC(2027, 2, 13, 20, 0);
+        const until = peak.computeOnceUntilMs(p, now);
+        assert.ok(Number.isFinite(until), `once 赦免时点应为有限数值，收到 ${until}`);
+        assert.equal(until, Date.UTC(2027, 2, 14, 9, 0), '应取缺口窗次的真实关窗 09:00Z');
+    });
+
+    it('F5: 切换日当天窗外（01:00 EST）——once 赦免止于当日缺口窗次关窗，而非跨到次日', () => {
+        // now = 2027-03-14T06:00Z = 01:00 EST（分钟 60，窗外）。当日窗在跳变 07:00Z 物理开窗、
+        // 05:00 EDT = 09:00Z 关窗。旧实现当日起点候选空 → 落次日 03-15 09:00Z → 赦免跨过当日
+        // 整个窗次（与 F1(b) 对称的计费不安全方向）。回退后选中当日窗次，终点取真实关窗 09:00Z。
+        const p = winPeak(150, 300);
+        const now = Date.UTC(2027, 2, 14, 6, 0);
+        assert.equal(peak.computeOnceUntilMs(p, now), Date.UTC(2027, 2, 14, 9, 0));
+    });
+
+    it('F5: 切换日在窗路径不受起点缺口影响——Retry-After 至真实关窗（回归钉）', () => {
+        // now = 2027-03-14T07:30Z = 03:30 EDT（分钟 210 ∈ [150,300) 在窗）。在窗判定走
+        // minuteOfDayInTz、结束枚举只看 endMin——起点缺口不参与，windowEndMs 无需起点回退
+        // （核对结论：start 缺口对 windowEndMs 无影响）。endMin=05:00 当日存在 → 09:00Z；
+        // retryAfterSec = (09:00Z − 07:30Z) = 5400s（修复前后均须成立）。
+        const p = winPeak(150, 300);
+        const now = Date.UTC(2027, 2, 14, 7, 30);
+        assert.equal(peak.retryAfterSec(p, now), 5400);
+    });
+
+    it('F5: 起点终点同落缺口（02:10–02:50）——切换日窗次不存在时枚举扩到第三日，不崩', () => {
+        // 双缺口极端：[02:10,02:50) 整窗落在缺口内 → 切换日（03-14）该窗次物理上不存在
+        // （墙钟从未进入窗）：起点回退 07:10Z 的终点回退（offset 已切 −4h）早于起点被正确丢弃；
+        // 起点枚举扩到当日/次日/第三日（[0,1,2]），取 03-15 真实窗次：
+        // 02:10 EDT = 06:10Z 开、02:50 EDT = 06:50Z 关 → 赦免终点 06:50Z。旧实现 null 崩溃必红。
+        const p = winPeak(130, 170);
+        const now = Date.UTC(2027, 2, 13, 20, 0);
+        assert.equal(peak.computeOnceUntilMs(p, now), Date.UTC(2027, 2, 15, 6, 50));
+    });
+
     it('非 DST 日对照（2026-06-15 全日 EDT，同窗行为不变）', () => {
         const p = winPeak(0, 90);
         const now = Date.UTC(2026, 5, 15, 5, 15); // 01:15 EDT

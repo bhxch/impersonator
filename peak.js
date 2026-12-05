@@ -196,16 +196,22 @@ function windowEndMs(parsedPeak, win, nowMs) {
     return best;
 }
 
-// 下一将开始的窗次:对每窗 startMin 枚举当日/次日的合法开始候选,取大于 now 的最小开始时刻;
+// 下一将开始的窗次:对每窗 startMin 枚举当日/次日/第三日([0,1,2],第三日覆盖「起止同落缺口」
+// 这类切换日窗次整体缺席的极端配置)的合法开始候选,取大于 now 的最小开始时刻;
 // 其结束 = 直窗同日 endMin、跨午夜窗次日凌晨(endMin 的 dayOffset + 1),在该日的结束候选中取
 // 大于该次开始的最小者;该日候选为空(endMin 落缺口)时以 startMs 处 offset 首估回退近似结束,
 // 窗次不丢弃——丢弃会使 computeOnceUntilMs/retryAfterSec 空指针,或令豁免跨到后续窗次。
+// 起点候选为空(startMin 落缺口,F5 与结束侧对称)同理以 anchor 处 offset 回退:now 早于跳变时
+// 落点 ≥ 物理开窗(= 跳变时刻),now 已过跳变时回退值必落过去而被 >now 过滤,让位真实候选;
+// 起点仅影响窗次选择与结束过滤,计费口径(闸门分钟判定/豁免终点)不依赖它。
 // 全部结束候选不晚于开始时放弃该候选(Math.min 空集为 Infinity,不得入榜)。
 function nextWindowOccurrence(parsedPeak, nowMs) {
     let best = null;
     for (const win of parsedPeak.windows) {
-        for (const dayOffset of [0, 1]) {
-            for (const startMs of epochCandidatesForTzMinute(parsedPeak.tz, nowMs, win.startMin, dayOffset)) {
+        for (const dayOffset of [0, 1, 2]) {
+            let starts = epochCandidatesForTzMinute(parsedPeak.tz, nowMs, win.startMin, dayOffset);
+            if (!starts.length) starts = [gapFallbackEpoch(parsedPeak.tz, nowMs, win.startMin, dayOffset, nowMs)];
+            for (const startMs of starts) {
                 if (startMs <= nowMs) continue;
                 const endDayOffset = win.startMin < win.endMin ? dayOffset : dayOffset + 1;
                 let ends = epochCandidatesForTzMinute(parsedPeak.tz, nowMs, win.endMin, endDayOffset);
@@ -221,11 +227,14 @@ function nextWindowOccurrence(parsedPeak, nowMs) {
 
 /**
  * once/until 赦免时点(spec §5.3):在窗内 → 当前窗次结束;窗外 → 下一将开始窗次的结束。
+ * 三日窗枚举下 nextWindowOccurrence 不会返回 null(任一合法配置的窗在任意非切换日必出现,
+ * 三日中至少两日非切换日);null 守卫为纯防御,发生时即时过期(方向安全,不放大豁免)。
  */
 function computeOnceUntilMs(parsedPeak, nowMs) {
     const win = activeWindow(parsedPeak, nowMs);
     if (win) return windowEndMs(parsedPeak, win, nowMs);
-    return nextWindowOccurrence(parsedPeak, nowMs).endMs;
+    const next = nextWindowOccurrence(parsedPeak, nowMs);
+    return next ? next.endMs : nowMs;
 }
 
 /**
@@ -234,7 +243,8 @@ function computeOnceUntilMs(parsedPeak, nowMs) {
  */
 function retryAfterSec(parsedPeak, nowMs) {
     const win = activeWindow(parsedPeak, nowMs);
-    const endMs = win ? windowEndMs(parsedPeak, win, nowMs) : nextWindowOccurrence(parsedPeak, nowMs).endMs;
+    const next = win ? null : nextWindowOccurrence(parsedPeak, nowMs);
+    const endMs = win ? windowEndMs(parsedPeak, win, nowMs) : (next ? next.endMs : nowMs);
     return Math.max(1, Math.ceil((endMs - nowMs) / 1000));
 }
 
