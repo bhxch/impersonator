@@ -10,8 +10,10 @@
 运维者希望对指定目标配置「高峰时段」：段内请求不转发上游、直接本地返回 429，
 保证只在低峰计费窗口产生消耗。两个补充诉求：
 
-1. 供应商偶尔搞福利（限时免除峰时差价），需要「赦免一次」操作——只赦免当前
-   （若正在段内）或下一个高峰段这一个窗次，纯内存态、不回写配置、重启失效。
+1. 供应商偶尔搞福利（限时免除峰时差价），需要「赦免」操作，两种形态：**赦免
+   一次**（当前若在段内则赦免至本窗结束，否则赦免下一个高峰段这个窗次）或
+   **赦免至指定时刻**（到指定日期时间前一律放行，跨多个窗次）。纯内存态、
+   不回写配置、重启失效。
 2. 高峰时段可在 `/_admin` 页面配置并持久化（走现有 sudo 写链）。
 
 作用目标分三层：backend（凡解析到该后端即拦）、endpoint（该入口全部请求）、
@@ -27,8 +29,8 @@ mapping（入口内特定映射）。三层独立配置，任一层生效即拦�
 - peak 配置走完整热重载管线（SIGHUP 与网页保存一致），校验失败保留旧配置。
 - backend 层绑定经 ENDPOINTS_FILE 网页编辑并持久化（方案 B）；env 的
   `BACKENDS[id].peak` 作为未配 ENDPOINTS_FILE 部署的回退形态。
-- 「赦免一次 / 撤销赦免」：sudo 守卫的运行时内存态 API（仿抓包开关），审计日志，
-  进程重启清零。
+- 「赦免（一次 / 至指定时刻）/ 撤销赦免」：sudo 守卫的运行时内存态 API
+  （仿抓包开关），审计日志，进程重启清零。
 - Playground 解析预览附带 peak 判定结果（会拦/放行 + 原因）。
 
 ### 非目标
@@ -165,9 +167,12 @@ env 中所有 `BACKENDS[id].peak` 一律不生效（文件数组旧形态 = back
 - key 规则（稳定标识，重载后不漂移）：backend `b:<id>`；endpoint `e:<path>`；
   mapping `m:<epPath>::<pattern>`。同 endpoint 同 pattern 的重复映射共享一条
   豁免（可接受，文档注明）。
-- `POST /_admin/api/peak/exempt`：body `{level, key}`；sudo 守卫 +
+- `POST /_admin/api/peak/exempt`：body `{level, key, mode, until?}`——
+  `mode:'once'` 无附加参数，服务端按 §5.3 语义计算窗次结束时刻；`mode:'until'`
+  必带 `until`（绝对时刻 epoch 毫秒），须晚于当前时刻否则 400。两种形态殊途同归：
+  Map 里写同一个 `exemptUntil`（后写覆盖先写），撤销即删除。sudo 守卫 +
   `endpointsFileAvailable` 无关（内存态不依赖文件）；写审计日志（console.log，
-  对齐抓包审计）；响应 `{exemptUntil}`。
+  对齐抓包审计，含 mode 与 until）；响应 `{exemptUntil}`。
 - `POST /_admin/api/peak/revoke`：同参，删除条目；sudo + 审计。
 - 状态展示不新增轮询流：GET `/_admin/api/config` 增加 `peak` 段——全部已知
   绑定 `{level, key, label, source: 'file'|'env', effective: bool, tz,
@@ -175,12 +180,16 @@ env 中所有 `BACKENDS[id].peak` 一律不生效（文件数组旧形态 = back
   ENDPOINTS_FILE 覆盖」的条目，面板照列但显式标注「未生效（被文件覆盖）」
   且禁用赦免/撤销按钮——防止运维者误以为该后端受保护。前端本地按分钟粒度
   计算在窗状态并渲染（抓包倒计时同款手法）。
+- 赦免时刻的展示与输入均用浏览器本地时区（datetime-local 控件解析为绝对
+  epoch 提交，展示时附本地时区标注）；peak 窗口时间仍按绑定 tz 展示并标注
+  时区，两者并存各有标注，不混排。
 
 ### 5.5 前端（admin.html 内演进）
 
 - 配置查看区新增「高峰时段」面板：三层全部绑定列表——目标 / 来源(file/env) /
   时段摘要（`08:30–00:30 Asia/Shanghai`）/ 状态（`段内·剩 mm` / `段外` /
-  `已赦免至 HH:MM`）/ 操作（赦免一次 · 撤销，仅 sudo 提权后可用）。
+  `已赦免至 <时刻>`）/ 操作（赦免一次 · 赦免至…（datetime-local 选择）· 撤销，
+  仅 sudo 提权后可用）。
 - 编辑入口：endpoint / mapping 编辑模态各加 peak 字段（复用窗口列表编辑构件，
   新建 `buildPeakEditor`）；backend 表格行加「高峰」按钮开独立模态——只含
   peak 字段，PUT payload 增加 `backendPeaks`，走同一条保存链。
@@ -231,10 +240,12 @@ env 中所有 `BACKENDS[id].peak` 一律不生效（文件数组旧形态 = back
   `inWindow`（正序、跨午夜、边界含头不含尾）；tz 分钟数与 epoch 换算；
   key 规则；赦免时点（窗内→本窗末 / 窗外→下窗末，含跨午夜窗）。
 - **集成**（spawn 子实例，仿 test-admin-integration.js）：
-  - 配 endpoint peak（tz 取 UTC、窗口覆盖测试时刻）→ 携模型请求 429 +
-    `Retry-After` 头 + echo 上游 `__requests` 零转发断言；无模型请求放行；
-  - `POST peak/exempt` → 放行；`revoke` → 复拦；SIGHUP 后豁免仍在；重启子
-    实例后豁免清零；
+  - 配 endpoint peak（tz 取 UTC、窗口覆盖测试时刻）→ POST 请求 429 +
+    `Retry-After` 头 + echo 上游 `__requests` 零转发断言；`GET`（如
+    `/v1/models` 列表类）放行；
+  - `POST peak/exempt`（once）→ 放行至本/下一窗次结束、过后复拦；`until`
+    形态 → 跨多个窗次持续放行、时刻过后复拦，`until` 早于当前时刻 → 400；
+    `revoke` → 复拦；SIGHUP 后豁免仍在；重启子实例后豁免清零；
   - backend 层 `BACKENDS[id].peak` 生效；配 ENDPOINTS_FILE（对象形态含
     backendPeaks）后 env peak 失效并有告警；`backendPeaks` 引用未知 backend
     → PUT 400 / 重载拒旧；
@@ -273,3 +284,13 @@ builder check 提出 4 问，均属实现正确性/契约层面，按项目既�
    后比较，相邻不算重叠），运行期不做「取最早/最晚结束」的猜测。（见 §5.1）
 4. **不生效 env peak 的面板呈现**：照列 + 「未生效（被文件覆盖）」徽标 +
    禁用赦免按钮，config API 每条带 `effective` 标志。（见 §5.4）
+
+## 12. 修订拍板记录（2026-12-05）
+
+- **赦免模式扩展（需求方拍板）**：赦免由单一「一次」扩展为两种形态——
+  `once`（当前/下一窗次）与 `until`（至指定日期时刻前一律放行）。内存态
+  本就只存 `exemptUntil` 时间戳，两形态统一为「算出或直给时间戳」，后写覆盖、
+  撤销即清。（见 §1/§2/§5.4/§5.5/§8）
+- **过闸标准确认（需求方问询）**：`GET /v1/models` 列表类请求**放行**——
+  按方法过闸（§4.4），GET/HEAD/OPTIONS 永不拦；模型仅在路径中的 POST 消费
+  请求（如 `POST /v1/complete/<model>`）照拦。
