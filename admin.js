@@ -73,23 +73,34 @@ function issueSession(password, ttlSec = 7 * 24 * 3600) {
 }
 
 /**
- * 校验会话 JWT：验签（timingSafeEqual）+ 验 exp
+ * JWT 通用校验骨架（会话/sudo 共用）：三段段检查 + timingSafeEqual 验签 + payload 解析，
+ * payload 附加条件由 extraCheck 谓词表达（会话无附加、sudo 要求 sudo===true），
+ * exp 时效（number 且严格大于当前秒）共用。通过返回 payload 对象，任何失败返回 null。
  */
-function verifySession(token, password) {
-    if (typeof token !== 'string') return false;
+function verifyJwt(token, key, extraCheck) {
+    if (typeof token !== 'string') return null;
     const parts = token.split('.');
-    if (parts.length !== 3) return false;
+    if (parts.length !== 3) return null;
     const [h, p, s] = parts;
-    if (!h || !p || !s) return false;
-    const expected = sign(sessionKey(password), `${h}.${p}`);
+    if (!h || !p || !s) return null;
+    const expected = sign(key, `${h}.${p}`);
     const a = Buffer.from(s), b = Buffer.from(expected);
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
     try {
         const payload = JSON.parse(Buffer.from(p, 'base64url').toString('utf8'));
-        return typeof payload.exp === 'number' && payload.exp > Math.floor(Date.now() / 1000);
+        return (extraCheck(payload) && typeof payload.exp === 'number' && payload.exp > Math.floor(Date.now() / 1000))
+            ? payload
+            : null;
     } catch {
-        return false;
+        return null;
     }
+}
+
+/**
+ * 校验会话 JWT（布尔投影）：验签 + 验 exp
+ */
+function verifySession(token, password) {
+    return verifyJwt(token, sessionKey(password), () => true) !== null;
 }
 
 const sudoKey = (password) =>
@@ -111,22 +122,7 @@ function issueSudo(password, ttlSec = 900) {
  * 无效/过期/签名不符返回 null。verifySudo 为其布尔投影，config 的 sudoExpiresAt 取 payload.exp。
  */
 function sudoPayload(token, password) {
-    if (typeof token !== 'string') return null;
-    const parts = token.split('.');
-    if (parts.length !== 3) return null;
-    const [h, p, s] = parts;
-    if (!h || !p || !s) return null;
-    const expected = sign(sudoKey(password), `${h}.${p}`);
-    const a = Buffer.from(s), b = Buffer.from(expected);
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
-    try {
-        const payload = JSON.parse(Buffer.from(p, 'base64url').toString('utf8'));
-        return (payload.sudo === true && typeof payload.exp === 'number' && payload.exp > Math.floor(Date.now() / 1000))
-            ? payload
-            : null;
-    } catch {
-        return null;
-    }
+    return verifyJwt(token, sudoKey(password), (pl) => pl.sudo === true);
 }
 
 /**

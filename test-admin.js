@@ -1,5 +1,6 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('fs');
 const path = require('path');
 const admin = require('./admin');
@@ -106,7 +107,7 @@ describe('JWT session', () => {
 });
 
 describe('sudo 会话', () => {
-    it('签发/验签/过期/换口令失效/sudo 标记', () => {
+    it('签发/验签/过期/换口令失效', () => {
         const t = admin.issueSudo('sp1', 2);
         assert.equal(admin.verifySudo(t, 'sp1'), true);
         assert.equal(admin.verifySudo(t, 'sp2'), false);      // 换口令失效
@@ -114,9 +115,23 @@ describe('sudo 会话', () => {
         const expired = admin.issueSudo('sp1', -1);
         assert.equal(admin.verifySudo(expired, 'sp1'), false);
     });
+    it('缺 sudo 标记的合法签名 token 被拒（手签锁定 payload 附加条件）', () => {
+        // 按 sudo 密钥域手工签发无 sudo 字段的 payload：验签可通过，缺标记必须拒绝
+        const key = crypto.createHash('sha256').update('impersonator-sudo:sp1').digest();
+        const h = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+        const now = Math.floor(Date.now() / 1000);
+        const p = Buffer.from(JSON.stringify({ iat: now, exp: now + 60 })).toString('base64url');
+        const s = crypto.createHmac('sha256', key).update(`${h}.${p}`).digest('base64url');
+        assert.equal(admin.verifySudo(`${h}.${p}.${s}`, 'sp1'), false);
+        assert.equal(admin.sudoPayload(`${h}.${p}.${s}`, 'sp1'), null);
+    });
     it('与 admin 会话密钥域隔离: admin token 不能过 sudo 验证', () => {
         const at = admin.issueSession('sp1', 60);
         assert.equal(admin.verifySudo(at, 'sp1'), false);
+    });
+    it('反向隔离: sudo token 不能过 admin 会话验证', () => {
+        const st = admin.issueSudo('sp1', 60);
+        assert.equal(admin.verifySession(st, 'sp1'), false);
     });
 });
 
