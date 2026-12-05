@@ -170,6 +170,11 @@ input[type="checkbox"], input[type="radio"] {
 .peak-window-row { display: flex; align-items: center; gap: 6px; margin: 4px 0; }
 .peak-window-row input[type="time"] { width: 104px; }
 .peak-summary { font-size: 13px; }
+/* 高峰状态面板（区块 13）：行内展开的「赦免至指定时刻」输入行 */
+.peak-ops { white-space: normal; }
+.peak-exempt-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
+.peak-exempt-row input[type="datetime-local"] { padding: 4px 8px; font-size: 13px; }
+.peak-status { white-space: normal; }
 /* 批量操作底栏（选中 ≥1 行时常驻） */
 .bulk-bar {
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
@@ -300,6 +305,23 @@ input[type="checkbox"], input[type="radio"] {
             <p id="backends-empty" class="empty-note hidden">无后端配置</p>
         </div>
 
+        <!-- 高峰时段面板：GET config 的 peak.bindings 驱动（渲染与赦免操作见区块 13） -->
+        <div id="peak-section" class="hidden">
+            <h2>高峰时段</h2>
+            <div class="card table-card">
+                <div class="table-wrap">
+                    <table id="peak-table">
+                        <thead>
+                            <tr><th>目标</th><th>来源</th><th>时段</th><th>状态</th><th>操作</th></tr>
+                        </thead>
+                        <tbody id="peak-tbody"></tbody>
+                    </table>
+                </div>
+                <p id="peak-empty" class="empty-note hidden">当前无高峰绑定（在后端/端点/映射编辑器中配置 peak 后出现）</p>
+                <p id="peak-error" class="error-line hidden"></p>
+            </div>
+        </div>
+
         <h2>端点</h2>
         <p id="ep-edit-note" class="ctrl-note hidden"></p>
         <!-- 编辑工具栏：sudoEnabled && endpointsFileAvailable 才显示（驱动显隐见 renderEditGate） -->
@@ -339,6 +361,10 @@ input[type="checkbox"], input[type="radio"] {
                 <div class="pg-row">
                     <span class="pg-label">目标后端</span>
                     <span id="pg-backend"></span>
+                </div>
+                <div id="pg-peak-row" class="pg-row hidden">
+                    <span class="pg-label">高峰判定</span>
+                    <span id="pg-peak"></span>
                 </div>
                 <p id="pg-backend-warn" class="warn-line hidden">后端未配置（检查映射或 default_backend）</p>
             </div>
@@ -492,6 +518,8 @@ input[type="checkbox"], input[type="radio"] {
     var pgProtoBadge = document.getElementById('pg-proto-badge');
     var pgFinalModel = document.getElementById('pg-final-model');
     var pgBackend = document.getElementById('pg-backend');
+    var pgPeakRow = document.getElementById('pg-peak-row');
+    var pgPeak = document.getElementById('pg-peak');
     var pgBackendWarn = document.getElementById('pg-backend-warn');
 
     var sudoBadge = document.getElementById('sudo-badge');
@@ -851,7 +879,29 @@ input[type="checkbox"], input[type="radio"] {
             show(pgProtoBadge);
         }
 
+        renderResolvePeak(r.peak); // 高峰判定行（peak 为 null 时隐藏）
+
         show(pgResult);
+    }
+
+    // 高峰判定行：peak = null | {blocked, level, key, label, exemptUntil}（按当前时刻模拟 POST
+    // 的三层判定）。blocked → 高峰拦截徽标 + 级别与命中层 label；否则放行，被赦免放行时附截止时刻
+    function renderResolvePeak(peak) {
+        if (!peak) {
+            hide(pgPeakRow);
+            return;
+        }
+        pgPeak.textContent = '';
+        if (peak.blocked) {
+            pgPeak.appendChild(badge('高峰拦截', 'badge-warn'));
+            pgPeak.appendChild(el('span', '', '级别=' + peak.level + ' ' + peak.label));
+        } else {
+            pgPeak.appendChild(badge('放行', 'badge-ok'));
+            if ((peak.exemptUntil || 0) > Date.now()) {
+                pgPeak.appendChild(el('span', 'muted', '已赦免至 ' + new Date(peak.exemptUntil).toLocaleString()));
+            }
+        }
+        show(pgPeakRow);
     }
 
     async function doResolve() {
@@ -887,6 +937,7 @@ input[type="checkbox"], input[type="radio"] {
         sudoEnabled: false, sudoActive: false, sudoExpiresAtMs: 0,
         captureAvailable: false, captureEnabled: false, captureExpiresAtMs: 0,
         endpointsFileAvailable: false,
+        peakBindings: [], // GET config 的 peak.bindings（区块 13 高峰面板渲染源）
     };
     var tickTimer = null;    // 全局唯一 1s 倒计时器（ensureTicker 保证单例，不叠加）
     var expireRefreshAt = 0; // 到期触发重拉 config 的去抖时间戳
@@ -972,6 +1023,7 @@ input[type="checkbox"], input[type="radio"] {
         renderCapture();
         renderEditGate();
         renderCaptureStreamGate();
+        renderPeakPanel(); // 高峰状态面板（区块 13）：每 tick 重算状态本地判定
     }
 
     // 写接口 403 且文案含 sudo 时由 fetchJSON 全局挂钩调用：弹出提权表单并聚焦输入框
@@ -1953,6 +2005,7 @@ input[type="checkbox"], input[type="radio"] {
             backendsMap = res.data.backends || {};
             serverEndpoints = Array.isArray(res.data.endpoints) ? res.data.endpoints : [];
             serverBackendPeaks = res.data.backendPeaks; // normalizePeaksMap 在 resetEditState 内整形兜底
+            state.peakBindings = res.data.peak && Array.isArray(res.data.peak.bindings) ? res.data.peak.bindings : [];
             if (typeof res.data.rev === 'string') savedRev = res.data.rev;
             // 有未保存编辑时保留 working（避免重拉静默丢弃用户输入，如提权成功后的重拉）；
             // 干净状态下重建工作副本，与最新服务端权威数据对齐
@@ -3092,6 +3145,261 @@ input[type="checkbox"], input[type="radio"] {
         }
         capLastSudoLive = live;
         ensureCapPoller();
+    }
+
+    // --- 区块 13：高峰时段状态面板（peak.bindings 只读展示 + 赦免/撤销操作） ---
+    // 数据源 state.peakBindings（loadConfig 存入），条目 {level, key, label, source, effective,
+    // tz, windowsRaw, exemptUntil}（exemptUntil 为 epoch ms，0 = 无赦免）。状态判定纯本地，
+    // 浏览器 Intl 时区数学与服务端 peak.js 同款（直窗/跨午夜统一式）。
+    // 挂 renderAdminState 每 tick 而非独立 60s interval，理由：
+    // 1) sudo 提权/降级翻转须即时反映到操作按钮门控（60s interval 最长滞后一分钟，不可接受）；
+    // 2) 「段内·剩 mm:ss」每秒跳动，与抓包「运行中·剩余」倒计时观感一致；
+    // 3) 开销有两层化解——全量重建仅在指纹（绑定数据 + canEdit + sudoLive）变化时发生，
+    //    常态 tick 只对状态单元格 setText（同值跳过 DOM 写），行内展开输入不会被重建打断。
+    var peakSection = document.getElementById('peak-section');
+    var peakTable = document.getElementById('peak-table');
+    var peakTbody = document.getElementById('peak-tbody');
+    var peakEmpty = document.getElementById('peak-empty');
+    var peakError = document.getElementById('peak-error');
+    var peakRenderKey = null; // 上次全量重建的输入指纹
+    var peakStatusNodes = []; // [{node, b}] 状态单元格引用，refreshPeakStatuses 每 tick 更新
+
+    // 'HH:MM' → 当日分钟数；非法返回 null（服务端已权威校验，此处防御语义按不命中兜底）
+    function peakParseHHMM(s) {
+        var m = /^(\d{1,2}):(\d{2})$/.exec(String(s));
+        if (!m) return null;
+        var v = Number(m[1]) * 60 + Number(m[2]);
+        return (v >= 0 && v < 1440) ? v : null;
+    }
+
+    // nowMs 在 tz（空 = 浏览器本地时区）的当日分钟数 0..1439；hour % 24 归一个别 ICU 输出的 '24'
+    function peakMinuteOfDay(tz, nowMs) {
+        var opts = { hour12: false, hour: '2-digit', minute: '2-digit' };
+        if (tz) opts.timeZone = tz;
+        var hour = 0, minute = 0;
+        new Intl.DateTimeFormat('en-US', opts).formatToParts(new Date(nowMs)).forEach(function (p) {
+            if (p.type === 'hour') hour = Number(p.value) % 24;
+            else if (p.type === 'minute') minute = Number(p.value);
+        });
+        return hour * 60 + minute;
+    }
+
+    // tz 本地墙钟的年月日
+    function peakYmdInTz(tz, ms) {
+        var opts = { year: 'numeric', month: '2-digit', day: '2-digit' };
+        if (tz) opts.timeZone = tz;
+        var map = {};
+        new Intl.DateTimeFormat('en-US', opts).formatToParts(new Date(ms)).forEach(function (p) {
+            map[p.type] = p.value;
+        });
+        return { y: Number(map.year), mo: Number(map.month), d: Number(map.day) };
+    }
+
+    // ms 时刻 tz（空 = 本地）的 UTC 偏移毫秒数：tz 本地墙钟视作 UTC 与真实 epoch 之差
+    function peakTzOffsetMs(tz, ms) {
+        var opts = { year: 'numeric', month: '2-digit', day: '2-digit', hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' };
+        if (tz) opts.timeZone = tz;
+        var map = {};
+        new Intl.DateTimeFormat('en-US', opts).formatToParts(new Date(ms)).forEach(function (p) {
+            map[p.type] = p.value;
+        });
+        return Date.UTC(Number(map.year), Number(map.month) - 1, Number(map.day), Number(map.hour) % 24, Number(map.minute), Number(map.second)) - ms;
+    }
+
+    // tz 当地「anchor ± dayOffset 天」那日的 minute 分钟对应的 epoch ms
+    function peakEpochForTzMinute(tz, anchorMs, minute, dayOffset) {
+        var d = peakYmdInTz(tz, anchorMs);
+        return Date.UTC(d.y, d.mo - 1, d.d + dayOffset, Math.floor(minute / 60), minute % 60) - peakTzOffsetMs(tz, anchorMs);
+    }
+
+    // 含头不含尾；跨午夜窗（start > end）为 m ≥ start || m < end
+    function peakInWindow(minute, startMin, endMin) {
+        return startMin < endMin
+            ? minute >= startMin && minute < endMin
+            : minute >= startMin || minute < endMin;
+    }
+
+    // 当前窗次结束时刻：枚举 endMin 当日/次日候选取 > now 的最小（直窗次日候选必更晚，语义不变）
+    function peakWindowEndMs(tz, endMin, nowMs) {
+        var best = Infinity;
+        [0, 1].forEach(function (off) {
+            var t = peakEpochForTzMinute(tz, nowMs, endMin, off);
+            if (t > nowMs && t < best) best = t;
+        });
+        return best;
+    }
+
+    // 绑定 b 的在窗状态 {inside, endMs}（endMs 仅 inside 时有意义）
+    function peakWindowStatus(b, nowMs) {
+        var m = peakMinuteOfDay(b.tz, nowMs);
+        var wins = Array.isArray(b.windowsRaw) ? b.windowsRaw : [];
+        for (var i = 0; i < wins.length; i++) {
+            var s = peakParseHHMM(wins[i].start);
+            var e = peakParseHHMM(wins[i].end);
+            if (s === null || e === null || s === e) continue;
+            if (peakInWindow(m, s, e)) return { inside: true, endMs: peakWindowEndMs(b.tz, e, nowMs) };
+        }
+        return { inside: false, endMs: 0 };
+    }
+
+    // 状态单元格文本：已赦免 > 段内（剩 mm:ss） > 段外
+    function peakStatusText(b, nowMs) {
+        if ((b.exemptUntil || 0) > nowMs) return '已赦免至 ' + new Date(b.exemptUntil).toLocaleString();
+        var st = peakWindowStatus(b, nowMs);
+        return st.inside ? '段内·剩 ' + fmtMMSS(st.endMs - nowMs) : '段外';
+    }
+
+    function refreshPeakStatuses() {
+        var nowMs = Date.now();
+        peakStatusNodes.forEach(function (item) {
+            setText(item.node, peakStatusText(item.b, nowMs));
+        });
+    }
+
+    function rebuildPeakTable(bindings) {
+        peakTbody.textContent = '';
+        peakStatusNodes = [];
+        if (bindings.length === 0) {
+            hide(peakTable);
+            show(peakEmpty);
+            return;
+        }
+        show(peakTable);
+        hide(peakEmpty);
+        bindings.forEach(function (b) {
+            peakTbody.appendChild(buildPeakRow(b));
+        });
+    }
+
+    function renderPeakPanel() {
+        var bindings = state.peakBindings;
+        // 显隐规则：无绑定且不可编辑时整个面板隐藏（可编辑者需看到「当前无绑定」的确认）
+        var visible = bindings.length > 0 || canEdit();
+        setHidden(peakSection, !visible);
+        if (!visible) {
+            peakTbody.textContent = '';
+            peakStatusNodes = [];
+            peakRenderKey = null;
+            return;
+        }
+        // 指纹未变不重建：行内展开的 datetime-local 输入不被常态 tick 打断
+        var key = JSON.stringify(bindings) + '|' + canEdit() + '|' + sudoLive();
+        if (key !== peakRenderKey) {
+            peakRenderKey = key;
+            rebuildPeakTable(bindings);
+        }
+        refreshPeakStatuses();
+    }
+
+    // 单行：目标（level 徽标 + label）/ 来源（file|env）/ 时段（复用 Task 6 peakSummary 摘要）/
+    // 状态 / 操作三钮。effective:false 行徽标替代状态判定（不拦请求，无段内段外语义），
+    // 且与未提权一起禁用全部操作按钮（两层禁用取或）
+    function buildPeakRow(b) {
+        var tr = document.createElement('tr');
+        var targetTd = document.createElement('td');
+        targetTd.appendChild(badge(b.level, b.level === 'backend' ? 'badge-accent' : ''));
+        targetTd.appendChild(el('code', 'mono', b.label));
+        tr.appendChild(targetTd);
+        tr.appendChild(el('td', '', b.source === 'env' ? 'env' : 'file'));
+        var winTd = document.createElement('td');
+        winTd.appendChild(el('span', 'peak-summary mono', peakSummary({ tz: b.tz, windows: b.windowsRaw })));
+        tr.appendChild(winTd);
+        var statusTd = document.createElement('td');
+        statusTd.className = 'peak-status';
+        if (b.effective === false) {
+            statusTd.appendChild(badge('未生效（被文件覆盖）', 'badge-warn'));
+        } else {
+            var st = el('span', 'peak-status-text');
+            peakStatusNodes.push({ node: st, b: b });
+            statusTd.appendChild(st);
+        }
+        tr.appendChild(statusTd);
+        var opsTd = document.createElement('td');
+        opsTd.className = 'cell-ops peak-ops';
+        var gated = b.effective === false || !sudoLive();
+        opsTd.appendChild(actionBtn('赦免一次', '赦免至当前（或下一）窗次结束，重启后失效', gated,
+            function () { peakPost('/_admin/api/peak/exempt', { level: b.level, key: b.key, mode: 'once' }, '赦免失败'); }));
+        opsTd.appendChild(actionBtn('赦免至…', '赦免至指定时刻（按浏览器本地时区解释）', gated,
+            function () { togglePeakExemptRow(opsTd, b); }));
+        opsTd.appendChild(actionBtn('撤销', '撤销该绑定的赦免', gated,
+            function () { peakPost('/_admin/api/peak/revoke', { level: b.level, key: b.key }, '撤销失败'); }));
+        tr.appendChild(opsTd);
+        return tr;
+    }
+
+    // epoch ms → datetime-local 本地值（YYYY-MM-DDTHH:MM，浏览器本地时区语义）
+    function peakLocalInputValue(ms) {
+        var d = new Date(ms);
+        var p = function (n) { return (n < 10 ? '0' : '') + n; };
+        return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+            + 'T' + p(d.getHours()) + ':' + p(d.getMinutes());
+    }
+
+    // 「赦免至…」行内展开：datetime-local 预填 1 小时后 + 本地时区标注 + 确认/取消；
+    // 展开态由 renderPeakPanel 指纹保护（指纹不变不重建），全表仅此一行展开
+    function togglePeakExemptRow(opsTd, b) {
+        var existed = opsTd.querySelector('.peak-exempt-row');
+        if (existed) { existed.parentNode.removeChild(existed); return; }
+        Array.prototype.forEach.call(peakTbody.querySelectorAll('.peak-exempt-row'), function (n) {
+            n.parentNode.removeChild(n);
+        });
+        var row = el('div', 'peak-exempt-row');
+        var input = document.createElement('input');
+        input.type = 'datetime-local';
+        input.value = peakLocalInputValue(Date.now() + 3600000);
+        input.setAttribute('aria-label', '赦免截止时刻 ' + b.label);
+        var okBtn = el('button', 'btn-sm', '确认赦免');
+        okBtn.type = 'button';
+        var syncOk = function () {
+            var t = input.value ? new Date(input.value).getTime() : NaN;
+            okBtn.disabled = !isFinite(t) || t <= Date.now(); // 非法/过去时刻本地拦截，服务端仍权威
+        };
+        input.addEventListener('input', syncOk);
+        syncOk();
+        okBtn.addEventListener('click', function () {
+            if (okBtn.disabled) return;
+            peakPost('/_admin/api/peak/exempt',
+                { level: b.level, key: b.key, mode: 'until', until: new Date(input.value).getTime() },
+                '赦免失败');
+        });
+        var cancelBtn = el('button', 'btn-sm btn-plain', '取消');
+        cancelBtn.type = 'button';
+        cancelBtn.addEventListener('click', function () {
+            if (row.parentNode) row.parentNode.removeChild(row);
+        });
+        var tzName = '';
+        try { tzName = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (e) { /* 无 tz 时用兜底文案 */ }
+        row.appendChild(input);
+        row.appendChild(okBtn);
+        row.appendChild(cancelBtn);
+        row.appendChild(el('span', 'ctrl-note', tzName ? '按本地时区 ' + tzName + ' 解释' : '按浏览器本地时区解释'));
+        opsTd.appendChild(row);
+    }
+
+    // exempt/revoke 共用：POST + 成功后 loadConfig 刷新面板（赦免状态经 config 回读）。
+    // 403（未提权/过期）由 fetchJSON 全局挂钩自动弹提权表单；400 的服务端 error 随前缀展示
+    async function peakPost(path, body, failPrefix) {
+        hide(peakError);
+        var res;
+        try {
+            res = await fetchJSON(path, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+            });
+        } catch (e) {
+            setError(peakError, failPrefix, { error: e.message });
+            return;
+        }
+        if (res.status === 401) {
+            setError(peakError, '会话已过期，请刷新页面重新登录');
+            return;
+        }
+        if (res.status !== 200 || !res.data || !res.data.ok) {
+            setError(peakError, failPrefix + '（HTTP ' + res.status + '）', res.data);
+            return;
+        }
+        await loadConfig();
     }
 
     loadConfig();
