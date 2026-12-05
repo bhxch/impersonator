@@ -23,14 +23,15 @@
 - 多选 + 批量操作：改 target_backend、改 target_model、文本替换（作用于 pattern
   和/或 target_model），支持按名称筛选后全选。
 - 保存 = 校验 → 原子写映射文件 → 进程内 reload → 结果回显；任一步失败旧配置原样保留。
-- 日志页：内存环形缓冲 + 轮询增量拉取，按级别过滤。
-- 抓包：落盘目录由 env 配置，网页 sudo 区随时开/关（运行时即时生效），每日 JSONL
-  文件，一行一个请求对。
+- 日志双页:条目流(预解析高亮 + 级别/类型筛选)与请求流视图(活跃连接数 + 请求→响应
+  报文对,数据来自抓包内存缓冲,抓包开启后出现)。
+- 抓包:目录由 env 配置(自动创建 + 尾段探测,见 5.6),网页 sudo 区随时开/关(运行时
+  即时生效);压缩滚动落盘(按天 + size 序号)+ 内存环形缓冲供网页实时查看请求对(须 sudo)。
 
 ### 非目标
 - BACKENDS 及其 apiKey 不进网页写路径（秘密只住 env）。
-- 抓包不在网页上浏览内容（只落盘文件）；抓包目录不进网页（路径由 env 配置）；
-  不做按端点的抓包开关。
+- 抓包目录路径不进网页(由 env 配置,网页只开关);不做按端点的抓包开关。(网页浏览
+  抓包内容原为反目标,三轮修订反转:门禁定为 admin 会话 + sudo,见 5.6/7/8。)
 - 日志不做持久化（journald 仍是完整归档）；不做 WebSocket 推送（轮询够用）。
 - 不做多人/角色体系（单 sudo 口令）。
 - 不改变现有代理转发、协议转换、reload 的任何行为。
@@ -53,6 +54,9 @@
 
 - 纯 CommonJS、零 npm 依赖、无构建链；Bun 运行（`impersonator.service:15`），
   测试用 `node --test`（integration 用例 spawn 真实服务，需 bun）。
+- 不引入 TypeScript 构建链与 npm devDependency:新模块接口用 JSDoc 类型注解,Bun
+  直跑 CommonJS 不变;模块边界稳定后如需 TS,Bun 可直跑 .ts,迁移成本低——是否走
+  的评估见第 13 节(tsgo --checkJs 可选作 lint 级检查,不进运行链)。
 - `admin.html` 单文件、内联 JS/CSS，CSP `script-src 'unsafe-inline'`（impersonator.js:195）；
   reload 时整个重读（refreshAdminHtml，impersonator.js:43-49），UI 改动随 reload 生效。
 - 配置快照模型：请求级 `const cfg = config`（impersonator.js:273），reload 整体替换。
@@ -212,8 +216,11 @@
 - `GET /_admin/api/logs?since=<seq>`（仅需 admin 会话）：返回
   `{entries: [...seq > since 的条目, 单次最多 500], lastSeq}`；不传 since 返回缓冲
   尾部。缓冲满后序号不回绕（单调递增），客户端发现条目不连续即全量重拉。
-- 前端：管理页新增"日志"区块，2 秒轮询；级别过滤（info/warn/error 多选）、暂停/继续、
-  清屏（仅本地）；自动滚底，向上滚动时暂停自动滚。msg 全部走 textContent 渲染。
+- 前端:管理页"日志"区拆两个视图。条目流(journal 式):2 秒轮询;级别过滤
+  (info/warn/error 多选)+ 类型筛选(按日志类型:映射/转换/限流/端点变更/鉴权变更/
+  重载等);预解析高亮(类型着色,行内 IP/模型名/状态码/Retry-After 强调;解析必须
+  宽松,日志格式变化不得崩页);暂停/继续、清屏(仅本地);自动滚底,向上滚动时暂停
+  自动滚。msg 一律 textContent。
 - 缓冲随进程重启清空，页面顶部注明"仅最近 N 条，完整日志见 journald"。
 - 旁路性质：patch 内 push 为 O(1) 内存操作、缓冲满后覆盖最旧，日志路径无任何 IO；
   读取仅经 /_admin 管理分支（代理分支提前 return，天然隔离）——与抓包 tee 同理，
@@ -221,15 +228,26 @@
 
 ### 5.6 抓包（默认关）
 
-- `CAPTURE_DIR`（**加入 SENSITIVE_KEYS**，限第一文件）：抓包落盘目录；只有配置了它，
-  网页开关才可用；未设置时代价为零（不进任何热路径分支）。`CAPTURE_MAX_BODY`：
-  单侧报文捕获上限字节数，默认 1MB，非法/越界值回退默认并 warn，钳制
-  [1024, 10485760]（上限对齐代理 MAX_BODY_SIZE），超出截断并标记。
+- `CAPTURE_DIR`(**加入 SENSITIVE_KEYS**,限第一文件):抓包数据父目录;只有配置了它,
+  网页开关才可用;未设置时代价为零(不进任何热路径分支)。目录语义:路径尾段恰为
+  `impersonator` → 视为专属目录,不存在则自动创建;否则视为共享父目录,自动在其下
+  创建并使用 `impersonator/` 子目录(设 /var/tmp → 实际用 /var/tmp/impersonator)。
+  创建走 mkdir -p、权限 0700;创建失败 → 抓包不可用(warn,开关置灰)。目录被外部
+  删除(systemd-tmpfiles 对 /var/tmp 的 30 天兜底清理,与本设计 KEEP_DAYS=7 并存
+  且通常后触发)→ 下次开关开启/滚动时自动重建。改路径需改 env + reload;网页永不
+  指定路径(避免路径注入面)。env.example 建议默认 /var/tmp/impersonator(想永久
+  保留则改放 /var/lib 下)。
+- `CAPTURE_MAX_BODY`:单侧报文捕获上限字节数,默认 1MB,非法/越界值回退默认并 warn,
+  钳制 [1024, 10485760](上限对齐代理 MAX_BODY_SIZE),超出截断并标记。
+- `CAPTURE_MAX_FILE_SIZE`(非敏感,默认 100MB,钳 [1, 4096] MB):单文件滚动阈值,
+  按未压缩字节计;当前文件累计 + 本条超限 → 关闭压缩流、当日内序号 +1 开新文件
+  (常见日志系统的 size 滚动语义)。
 - **运行时开关（放网页 sudo 区，随时开/关）**：抓包启停是进程内独立布尔状态——不进
   配置快照、不等 reload，切换即时生效；重启后默认关闭（宁可少抓，不经操作不自动
   落盘）。开/关动作打审计日志。
-- 落盘：`<CAPTURE_DIR>/capture-YYYYMMDD.jsonl`，按天一个文件；一行一个 JSON 对象，
-  请求与响应天然成对：
+- 落盘:`<CAPTURE_DIR>/capture-YYYYMMDD-NNN.<ext>`,按天 + 当日内序号(3 位)滚动
+  (size 阈值见 `CAPTURE_MAX_FILE_SIZE`);一行一个 JSON 对象,请求与响应天然成对
+  (<ext> 由压缩决策定,见写盘段):
 
   ```json
   {"t":"...","id":"...","method":"POST","path":"/glm/v1/messages","endpoint":"/glm",
@@ -256,13 +274,25 @@
     缓冲 :517-536、转换 SSE :550-560 / 转换 JSON 缓冲 :562-587）同样经 capped tee；
     SSE 场景捕获的是上游返回的原始 SSE 文本（截断于上限）。
   - `/_admin` 请求永不抓包（管理分支在 :282 提前 return，天然隔离；登录口令不得落盘）。
-- 写盘：响应 end/close（含 proxyReq error 的失败记录）后 `fs.appendFile` 异步追加，
-  文件内串行化（per-file promise 队列）；任何写盘失败只 console.warn，绝不影响代理。
-  队列有界：上限 64 条，超限丢弃新到的记录并 console.warn 一次——磁盘变慢时宁可
-  丢抓包，绝不无限堆积内存（旁路自身有界，见反目标旁路纪律）。
+- 写盘:响应 end/close(含 proxyReq error 的失败记录)后组装记录,交 per-file promise
+  队列异步消费(压缩 + 追加写);任何写盘失败只 console.warn,绝不影响代理。队列
+  有界:上限 64 条,超限丢弃新到的记录并 console.warn 一次——磁盘变慢时宁可丢抓包,
+  绝不无限堆积内存(旁路自身有界,见反目标旁路纪律)。
+- 压缩(**前置 spike**):实现第一步先验证 Bun 的 `node:zlib` zstd 流可用性
+  (createZstdCompress):可用 → `.zst` 流式写入;不可用 → fallback 顺序:gzip 流
+  (`<ext>=gz`,生态确定,JSON 亦有 5-10×)→ 跨天 systemd timer 调系统 zstd 命令
+  (当日留明文)。压缩只发生在队列消费端,热路径零压缩 CPU。崩溃降级:重启/滚动
+  一律新开序号文件,尾部损坏的历史文件原样保留并 warn 一次(zstdcat 读到哪算哪),
+  不尝试修复。
 - 隐私：只记 body 与元数据，**不记任何 header**（凭据都在 header）；文件含用户对话
   内容，env.example 与 README 明确警告目录权限（建议 700、root 属主）。
-- 改 `CAPTURE_DIR` 路径需改 env + reload；启停走运行时开关接口，不重启不重载。
+- 内存请求对缓冲(请求流视图数据源):记录对象另 push 进独立环形缓冲,双界常量写死
+  不进 env:最多 64 条且未压缩字节总量 ≤128MB,任一越界丢最旧(旁路纪律)。
+  `GET /_admin/api/capture/stream?since=<seq>`(admin 会话 + sudo)增量拉取,响应附
+  activeConnections(当前 TCP 连接数,由 server 的 connection/connectionClose 事件
+  维护,不在请求路径上)。缓冲随进程重启清空。浏览抓包内容一律 sudo——与开启抓包
+  同一把钥匙,不低于落盘 0700 的暴露面。
+- 启停走运行时开关接口,不重启不重载;重启后默认关闭。
 
 ### 5.7 前端（admin.html 内演进）
 
@@ -273,6 +303,10 @@
   `CAPTURE_DIR` 时置灰；未提权时只读展示，提权后可切换。
 - 编辑/保存入口仅在 `sudoEnabled && endpointsFileAvailable` 时显示；缺任一条件时
   页面注明原因（如"需在 env 配置 ENDPOINTS_FILE 后方可网页编辑"）。
+- 请求流视图(抓包开启后出现的独立区块):页头显示活跃连接数 + 抓包状态;主体为
+  请求→响应成对卡片——元数据一行(方法/路径/端点/后端/请求模型→最终模型/状态码/
+  耗时/截断标记),body 默认折叠、按需展开查看;sudo 过期后 body 隐藏、仅剩元数据。
+  轮询 2s 同节奏,走 capture/stream 增量。
 - 端点区：每张端点卡片加 [↑][↓][编辑][删除]；列表上方 [＋新增端点]；
   "保存 / 放弃更改"常驻顶栏，有未保存改动时徽标提示（脏状态）。
 - 映射表：行首加 checkbox，行尾加 [编辑][删除][↑][↓]；端点卡片头部加"全选本端点"。
@@ -291,7 +325,8 @@
 | `ENDPOINTS_FILE` | 是 | 未设 | 端点/映射 JSON 文件绝对路径；设置后覆盖 env `ENDPOINTS` |
 | `SUDO_PASSWORD` | 是 | 未设 | sudo 提权口令；未设则写功能整体关闭 |
 | `LOG_BUFFER_SIZE` | 否 | 1000 | 日志环形缓冲条数，钳制 [100,100000] |
-| `CAPTURE_DIR` | 是 | 未设 | 抓包落盘目录；未设则网页开关不可用（抓包整体不可用） |
+| `CAPTURE_DIR` | 是 | 未设 | 抓包数据父目录;尾段恰为 impersonator 即专属目录,否则自动创建并使用其下 impersonator/ 子目录;未设则抓包整体不可用 |
+| `CAPTURE_MAX_FILE_SIZE` | 否 | 104857600 | 单文件滚动阈值(字节,未压缩计),默认 100MB,钳 [1MB,4GB];超限新开当日内序号文件 |
 | `CAPTURE_MAX_BODY` | 否 | 1048576 | 单侧报文捕获上限（字节），非法/越界回退默认并 warn，钳 [1024,10485760]，超出截断 |
 | `CAPTURE_KEEP_DAYS` | 否 | 7 | 抓包文件保留天数，钳 [1,365]；跨天与开关开启时按文件名日期清理过期文件 |
 
@@ -305,6 +340,7 @@ SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
 | `POST /_admin/api/sudo` | 无需登录态 | 提权，失败计入登录限流；未配置 SUDO_PASSWORD → 403 |
 | `PUT /_admin/api/endpoints` | admin 会话 + sudo，且 ENDPOINTS_FILE 已配 | `{rev, endpoints}` 整体替换（端点可带 matchPath 供凭据合并）；rev 不符 409；校验→写盘→reload |
 | `POST /_admin/api/capture` | admin 会话 + sudo | `{enabled:bool}` 抓包运行时开关，即时生效，不 reload |
+| `GET /_admin/api/capture/stream` | admin 会话 + sudo | `?since=<seq>` 增量拉取请求对(内存缓冲),附 activeConnections;抓包未开启时缓冲为空 |
 | `GET /_admin/api/logs` | admin 会话 | `?since=<seq>` 增量日志 |
 | `GET /_admin/api/config`（改） | admin 会话 | 响应增加 `admin:{sudoEnabled,sudoActive,sudoExpiresAt,endpointsFileAvailable}`、`capture:{available,enabled}` 与 `rev` |
 
@@ -331,6 +367,9 @@ SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
     未提权调用开关 403，服务重启后默认关闭，关闭状态目录零写入，/_admin 请求不入抓包；
     轮转：预置过期日期的 capture 文件后跨天写入/重开开关，断言过期文件被删、
     保留期内文件不动。
+    目录探测:设共享父目录/专属目录两种 env,断言实际落盘路径、自动创建与 0700;
+    size 滚动:单文件超 `CAPTURE_MAX_FILE_SIZE` 后新开序号文件,按日期清理仍工作;
+    capture/stream:门禁(无 sudo 403)、增量拉取、缓冲双界丢旧、重启清空。
 - 手工验证：浏览器走通 提权 → 新增端点 → 批量换名 → 保存自动生效（resolve
   playground 验证）→ 日志页滚动 → 抓包文件落盘。
 
@@ -344,8 +383,9 @@ SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
 
 ## 10. 留给实现者的决策
 
-- 新模块命名与拆分（建议：sudo 会话函数进 admin.js；logbuf、capture 各自独立小模块；
-  endpoints 写盘/校验逻辑单独模块便于测试）。
+- 模块边界(定案):impersonator.js 只保留 HTTP 入口、转发链路、reload 编排与管理
+  路由分发;会话/脱敏在 admin.js,logbuf、capture、endpoints 写盘/校验各自独立
+  模块,主文件只 require 与挂钩——"附加功能不写进主 js"。
 - tmp 文件命名、utf8 截断的边界处理（Buffer 切到字节边界，容忍尾字符损毁）。
 - 日志轮询失败退避的具体策略（抓包写盘队列上限已定案：64 条、超限丢新）。
 - UI 细节打磨（间距、徽标文案），保持现有视觉体系。
@@ -379,3 +419,21 @@ SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
    不写盘；LOG_BUFFER_SIZE/CAPTURE_MAX_BODY 钳制点与规则落定；capped tee 收满后
    继续 drain（防反压卡死转发）；5.2 重复的 admin 对象定义删并；测试计划补敏感键
    限位、sudo/登录共享限流、并发保存串行化、轮转清理用例。
+
+## 13. 三轮修订拍板记录(设计者拍板,2026-12-05)
+
+1. 日志拆双页:条目流(预解析高亮 + 类型筛选)与请求流视图(活跃连接数 + 请求对,
+   数据取自抓包内存缓冲,抓包开启后出现);随之反转非目标"网页不浏览抓包内容",
+   门禁定为 admin 会话 + sudo(与开启抓包同一把钥匙)。
+2. 抓包落盘压缩:前置 spike 验证 Bun zstd 流可用性,fallback 顺序 gzip → 跨天
+   systemd timer 跑系统 zstd;压缩仅在写盘队列消费端,崩溃降级为新开序号文件。
+3. Go 旁路进程评估后否决:现有设计旁路开销已贴下限(内存缓冲 + 线程池写盘),收益
+   噪音级;成本(进程间数据通道引入新反压面、双进程部署、构建链)显著。"附加功能
+   不进主 js"以模块边界定案满足(第 10 节);将来若需 CPU 隔离,优先 worker_threads
+   或 systemd timer,不引入第二语言。
+4. TypeScript 评估后不转:单人维护 + admin.html 内联 JS 无法 TS 化(覆盖不全)+
+   node --test 跑 .ts 需验证 strip-types 引入新验证面 + 违背零依赖/无构建链精神;
+   以 JSDoc 注解获得模块接口类型约束,Bun 直跑 .ts 保留为将来可逆选项。
+5. 抓包目录语义:CAPTURE_DIR 按尾段探测(尾段恰为 impersonator → 专属目录;否则
+   自动创建并使用其下 impersonator/ 子目录),0700 自动创建,systemd 30 天兜底与
+   KEEP_DAYS 并存;新增 CAPTURE_MAX_FILE_SIZE 单文件滚动(未压缩字节计,默认 100MB)。
