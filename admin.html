@@ -21,6 +21,8 @@
     --warn-bg: #fff8c5;
     --warn-fg: #9a6700;
     --danger-fg: #cf222e;
+    --overlay-bg: rgba(0, 0, 0, 0.45);
+    --bar-shadow: 0 -2px 10px rgba(0, 0, 0, 0.12);
 }
 @media (prefers-color-scheme: dark) {
     :root {
@@ -38,6 +40,8 @@
         --warn-bg: #2a2117;
         --warn-fg: #d29922;
         --danger-fg: #f85149;
+        --overlay-bg: rgba(0, 0, 0, 0.65);
+        --bar-shadow: 0 -2px 10px rgba(0, 0, 0, 0.5);
     }
 }
 * { box-sizing: border-box; }
@@ -156,12 +160,17 @@ input[type="checkbox"], input[type="radio"] {
 .row-match td { background: var(--accent-bg); }
 .regex-flag { color: var(--danger-fg); font-size: 12px; margin-left: 6px; }
 /* 端点/映射编辑模态 */
-.edit-overlay {
+/* 遮罩层基座：编辑模态与确认模态共用（独立类名保证 .edit-overlay 选择器唯一，
+   e2e 深色遮罩用例按该类取样式）；深色模式遮罩 0.65 可辨（浅色 0.45 经 --overlay-bg 分档） */
+.edit-overlay, .confirm-overlay {
     position: fixed; inset: 0; z-index: 40;
-    background: rgba(0,0,0,0.45);
+    background: var(--overlay-bg);
     display: flex; align-items: flex-start; justify-content: center;
     padding: 7vh 16px 16px; overflow-y: auto;
 }
+/* 通用确认模态（confirmDialog）：z-index 高 10 保证叠于编辑模态之上 */
+#confirm-modal { z-index: 50; }
+.confirm-body { margin: 0 0 4px; word-break: break-all; }
 .edit-card { width: 100%; max-width: 560px; }
 .edit-title { margin: 0 0 12px; font-size: 15px; }
 .form-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 10px 0; }
@@ -188,7 +197,7 @@ input[type="checkbox"], input[type="radio"] {
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
     display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
     background: var(--card-bg); border-top: 1px solid var(--border);
-    padding: 10px 16px; box-shadow: 0 -2px 10px rgba(0,0,0,0.12);
+    padding: 10px 16px; box-shadow: var(--bar-shadow);
 }
 .bulk-bar input[type="text"] { flex: 0 1 150px; }
 .bulk-scope { display: inline-flex; align-items: center; font-size: 13px; color: var(--muted); }
@@ -433,6 +442,20 @@ input[type="checkbox"], input[type="radio"] {
         <h3 id="edit-title" class="edit-title"></h3>
         <form id="edit-form"></form>
         <p id="edit-error" class="error-line hidden"></p>
+    </div>
+</div>
+
+<!-- 通用确认模态（confirmDialog）：结构复刻 edit-overlay（遮罩基座类 .confirm-overlay），
+     叠于其上（z-index 50 > 40）；tone danger=红主按钮 / warning=中性主按钮；
+     确认=true，取消/Esc/遮罩点击=false -->
+<div id="confirm-modal" class="confirm-overlay hidden">
+    <div class="card edit-card">
+        <h3 id="confirm-title" class="edit-title"></h3>
+        <p id="confirm-body" class="confirm-body"></p>
+        <div class="edit-actions">
+            <button type="button" id="confirm-ok"></button>
+            <button type="button" id="confirm-cancel" class="btn-sm btn-plain">取消</button>
+        </div>
     </div>
 </div>
 
@@ -1216,6 +1239,143 @@ input[type="checkbox"], input[type="radio"] {
     var editForm = document.getElementById('edit-form');
     var editError = document.getElementById('edit-error');
 
+    var confirmModal = document.getElementById('confirm-modal');
+    var confirmTitle = document.getElementById('confirm-title');
+    var confirmBody = document.getElementById('confirm-body');
+    var confirmOk = document.getElementById('confirm-ok');
+    var confirmCancel = document.getElementById('confirm-cancel');
+
+    // --- 共享模态基建（命名总表 openModal/closeModal/confirmDialog/formSnapshot）---
+    // openModal：a11y（role=dialog / aria-modal / aria-labelledby 指向标题）+ Tab 焦点陷阱
+    // + Esc/遮罩自点击 → requestClose（opts.isDirty 为真时先走 confirmDialog，编辑器 Task 4
+    // 接线；未传 isDirty 即直关）+ 关闭时焦点归还打开时刻的触发元素。支持叠开：确认模态叠
+    // 编辑模态，每层独立 document keydown 捕获监听，Esc/Tab 只归栈顶响应
+    var modalStack = []; // {overlay, opts, prevFocus, keyHandler, clickHandler}
+
+    function modalFocusables(overlay) {
+        var nodes = overlay.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
+        var out = [];
+        for (var i = 0; i < nodes.length; i++) {
+            var n = nodes[i];
+            if (n.disabled) continue;
+            // display:none 控件（如凭据“输入新值”未展开时的明文框）不可聚焦，剔除
+            if (n.offsetWidth <= 0 && n.offsetHeight <= 0) continue;
+            out.push(n);
+        }
+        return out;
+    }
+
+    function openModal(overlay, opts) {
+        opts = opts || {};
+        for (var i = 0; i < modalStack.length; i++) {
+            if (modalStack[i].overlay === overlay) return; // 同 overlay 重复打开防御
+        }
+        var entry = { overlay: overlay, opts: opts, prevFocus: document.activeElement };
+        entry.keyHandler = function (ev) {
+            if (modalStack[modalStack.length - 1] !== entry) return; // 叠层时 Esc/Tab 只归栈顶
+            if (ev.key === 'Escape') {
+                ev.preventDefault();
+                modalRequestClose(entry);
+                return;
+            }
+            if (ev.key !== 'Tab') return;
+            var items = modalFocusables(overlay);
+            if (items.length === 0) { ev.preventDefault(); return; }
+            var first = items[0], last = items[items.length - 1];
+            var active = document.activeElement;
+            var atEdge = ev.shiftKey ? (active === first || !overlay.contains(active))
+                : (active === last || !overlay.contains(active));
+            if (atEdge) {
+                ev.preventDefault();
+                (ev.shiftKey ? last : first).focus();
+            }
+        };
+        entry.clickHandler = function (ev) {
+            if (ev.target === overlay) modalRequestClose(entry); // 点击遮罩空白处
+        };
+        overlay.setAttribute('role', 'dialog');
+        overlay.setAttribute('aria-modal', 'true');
+        if (opts.labelledBy) overlay.setAttribute('aria-labelledby', opts.labelledBy);
+        document.addEventListener('keydown', entry.keyHandler, true);
+        overlay.addEventListener('click', entry.clickHandler);
+        modalStack.push(entry);
+        show(overlay);
+        // initialFocus 接受 Element 或 () => Element（后端 peak 编辑器按状态在 tz/radio 间选择）
+        var focusEl = typeof opts.initialFocus === 'function' ? opts.initialFocus() : opts.initialFocus;
+        if (focusEl && typeof focusEl.focus === 'function') focusEl.focus();
+    }
+
+    function modalRequestClose(entry) {
+        var opts = entry.opts;
+        if (typeof opts.isDirty === 'function' && opts.isDirty()) {
+            // 脏关闭确认（Task 4 给编辑器接线 isDirty；当前无调用方传入 → Esc/遮罩直关）
+            confirmDialog({ title: '放弃未保存的修改？', body: '模态内存在未保存的修改，确认放弃并关闭？', tone: 'warning' })
+                .then(function (ok) { if (ok) closeModal(entry.overlay); });
+            return;
+        }
+        closeModal(entry.overlay);
+    }
+
+    function closeModal(overlay) {
+        var idx = -1;
+        for (var i = modalStack.length - 1; i >= 0; i--) {
+            if (modalStack[i].overlay === overlay) { idx = i; break; }
+        }
+        if (idx === -1) { hide(overlay); return; } // 未入栈（重复关闭防御）：仅确保隐藏
+        var entry = modalStack.splice(idx, 1)[0];
+        document.removeEventListener('keydown', entry.keyHandler, true);
+        overlay.removeEventListener('click', entry.clickHandler);
+        hide(overlay);
+        // 焦点归还打开时刻的触发元素；元素已被重绘移出 DOM 时跳过（focus 落回 body）
+        if (entry.prevFocus && entry.prevFocus.isConnected) entry.prevFocus.focus();
+        if (typeof entry.opts.onClose === 'function') entry.opts.onClose();
+    }
+
+    // 确认模态（命名总表 confirmDialog）：Promise<boolean>，确认=true，取消/Esc/遮罩=false；
+    // tone 'danger' → 主按钮 btn-danger（删除/批量替换），'warning'/缺省 → btn-plain
+    // （带错前进/放弃更改）。按钮监听按次挂卸（once 语义），叠开多枚确认互不串扰
+    function confirmDialog(opts) {
+        return new Promise(function (resolve) {
+            var settled = false;
+            var settle = function (v) {
+                if (settled) return;
+                settled = true;
+                confirmOk.removeEventListener('click', onOk);
+                confirmCancel.removeEventListener('click', onCancel);
+                closeModal(confirmModal);
+                resolve(v);
+            };
+            var onOk = function () { settle(true); };
+            var onCancel = function () { settle(false); };
+            confirmOk.addEventListener('click', onOk);
+            confirmCancel.addEventListener('click', onCancel);
+            setText(confirmTitle, opts.title);
+            setText(confirmBody, opts.body);
+            setClass(confirmOk, opts.tone === 'danger' ? 'btn-danger' : 'btn-plain');
+            openModal(confirmModal, {
+                initialFocus: confirmOk,
+                labelledBy: 'confirm-title',
+                onClose: function () { settle(false); }, // Esc/遮罩点击 → requestClose 直关 → 视为取消
+            });
+        });
+    }
+
+    // 表单快照（命名总表 formSnapshot）：全部控件值以 \u0000 连接成串——radio/checkbox 取
+    // checked 态（'1'/'0'，radio 按控件个体枚举，同组各枚独立入串），button/submit/reset/
+    // hidden 跳过。Task 4 用于编辑模态脏快照（打开时刻取样，requestClose 时比对）
+    function formSnapshot(form) {
+        var parts = [];
+        var nodes = form.querySelectorAll('input, select, textarea');
+        for (var i = 0; i < nodes.length; i++) {
+            var n = nodes[i];
+            var t = (n.type || '').toLowerCase();
+            if (t === 'button' || t === 'submit' || t === 'reset' || t === 'hidden') continue;
+            if (t === 'radio' || t === 'checkbox') parts.push(n.checked ? '1' : '0');
+            else parts.push(String(n.value));
+        }
+        return parts.join('\u0000');
+    }
+
     // 网页编辑入口门控：sudoEnabled && endpointsFileAvailable 缺一不可（spec §5.4）；
     // 实际保存另需提权会话（PUT 403 → fetchJSON 自动弹提权表单）
     function canEdit() { return !!(state.sudoEnabled && state.endpointsFileAvailable); }
@@ -1413,8 +1573,8 @@ input[type="checkbox"], input[type="radio"] {
         rerender();
     }
 
-    function deleteEndpoint(i) {
-        if (!confirm('删除端点 ' + working[i].path + '？（保存后生效）')) return;
+    async function deleteEndpoint(i) {
+        if (!(await confirmDialog({ title: '删除端点', body: '删除端点 ' + working[i].path + '？（保存后生效）', tone: 'danger' }))) return;
         working.splice(i, 1);
         originalPaths.splice(i, 1);
         baseIdx.splice(i, 1);
@@ -1429,8 +1589,8 @@ input[type="checkbox"], input[type="radio"] {
         rerender();
     }
 
-    function deleteMapping(ei, mi) {
-        if (!confirm('删除映射 ' + working[ei].mappings[mi].pattern + '？（保存后生效）')) return;
+    async function deleteMapping(ei, mi) {
+        if (!(await confirmDialog({ title: '删除映射', body: '删除映射 ' + working[ei].mappings[mi].pattern + '？（保存后生效）', tone: 'danger' }))) return;
         working[ei].mappings.splice(mi, 1);
         var next = new Set();
         selected.forEach(function (k) {
@@ -1468,12 +1628,18 @@ input[type="checkbox"], input[type="radio"] {
         show(editError);
     }
 
-    function closeEditor() {
+    // 编辑态复位单一出处（editCtx/editApply/表单/错误行）；closeEditor 与 openModal 的
+    // onClose 都会调用（Esc/遮罩/门控降级各关闭路径全部复位，重复执行幂等）
+    function resetEditorFields() {
         editCtx = null;
         editApply = null;
-        hide(editOverlay);
         editForm.textContent = '';
         hide(editError);
+    }
+
+    function closeEditor() {
+        closeModal(editOverlay); // 隐藏/焦点归还/监听清理统一走模态基建（唯一隐藏路径）
+        resetEditorFields();
     }
 
     function formRow(labelText, control) {
@@ -1551,11 +1717,11 @@ input[type="checkbox"], input[type="radio"] {
             return 'keep';
         };
         var sync = function () { setHidden(valInput, currentMode() !== 'set'); };
-        // 从“输入新值”切走且输入框尚有未提交明文：confirm 确认丢弃，不静默清空
+        // 从“输入新值”切走且输入框尚有未提交明文：确认模态确认丢弃，不静默清空
         //（此前直接切回 keep/clear 后 applyEndpointForm 会无声丢弃已输入明文）
-        var onModeChange = function () {
+        var onModeChange = async function () {
             if (currentMode() !== 'set' && valInput.value !== '') {
-                if (!confirm('输入框中尚未保存的凭据明文将被丢弃，确认切换？')) {
+                if (!(await confirmDialog({ title: '切换凭据方式', body: '输入框中尚未保存的凭据明文将被丢弃，确认切换？', tone: 'warning' }))) {
                     rSet.checked = true; // 撤销切换；程序化赋值不触发 change，不会递归
                 } else {
                     valInput.value = '';
@@ -1687,8 +1853,7 @@ input[type="checkbox"], input[type="radio"] {
             closeEditor();
             rerender(); // 含 renderBackends：peak 摘要与脏徽标即时反映
         };
-        show(editOverlay);
-        peakCtl.focusFirst();
+        openModal(editOverlay, { initialFocus: peakCtl.focusFirst, labelledBy: 'edit-title', onClose: resetEditorFields });
     }
 
     function buildEditActions() {
@@ -1749,8 +1914,7 @@ input[type="checkbox"], input[type="radio"] {
         editApply = function () {
             applyEndpointForm(idx, pathInput, protoSel, stripCb, rmSel, mraInput, dbSel, credBearer, credKey, peakCtl);
         };
-        show(editOverlay);
-        pathInput.focus();
+        openModal(editOverlay, { initialFocus: pathInput, labelledBy: 'edit-title', onClose: resetEditorFields });
     }
 
     function applyEndpointForm(idx, pathInput, protoSel, stripCb, rmSel, mraInput, dbSel, credBearer, credKey, peakCtl) {
@@ -1849,13 +2013,14 @@ input[type="checkbox"], input[type="radio"] {
         var peakCtl = buildPeakEditor(mapIdx === null ? null : m.peak);
 
         editForm.appendChild(buildEditActions());
-        editApply = function () {
+        editApply = async function () {
             var pattern = patInput.value;
             if (!pattern.trim()) return formFail('pattern 不能为空');
             try {
                 new RegExp(pattern);
             } catch (e) {
-                if (!confirm('正则无效（' + e.message + '），保存后服务端将拒绝该配置。仍要应用吗？')) return;
+                // 带错前进确认：警示原文（服务端将拒绝）进确认模态 body
+                if (!(await confirmDialog({ title: '正则无效', body: '正则无效（' + e.message + '），保存后服务端将拒绝该配置。仍要应用吗？', tone: 'warning' }))) return;
             }
             var pv = peakCtl.value();
             if (pv && pv.error) return formFail(pv.error);
@@ -1866,8 +2031,7 @@ input[type="checkbox"], input[type="radio"] {
             closeEditor();
             rerender();
         };
-        show(editOverlay);
-        patInput.focus();
+        openModal(editOverlay, { initialFocus: patInput, labelledBy: 'edit-title', onClose: resetEditorFields });
     }
 
     // --- 区块 8：批量操作底栏 ---
@@ -2008,9 +2172,9 @@ input[type="checkbox"], input[type="radio"] {
         }
     }
 
-    function doDiscard() {
+    async function doDiscard() {
         if (!isDirty()) return;
-        if (!confirm('放弃全部未保存更改？')) return;
+        if (!(await confirmDialog({ title: '放弃更改', body: '放弃全部未保存更改？', tone: 'warning' }))) return;
         resetEditState();
         rerender();
     }
@@ -2174,9 +2338,7 @@ input[type="checkbox"], input[type="radio"] {
         ev.preventDefault();
         if (editApply) editApply();
     });
-    editOverlay.addEventListener('click', function (ev) {
-        if (ev.target === editOverlay) closeEditor(); // 点击遮罩空白处取消
-    });
+    // 遮罩自点击/Esc 关闭改由 openModal 挂接（modalRequestClose → closeModal → onClose 复位）
 
     bulkBackend.addEventListener('change', function () {
         var v = bulkBackend.value;
@@ -2192,7 +2354,7 @@ input[type="checkbox"], input[type="radio"] {
         var n = bulkApplyToSelected(function (m) { m.target_model = val; });
         setBulkNote('已更新 ' + n + ' 项 target_model' + (val === null ? '（清除）' : '：' + val));
     });
-    bulkReplaceApply.addEventListener('click', function () {
+    bulkReplaceApply.addEventListener('click', async function () {
         var find = bulkFind.value;
         if (!find) { setBulkNote('请输入查找文本'); return; }
         var rep = bulkReplace.value;
@@ -2205,7 +2367,7 @@ input[type="checkbox"], input[type="radio"] {
             if (scM && typeof m.target_model === 'string' && m.target_model.indexOf(find) !== -1) n++;
         });
         if (n === 0) { setBulkNote('查找文本在选中映射中无匹配'); return; }
-        if (!confirm('文本替换将影响选中映射中的 ' + n + ' 处，确认执行？')) return;
+        if (!(await confirmDialog({ title: '批量替换', body: '文本替换将影响选中映射中的 ' + n + ' 处，确认执行？', tone: 'danger' }))) return;
         forEachSelectedMapping(function (m) {
             if (scP && typeof m.pattern === 'string' && m.pattern.indexOf(find) !== -1) m.pattern = m.pattern.split(find).join(rep);
             if (scM && typeof m.target_model === 'string' && m.target_model.indexOf(find) !== -1) m.target_model = m.target_model.split(find).join(rep);

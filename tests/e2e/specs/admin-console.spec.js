@@ -174,3 +174,30 @@ test('抓包记录与落盘一致性(mock 侧请求计数)', async () => {
     const seen = await (await api.get(`${MOCK}/__requests`)).json();
     expect(seen.entries.length).toBeGreaterThanOrEqual(3); // chat×3 + __big 至少
 });
+
+test('删除映射走确认模态:取消保留/确认删除', async ({ page }) => {
+    await loginAndSudo(page);
+    const row = page.locator('#endpoints-list .endpoint-card', { hasText: '/mock/e2e' })
+        .locator('tbody tr', { hasText: 'renamed-model' });
+    await row.locator('button', { hasText: '删除' }).click();
+    await expect(page.locator('#confirm-modal')).toBeVisible();
+    await expect(page.locator('#confirm-ok')).toHaveClass(/btn-danger/);
+    await page.locator('#confirm-cancel').click();
+    await expect(row).toBeVisible();                              // 取消 → 未删
+    await row.locator('button', { hasText: '删除' }).click();
+    await page.locator('#confirm-ok').click();
+    await expect(page.locator('#dirty-badge')).toBeVisible();     // 删除只进工作副本
+    await expect(row).not.toBeVisible();
+});
+test.fixme('叠层 Esc 归属:确认层关闭、编辑层与焦点陷阱完好', async ({ page }) => {
+    // Task 4 落地脏快照后启用:打开端点编辑器 → 切凭据 radio 触发 warning 确认层 →
+    // Esc 后断言 #confirm-modal 隐藏而 #edit-overlay 仍可见(焦点未逃逸)
+});
+test('深色模式遮罩对比度', async ({ page }) => {
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await page.goto('/_admin');
+    await page.locator('#password-input').fill(require('../.e2e-credentials.json').adminPassword);
+    await page.locator('#login-btn').click();
+    const bg = await page.locator('.edit-overlay').evaluate(el => getComputedStyle(el).backgroundColor);
+    expect(bg).toBe('rgba(0, 0, 0, 0.65)');
+});
