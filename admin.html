@@ -1991,7 +1991,8 @@ input[type="checkbox"], input[type="radio"] {
         stickBottom();
     }
 
-    // 服务端条目宽松整形入库；返回新增子集（供增量追加渲染）
+    // 服务端条目宽松整形入库；返回 { added, trimmed }——trimmed=本轮发生丢最旧，
+    // 调用方须改走 rerenderLog 全量重绘（append 路径只增不删，DOM 否则无界增长）
     function ingestEntries(rawList) {
         var added = [];
         (Array.isArray(rawList) ? rawList : []).forEach(function (raw) {
@@ -2006,8 +2007,12 @@ input[type="checkbox"], input[type="radio"] {
             logEntries.push(e);
             added.push(e);
         });
-        if (logEntries.length > LOG_CAP) logEntries.splice(0, logEntries.length - LOG_CAP); // 超上限丢最旧
-        return added;
+        var trimmed = false;
+        if (logEntries.length > LOG_CAP) {
+            logEntries.splice(0, logEntries.length - LOG_CAP); // 超上限丢最旧
+            trimmed = true;
+        }
+        return { added: added, trimmed: trimmed };
     }
 
     function appendLogLines(added) {
@@ -2057,16 +2062,20 @@ input[type="checkbox"], input[type="radio"] {
             clearLogError();
             var lastSeq = typeof res.data.lastSeq === 'number' && isFinite(res.data.lastSeq)
                 ? res.data.lastSeq : null;
-            // seq 纪元倒退（服务端进程重启 seq 归零）：本地全量重置重拉，避免游标永久超前漏收
+            // seq 纪元倒退（服务端进程重启 seq 归零）：本次响应以旧游标请求，不含新纪元
+            // seq ≤ 旧游标的条目（恰是启动日志）——丢弃不入库，仅重置本地视图并返程，
+            // 下个 tick 以 since=0 真正全量拉取，避免游标永久超前漏收
             if (logSince !== null && lastSeq !== null && lastSeq < logSince) {
                 logEntries = [];
                 logSince = 0;
                 rerenderLog();
+                return;
             }
-            var added = ingestEntries(res.data.entries);
+            var ingested = ingestEntries(res.data.entries);
             if (lastSeq !== null) logSince = Math.max(logSince || 0, lastSeq);
-            else if (added.length) logSince = Math.max(logSince || 0, added[added.length - 1].seq);
-            appendLogLines(added);
+            else if (ingested.added.length) logSince = Math.max(logSince || 0, ingested.added[ingested.added.length - 1].seq);
+            if (ingested.trimmed) rerenderLog(); // 裁剪发生即全量重绘：DOM 行数与缓存同步收敛到上限内
+            else appendLogLines(ingested.added);
         } catch (e) {
             showLogError('日志拉取失败（' + e.message + '），将持续重试');
         } finally {
