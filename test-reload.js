@@ -75,7 +75,7 @@ describe('buildConfig', () => {
     it('默认值', () => {
         const cfg = config.buildConfig({});
         assert.deepEqual(cfg.listen, { host: '127.0.0.1', port: 80 });
-        assert.deepEqual(cfg.log, { modelMapping: true, protocolConvert: true, rateLimit: true });
+        assert.deepEqual(cfg.log, { modelMapping: true, protocolConvert: true, rateLimit: true, bufferSize: 1000 });
         assert.equal(cfg.admin.password, '');
         assert.equal(cfg.admin.cookieSecure, false);
         assert.deepEqual(cfg.backends, {});
@@ -159,6 +159,25 @@ describe('buildConfig', () => {
             BACKENDS: JSON.stringify({ b: { target: 'https://x.example.com' } }),
             ENDPOINTS: JSON.stringify([{ path: '/x', default_backend: 'b', mappings: [{ pattern: 'm', target_backend: 'ghost' }] }]),
         }), /ghost/);
+    });
+
+    it('新增字段: sudoPassword/log.bufferSize/capture 且钳制生效', () => {
+        const cfg = config.buildConfig({ SUDO_PASSWORD: 'sp', LOG_BUFFER_SIZE: '1',
+            CAPTURE_DIR: '/tmp/cap', CAPTURE_MAX_BODY: '999', CAPTURE_MAX_FILE_SIZE: 'abc',
+            CAPTURE_KEEP_DAYS: '9999' });
+        assert.equal(cfg.admin.sudoPassword, 'sp');
+        assert.equal(cfg.log.bufferSize, 100);            // 钳下界
+        assert.deepEqual(cfg.capture, { dir: '/tmp/cap', maxBody: 1048576,   // 999 非法回退默认
+            maxFileSize: 104857600, keepDays: 365 });       // abc 回退默认; 9999 钳上界
+        const cfg2 = config.buildConfig({});
+        assert.equal(cfg2.admin.sudoPassword, '');
+        assert.equal(cfg2.log.bufferSize, 1000);
+        assert.equal(cfg2.capture.dir, '');
+    });
+    it('敏感键扩充: ENDPOINTS_FILE/SUDO_PASSWORD/CAPTURE_DIR 第二文件即拒', () => {
+        assert.throws(() => config.mergeEnvFirstWins({}, [{}, { SUDO_PASSWORD: 'x' }]));
+        assert.throws(() => config.mergeEnvFirstWins({}, [{}, { CAPTURE_DIR: 'x' }]));
+        assert.throws(() => config.mergeEnvFirstWins({}, [{}, { ENDPOINTS_FILE: 'x' }]));
     });
 });
 

@@ -4,7 +4,7 @@
 
 // 敏感 key:只允许出现在 ENV_FILE 列表第一个文件(或 unit 环境);
 // 出现在其后文件(常为可写文件)即视为配置错误/篡改,合并时抛错拒绝
-const SENSITIVE_KEYS = ['BACKENDS', 'ADMIN_PASSWORD', 'ADMIN_COOKIE_SECURE', 'LISTEN_HOST', 'LISTEN_PORT', 'ENV_FILE'];
+const SENSITIVE_KEYS = ['BACKENDS', 'ADMIN_PASSWORD', 'ADMIN_COOKIE_SECURE', 'LISTEN_HOST', 'LISTEN_PORT', 'ENV_FILE', 'ENDPOINTS_FILE', 'SUDO_PASSWORD', 'CAPTURE_DIR'];
 
 /**
  * 解析 systemd EnvironmentFile 风格文本为 { KEY: value }。
@@ -91,6 +91,22 @@ function mergeEnvFirstWins(baseEnv, layers) {
 const RESPONSE_MODEL_MODES = ['upstream', 'requested'];
 
 /**
+ * 数值 env 解析:未设置静默取默认;设置但非法(NaN,或 strict 时越出 [min,max])
+ * → 回退默认并 warn;否则钳制 [min,max]。
+ * strict 用于 CAPTURE_MAX_BODY:越界视为无效配置直接回退默认(spec:非法/越界值回退默认并 warn),
+ * 其余字段越界按钳制归位。
+ */
+function intEnv(raw, def, min, max, name, strict) {
+    if (raw === undefined) return def;
+    const v = parseInt(raw, 10);
+    if (Number.isNaN(v) || (strict && (v < min || v > max))) {
+        console.warn(`[${new Date().toISOString()}] 配置 ${name}=${raw} 无效,回退默认 ${def}`);
+        return def;
+    }
+    return Math.min(Math.max(v, min), max);
+}
+
+/**
  * 从 env 构建配置快照。预处理逻辑与现行 impersonator.js 一致(原样搬移),
  * 失败(坏 JSON/坏 URL/坏正则/坏引用)抛 Error,由调用方决定启动退出或保留旧配置。
  */
@@ -100,10 +116,18 @@ function buildConfig(env) {
         modelMapping: env.LOG_MODEL_MAPPING !== 'false',
         protocolConvert: env.LOG_PROTOCOL_CONVERT !== 'false',
         rateLimit: env.LOG_RATE_LIMIT !== 'false',
+        bufferSize: intEnv(env.LOG_BUFFER_SIZE, 1000, 100, 100000, 'LOG_BUFFER_SIZE'),
     };
     const admin = {
         password: env.ADMIN_PASSWORD || '',
         cookieSecure: env.ADMIN_COOKIE_SECURE === 'true',
+        sudoPassword: env.SUDO_PASSWORD || '',
+    };
+    const capture = {
+        dir: env.CAPTURE_DIR || '',
+        maxBody: intEnv(env.CAPTURE_MAX_BODY, 1048576, 1024, 104857600, 'CAPTURE_MAX_BODY', true),
+        maxFileSize: intEnv(env.CAPTURE_MAX_FILE_SIZE, 104857600, 1048576, 4294967296, 'CAPTURE_MAX_FILE_SIZE'),
+        keepDays: intEnv(env.CAPTURE_KEEP_DAYS, 7, 1, 365, 'CAPTURE_KEEP_DAYS'),
     };
 
     let backends = {};
@@ -170,7 +194,7 @@ function buildConfig(env) {
         }
     });
 
-    return { listen, log, admin, backends, endpoints };
+    return { listen, log, admin, capture, backends, endpoints };
 }
 
 module.exports = { parseEnvFile, mergeEnvFirstWins, SENSITIVE_KEYS, buildConfig };
