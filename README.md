@@ -35,7 +35,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 - **端点网页编辑**：新增/编辑端点与映射、按 pattern / target_model 查找替换与批量改目标后端的批量操作；保存经完整校验（凭据含掩码形态值、重复 path、坏正则、引用缺失均 400 拒绝）后 0600 原子写 `ENDPOINTS_FILE` 并热重载，全程审计日志；乐观锁（rev）防并发覆盖，过期提交返回 409 并附最新 rev
 - **抓包开关**：见下方[抓包](#抓包)章节
 
-⚠️ **`ENDPOINTS_FILE` 建议与 `ENV_FILE` 同用**：`ENDPOINTS_FILE` 经 systemd `Environment=`（进程 env）配置而 `ENV_FILE` 未设时，SIGHUP 热重载会降级为仅刷新管理页面（不重读配置），网页保存写盘成功但会提示"reload 失败"，需 `systemctl restart impersonator` 才生效。
+**`ENDPOINTS_FILE` 建议与 `ENV_FILE` 同用**：两种配置形态均支持热重载——`ENDPOINTS_FILE` 经 systemd `Environment=`（进程 env）配置而 `ENV_FILE` 未设时，SIGHUP 与网页保存同样正常重读配置；仍推荐同用，把全部配置统一纳入文件分层（第一文件敏感 key + 可写端点文件）管理。注意 `ENV_FILE` 有值但列表内文件全部不可读时，重载维持降级（仅刷新管理页面，不重读配置，对齐 nginx 防部分残缺语义）。
 
 ### 日志
 

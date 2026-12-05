@@ -34,7 +34,7 @@ Set `SUDO_PASSWORD` (separate from the view-only `ADMIN_PASSWORD`; use different
 - **Web endpoint editing**: add/edit endpoints and mappings, plus bulk operations (find & replace across pattern / target_model, bulk retarget backends); saving runs full validation (submissions containing masked credential values, duplicate paths, invalid regex, or missing backend references are rejected with 400), then atomically writes `ENDPOINTS_FILE` with mode 0600 and hot-reloads, with an audit log throughout; an optimistic-lock `rev` prevents concurrent overwrites — stale submissions get 409 with the latest rev
 - **Capture toggle**: see the [Capture](#capture) section below
 
-⚠️ **Use `ENDPOINTS_FILE` together with `ENV_FILE`**: when `ENDPOINTS_FILE` is configured through systemd `Environment=` (process env) while `ENV_FILE` is unset, SIGHUP hot reload degrades to refreshing only the admin page (config is not re-read); a web save then writes the file successfully but reports a "reload failed" error, and `systemctl restart impersonator` is required to apply it.
+**Prefer using `ENDPOINTS_FILE` together with `ENV_FILE`**: hot reload works in both setups — when `ENDPOINTS_FILE` is configured through systemd `Environment=` (process env) while `ENV_FILE` is unset, both SIGHUP and web saves re-read config normally; the combined setup remains recommended so all config stays under the multi-file split (root-trusted first file + writable endpoint file). Note that when `ENV_FILE` is set but every file in its list is unreadable, reload still degrades (only the admin page is refreshed, config is not re-read — nginx-style, guarding against partially broken file layers).
 
 ### Logs
 
