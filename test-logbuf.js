@@ -73,3 +73,27 @@ describe('reset 换容量', () => {
         assert.equal(logbuf.entries(0).entries.length, 0);
     });
 });
+
+describe('容量守卫与条目克隆', () => {
+    it('install(undefined) 容量回退 1000：打 1001 条只留 1000 条（不无限增长）', () => {
+        logbuf.install(undefined);
+        for (let i = 1; i <= 1001; i++) console.log('g' + i);
+        const { entries, lastSeq } = logbuf.entries(0);
+        assert.equal(entries.length, 1000);
+        assert.equal(entries[0].seq, 2); // 丢最旧：seq 1 被挤出
+        assert.equal(entries[999].seq, 1001);
+        assert.equal(lastSeq, 1001);
+    });
+
+    it('entries 返回浅克隆条目：改写返回值不污染缓冲', () => {
+        logbuf.install(10);
+        console.log('keep');
+        const first = logbuf.entries(0);
+        first.entries[0].msg = 'tampered';
+        first.entries[0].seq = -1;
+        const second = logbuf.entries(0);
+        assert.equal(second.entries[0].msg, 'keep');
+        assert.notEqual(second.entries[0].seq, -1);
+        assert.equal(second.entries[0].seq, first.lastSeq); // 原始 seq 未被动过
+    });
+});
