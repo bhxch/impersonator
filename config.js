@@ -193,14 +193,15 @@ function buildConfig(env) {
         }
         Object.keys(backends).forEach(id => {
             const envPeak = backends[id].peak;
-            if (envPeak != null) peakOverriddenEnv[id] = parsePeakConfig(envPeak, `后端 [${id}]`);
+            // 被覆盖的 env peak 仅作展示,但解析失败同样拒绝启动——label 注明来源便于定位(T2-2)
+            if (envPeak != null) peakOverriddenEnv[id] = parsePeakConfig(envPeak, `后端 [${id}]（env peak，被文件覆盖）`);
             const filePeak = Object.hasOwn(filePeaks, id) ? filePeaks[id] : null;
             backends[id].peak = filePeak; // 生效原始值替换为文件形态(无文件项 → null 不限制)
-            backends[id]._peak = parsePeakConfig(filePeak, `后端 [${id}]`);
+            backends[id]._peak = parsePeakConfig(filePeak, `后端 [${id}]（backendPeaks）`);
         });
     } else {
         Object.keys(backends).forEach(id => {
-            backends[id]._peak = parsePeakConfig(backends[id].peak, `后端 [${id}]`);
+            backends[id]._peak = parsePeakConfig(backends[id].peak, `后端 [${id}]`); // env 模式无括号注
         });
     }
 
@@ -249,7 +250,12 @@ function buildConfig(env) {
         }
     });
 
-    return { listen, log, admin, capture, backends, endpoints, peakBackendSource, peakOverriddenEnv };
+    // 任一层存在生效 _peak 即 true(T4-1):impersonator.js 闸门据此在无 peak 部署上短路,
+    // 非幂等请求零候选数组/闭包分配;peakOverriddenEnv 的被覆盖条目不生效,不计入。
+    const peakHasAny = Object.values(backends).some(b => b._peak)
+        || endpoints.some(ep => ep._peak || (ep.mappings || []).some(m => m._peak));
+
+    return { listen, log, admin, capture, backends, endpoints, peakBackendSource, peakOverriddenEnv, peakHasAny };
 }
 
 module.exports = { parseEnvFile, mergeEnvFirstWins, SENSITIVE_KEYS, RESERVED_KEYS, buildConfig };

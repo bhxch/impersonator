@@ -272,4 +272,76 @@ describe('peak 配置', () => {
         assert.throws(() => config.mergeEnvFirstWins({}, { BACKEND_PEAKS: '{}' }), /保留键/);
         assert.throws(() => config.mergeEnvFirstWins({ BACKEND_PEAKS: '{}' }, []), /保留键/);
     });
+    it('S5/T2-2: 文件模式下 backendPeaks 值非法 → label 注明（backendPeaks）', () => {
+        assert.throws(
+            () => config.buildConfig({
+                BACKENDS: bk(),
+                BACKEND_PEAKS: JSON.stringify({ a: { tz: 'Bad/Tz', windows: [{ start: '09:00', end: '10:00' }] } }),
+                ENDPOINTS: '[]',
+            }),
+            /后端 \[a\]（backendPeaks）/,
+        );
+    });
+    it('S5/T2-2: 被文件覆盖的 env peak 非法 → label 注明（env peak，被文件覆盖）', () => {
+        assert.throws(
+            () => config.buildConfig({
+                BACKENDS: bk({ tz: 'Bad/Tz', windows: [{ start: '09:00', end: '10:00' }] }),
+                BACKEND_PEAKS: JSON.stringify({ a: PEAK }),
+                ENDPOINTS: '[]',
+            }),
+            /后端 \[a\]（env peak，被文件覆盖）/,
+        );
+    });
+    it('S5/T2-2: env 模式非法 peak → label 仍为 后端 [id]，无括号注', () => {
+        let msg = '';
+        try {
+            config.buildConfig({ BACKENDS: bk({ tz: 'Bad/Tz', windows: [{ start: '09:00', end: '10:00' }] }), ENDPOINTS: '[]' });
+            assert.fail('应抛错');
+        } catch (e) {
+            msg = e.message;
+        }
+        assert.ok(msg.includes('后端 [a]'), `应含层级标签: ${msg}`);
+        assert.ok(!msg.includes('（'), `env 模式 label 不含括号注: ${msg}`);
+    });
+    it('S6/T2-1: BACKEND_PEAKS 为 null/[] 拒绝（须为对象）', () => {
+        assert.throws(() => config.buildConfig({ BACKENDS: bk(), BACKEND_PEAKS: 'null', ENDPOINTS: '[]' }), /BACKEND_PEAKS.*对象/);
+        assert.throws(() => config.buildConfig({ BACKENDS: bk(), BACKEND_PEAKS: '[]', ENDPOINTS: '[]' }), /BACKEND_PEAKS.*对象/);
+    });
+    it('S6/T2-3: mapping 层坏 peak 抛错含 端点 [/e] 映射 [p] 标签', () => {
+        assert.throws(
+            () => config.buildConfig({
+                BACKENDS: bk(),
+                ENDPOINTS: JSON.stringify([{ path: '/e', default_backend: 'a', mappings: [{ pattern: 'p', target_backend: 'a', peak: { tz: 'Bad/Tz', windows: [{ start: '09:00', end: '10:00' }] } }] }]),
+            }),
+            /端点 \[\/e\] 映射 \[p\]/,
+        );
+    });
+    it('S6/T2-4: BACKEND_PEAKS 空串视为空表（文件模式），env peak 被清 null 且记入 peakOverriddenEnv', () => {
+        const cfg = config.buildConfig({ BACKENDS: bk(PEAK), BACKEND_PEAKS: '', ENDPOINTS: '[]' });
+        assert.equal(cfg.peakBackendSource, 'file', '空串仍注入文件模式');
+        assert.equal(cfg.backends.a.peak, null, '生效原始值被文件空表清为 null');
+        assert.equal(cfg.backends.a._peak, null, '_peak 为 null 不限制');
+        assert.deepEqual(cfg.peakOverriddenEnv.a.windows, [{ startMin: 540, endMin: 600 }], '被覆盖 env peak 记入 peakOverriddenEnv 供展示');
+    });
+    it('S6/T2-5: env 模式无 peak 后端 _peak === null', () => {
+        const cfg = config.buildConfig({ BACKENDS: bk(), ENDPOINTS: '[]' });
+        assert.equal(cfg.backends.a._peak, null);
+        assert.equal(cfg.peakBackendSource, 'env');
+    });
+    it('S8/T4-1: peakHasAny——任一层有生效 _peak 即 true，全无（含被覆盖）则 false', () => {
+        assert.equal(config.buildConfig({ BACKENDS: bk(), ENDPOINTS: '[]' }).peakHasAny, false, '全无 peak → false');
+        assert.equal(config.buildConfig({ BACKENDS: bk(PEAK), ENDPOINTS: '[]' }).peakHasAny, true, 'backend 层有 → true');
+        assert.equal(
+            config.buildConfig({ BACKENDS: bk(), ENDPOINTS: JSON.stringify([{ path: '/e', default_backend: 'a', peak: PEAK }]) }).peakHasAny,
+            true,
+            'endpoint 层有 → true',
+        );
+        assert.equal(
+            config.buildConfig({ BACKENDS: bk(), ENDPOINTS: JSON.stringify([{ path: '/e', default_backend: 'a', mappings: [{ pattern: 'p', target_backend: 'a', peak: PEAK }] }]) }).peakHasAny,
+            true,
+            'mapping 层有 → true',
+        );
+        const overridden = config.buildConfig({ BACKENDS: bk(PEAK), BACKEND_PEAKS: '{}', ENDPOINTS: '[]' });
+        assert.equal(overridden.peakHasAny, false, '仅剩被覆盖的 env peak（不生效）→ false');
+    });
 });
