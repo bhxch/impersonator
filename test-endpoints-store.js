@@ -1,0 +1,68 @@
+const { describe, it } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const store = require('./endpoints-store');
+
+describe('mergeCredentials', () => {
+    it('matchPath: 改 path 凭据保留, 新增端点凭据空, null 清除, 掩码回传 400 文案', () => {
+        const cur = [{ path:'/old', inboundBearer:'sk-real-123456789' }];
+        const r1 = store.mergeCredentials([{ matchPath:'/old', path:'/new', mappings:[] }], cur);
+        assert.equal(r1.arr[0].inboundBearer, 'sk-real-123456789');
+        const r2 = store.mergeCredentials([{ path:'/brand-new', mappings:[] }], cur);
+        assert.ok(!('inboundBearer' in r2.arr[0]) || r2.arr[0].inboundBearer == null);
+        const r3 = store.mergeCredentials([{ path:'/old', inboundBearer:null, mappings:[] }], cur);
+        assert.equal(r3.arr[0].inboundBearer, null);
+        const e = store.mergeCredentials([{ path:'/old', inboundBearer:'sk-re...6789', mappings:[] }], cur);
+        assert.ok(e.error && /掩码/.test(e.error));
+    });
+});
+
+describe('reshapeWhitelist', () => {
+    it('白名单整形剥离杂字段与 matchPath', () => {
+        const out = store.reshapeWhitelist([{ path:'/a', matchPath:'/a', evil:'x', mappings:[{pattern:'p', target_backend:'b', extra:1}] }]);
+        assert.deepEqual(Object.keys(out[0]).sort(), ['default_backend','inboundApiKey','inboundBearer','mappings','maxRetryAfter','path','protocol','responseModel','stripPathPrefix']);
+        assert.deepEqual(Object.keys(out[0].mappings[0]), ['pattern','target_backend','target_model']);
+    });
+});
+
+describe('validateNoDupPath', () => {
+    it('path 完全重复 400 文案 / 前缀重叠 warnings', () => {
+        const dup = store.validateNoDupPath([{ path:'/a' }, { path:'/a' }]);
+        assert.ok(dup.error && /完全重复/.test(dup.error) && dup.error.includes('/a'));
+        const ov = store.validateNoDupPath([{ path:'/a' }, { path:'/a/v2' }]);
+        assert.ok(!ov.error);
+        assert.equal(ov.warnings.length, 1);
+        assert.ok(/前缀重叠/.test(ov.warnings[0]) && ov.warnings[0].includes('/a/v2'));
+        assert.deepEqual(store.validateNoDupPath([{ path:'/x' }, { path:'/y' }]).warnings, []);
+    });
+});
+
+describe('atomicWrite0600', () => {
+    it('atomicWrite0600: 内容落位且权限 0600', () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'epstore-'));
+        const fp = path.join(dir, 'endpoints.env');
+        store.atomicWrite0600(fp, 'A=1\nB=2\n');
+        assert.equal(fs.readFileSync(fp, 'utf8'), 'A=1\nB=2\n');
+        assert.equal(fs.statSync(fp).mode & 0o777, 0o600);
+        assert.deepEqual(fs.readdirSync(dir), ['endpoints.env']); // 无 tmp 残留
+    });
+});
+
+describe('saveChain', () => {
+    it('串行执行, revCheck 不符 409 且跳过执行体, 失败不毒化链', async () => {
+        const order = [];
+        const p1 = store.saveChain(async () => { order.push(1); });
+        const p2 = store.saveChain(async (revCheck) => { revCheck(); order.push(2); }, () => false);
+        await assert.rejects(p2, (e) => e.code === 409 && /刷新后重试/.test(e.error));
+        await p1;
+        assert.deepEqual(order, [1]); // 409: 执行体整体跳过
+
+        const p3 = store.saveChain(async () => { throw new Error('boom'); });
+        const p4 = store.saveChain(async (revCheck) => { revCheck(); order.push(4); }, () => true);
+        await assert.rejects(p3, /boom/);
+        await p4;
+        assert.deepEqual(order, [1, 4]); // 前序失败不阻断后续
+    });
+});
