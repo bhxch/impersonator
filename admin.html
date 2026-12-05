@@ -176,6 +176,26 @@ input[type="checkbox"], input[type="radio"] {
 .bulk-scope { display: inline-flex; align-items: center; font-size: 13px; color: var(--muted); }
 .bulk-note { flex-basis: 100%; margin: 0; }
 .bulk-sep { width: 1px; height: 24px; background: var(--border); }
+/* 日志条目流 */
+.log-filters { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; margin: 10px 0 8px; }
+.log-filters label { font-size: 13px; white-space: nowrap; }
+.log-filter-sep { width: 1px; height: 18px; background: var(--border); }
+.log-stream {
+    height: 340px; overflow-y: auto;
+    background: var(--bg);
+    border: 1px solid var(--border); border-radius: 8px;
+    padding: 6px 0; font-size: 12px; line-height: 1.55;
+}
+.log-stream.log-paused { opacity: 0.7; }
+.log-line { padding: 1px 10px 1px 8px; border-left: 3px solid transparent; word-break: break-all; }
+.log-lv-info { border-left-color: var(--border); }
+.log-lv-warn { border-left-color: var(--warn-fg); }
+.log-lv-error { border-left-color: var(--danger-fg); }
+.log-time { color: var(--muted); }
+.log-level { color: var(--muted); margin: 0 3px 0 5px; }
+.log-lv-warn .log-level { color: var(--warn-fg); }
+.log-lv-error .log-level { color: var(--danger-fg); }
+.log-line strong { font-weight: 700; }
 </style>
 </head>
 <body>
@@ -276,6 +296,34 @@ input[type="checkbox"], input[type="radio"] {
                 </div>
                 <p id="pg-backend-warn" class="warn-line hidden">后端未配置（检查映射或 default_backend）</p>
             </div>
+        </div>
+
+        <h2>日志</h2>
+        <div class="card">
+            <p class="ctrl-note">页面仅保留最近 5000 条（进程内存缓冲，超出丢最旧），完整日志见 journald</p>
+            <div class="log-filters">
+                <label><input type="checkbox" id="log-lvl-info" checked> info</label>
+                <label><input type="checkbox" id="log-lvl-warn" checked> warn</label>
+                <label><input type="checkbox" id="log-lvl-error" checked> error</label>
+                <span class="log-filter-sep" aria-hidden="true"></span>
+                <label><input type="checkbox" id="log-type-mapping" checked> 模型映射</label>
+                <label><input type="checkbox" id="log-type-proto" checked> 协议转换</label>
+                <label><input type="checkbox" id="log-type-ratelimit" checked> 限流</label>
+                <label><input type="checkbox" id="log-type-endpoint" checked> 端点变更</label>
+                <label><input type="checkbox" id="log-type-auth" checked> 鉴权变更</label>
+                <label><input type="checkbox" id="log-type-reload" checked> 配置重载</label>
+                <label><input type="checkbox" id="log-type-capture" checked> 抓包</label>
+                <label><input type="checkbox" id="log-type-audit" checked> 审计</label>
+                <label><input type="checkbox" id="log-type-other" checked> 其他</label>
+                <span class="flex-spacer"></span>
+                <label><input type="checkbox" id="log-autoscroll" checked> 自动滚底</label>
+                <button type="button" id="log-pause" class="btn-sm">暂停</button>
+                <button type="button" id="log-clear" class="btn-sm btn-plain">清屏</button>
+            </div>
+            <p id="log-error" class="error-line hidden"></p>
+            <div id="log-stream" class="log-stream mono"></div>
+            <p id="log-empty" class="empty-note hidden"></p>
+            <p id="log-count" class="ctrl-note"></p>
         </div>
     </div>
 </div>
@@ -1632,12 +1680,14 @@ input[type="checkbox"], input[type="radio"] {
                 show(globalError);
             }
             ensureTicker();
+            ensureLogPoller(); // 日志 2s 增量轮询（单例，401/登出时由 stopLogPoller 停表）
             return;
         }
         if (res.status === 401) {
             hide(pageContent);
             hide(sudoCard);
             hide(bulkBar);
+            stopLogPoller(); // 回到登录页即停日志轮询，避免 401 空转
             closeEditor();
             // 清掉提权/抓包残影：登录页徽标回到固定“只读”，倒计时同步停止展示
             state.sudoActive = false;
@@ -1762,6 +1812,302 @@ input[type="checkbox"], input[type="radio"] {
         selected = new Set();
         rerender();
         setBulkNote('');
+    });
+
+    // --- 区块 11：日志条目流（GET /_admin/api/logs?since= 增量轮询，纯前端过滤渲染） ---
+    // 本地状态与 state/edit 对象完全独立：renderAdminState 与 config 重拉绝不触碰 logEntries
+    // 与日志 DOM；暂停/清屏只影响本地视图与拉取节奏，服务端缓冲不动。
+    var LOG_CAP = 5000;     // 本地缓存上限（防爆内存）：超出丢最旧，UI 注记
+    var LOG_POLL_MS = 2000; // 独立 2s 轮询，与 ensureTicker 的 1s 倒计时互不相干
+    var logEntries = [];    // 全量缓存（seq 升序）；级别/类型过滤是视图层行为
+    var logSince = null;    // 增量游标（最近一条 seq）；null=尚未拉过（首发 since=0）
+    var logPaused = false;  // 暂停 = 跳过增量拉取，保留本地视图
+    var logAutoScroll = true;
+    var logFailing = false; // 连续失败只提示一次，恢复成功即清除
+    var logFetching = false; // 轮询防重入：上一次请求未返回时跳过本轮
+    var logTimer = null;    // 单例 2s 定时器（ensureLogPoller 保证不叠加）
+
+    var logStream = document.getElementById('log-stream');
+    var logErrorLine = document.getElementById('log-error');
+    var logEmpty = document.getElementById('log-empty');
+    var logCount = document.getElementById('log-count');
+    var logPauseBtn = document.getElementById('log-pause');
+    var logClearBtn = document.getElementById('log-clear');
+    var logAutoBox = document.getElementById('log-autoscroll');
+    var logLvlBoxes = {
+        info: document.getElementById('log-lvl-info'),
+        warn: document.getElementById('log-lvl-warn'),
+        error: document.getElementById('log-lvl-error'),
+    };
+    // 类型归类（宽松首中即归，识别不了归 other）。'抓包审计' 系列主题更具体，抓包先于
+    // 审计判定，使抓包启停/到期/清理事件归入抓包桶
+    var logTypeBoxes = {
+        mapping: document.getElementById('log-type-mapping'),
+        proto: document.getElementById('log-type-proto'),
+        ratelimit: document.getElementById('log-type-ratelimit'),
+        endpoint: document.getElementById('log-type-endpoint'),
+        auth: document.getElementById('log-type-auth'),
+        reload: document.getElementById('log-type-reload'),
+        capture: document.getElementById('log-type-capture'),
+        audit: document.getElementById('log-type-audit'),
+        other: document.getElementById('log-type-other'),
+    };
+    var LOG_TYPE_DEFS = [
+        { key: 'mapping', words: ['模型映射'] },
+        { key: 'proto', words: ['协议转换'] },
+        { key: 'ratelimit', words: ['限流'] },
+        { key: 'endpoint', words: ['端点变更'] },
+        { key: 'auth', words: ['鉴权变更'] },
+        { key: 'reload', words: ['配置已重载', '配置解析', '保留旧配置'] },
+        { key: 'capture', words: ['抓包'] },
+        { key: 'audit', words: ['审计'] },
+        { key: 'other', words: null },
+    ];
+
+    function classifyType(msg) {
+        if (typeof msg !== 'string') return 'other';
+        for (var i = 0; i < LOG_TYPE_DEFS.length; i++) {
+            var d = LOG_TYPE_DEFS[i];
+            if (!d.words) return d.key; // other 兜底桶
+            for (var j = 0; j < d.words.length; j++) {
+                if (msg.indexOf(d.words[j]) !== -1) return d.key;
+            }
+        }
+        return 'other';
+    }
+
+    // t 解析为本地 HH:MM:SS；缺失或解析失败显示占位/原始 t
+    function logTimeText(t) {
+        if (typeof t !== 'string' || !t) return '--:--:--';
+        var d = new Date(t);
+        if (isNaN(d.getTime())) return t;
+        var p = function (n) { return n < 10 ? '0' + n : String(n); };
+        return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+    }
+
+    // 行内强调区间收集（只读正则扫描，命中区间合并后统一构建节点）：
+    // [IP] 段（IPv4/IPv6 可带端口；ISO 时间戳含 -/T/Z 不会误中）、`后端返回 \d+` 状态码、
+    // Retry-After 值（\d+s）、映射行的 `X -> Y` 两段模型名。
+    // 任何正则异常由 buildLogLine 的 try/catch 兜底整行纯文本，绝不崩页
+    function collectRanges(msg, re, out) {
+        var m;
+        re.lastIndex = 0;
+        while ((m = re.exec(msg)) !== null) {
+            if (m[0].length === 0) { re.lastIndex++; continue; } // 零宽匹配防护
+            out.push([m.index, m.index + m[0].length]);
+        }
+    }
+
+    var RE_LOG_IP = /\[(?:\d{1,3}(?:\.\d{1,3}){3}|(?:[0-9A-Fa-f]{0,4}:)+[0-9A-Fa-f.:]+)(?::\d+)?\]/g;
+    var RE_LOG_STATUS = /后端返回\s*\d+/g;
+    var RE_LOG_RETRY = /\d+s/g;
+    var RE_LOG_MODEL = /[^\s,，]+\s*->\s*[^\s,，]+/g;
+
+    function appendMsgHighlighted(node, msg, type) {
+        var ranges = [];
+        collectRanges(msg, RE_LOG_IP, ranges);
+        collectRanges(msg, RE_LOG_STATUS, ranges);
+        collectRanges(msg, RE_LOG_RETRY, ranges);
+        if (type === 'mapping') collectRanges(msg, RE_LOG_MODEL, ranges); // 模型名两段仅映射行强调
+        ranges.sort(function (a, b) { return a[0] - b[0] || a[1] - b[1]; });
+        var merged = [];
+        ranges.forEach(function (r) {
+            var last = merged[merged.length - 1];
+            if (last && r[0] <= last[1]) { if (r[1] > last[1]) last[1] = r[1]; }
+            else merged.push([r[0], r[1]]);
+        });
+        var pos = 0;
+        merged.forEach(function (r) {
+            if (r[0] > pos) node.appendChild(document.createTextNode(msg.slice(pos, r[0])));
+            var st = document.createElement('strong');
+            st.textContent = msg.slice(r[0], r[1]);
+            node.appendChild(st);
+            pos = r[1];
+        });
+        if (pos < msg.length) node.appendChild(document.createTextNode(msg.slice(pos)));
+    }
+
+    function buildLogLine(e) {
+        var div = el('div', 'log-line log-lv-' + e.level);
+        div.appendChild(el('span', 'log-time', '[' + logTimeText(e.t) + ']'));
+        div.appendChild(el('span', 'log-level', '[' + e.level + ']'));
+        var msg = el('span', 'log-msg');
+        try {
+            appendMsgHighlighted(msg, e.msg, e.type);
+        } catch (err) {
+            msg.textContent = e.msg; // 解析宽松兜底：整行纯文本渲染
+        }
+        div.appendChild(msg);
+        return div;
+    }
+
+    function passesFilter(e) {
+        var lvBox = logLvlBoxes[e.level];
+        if (lvBox && !lvBox.checked) return false;
+        var tpBox = logTypeBoxes[e.type];
+        if (tpBox && !tpBox.checked) return false;
+        return true;
+    }
+
+    function shownCount() {
+        var n = 0;
+        logEntries.forEach(function (e) { if (passesFilter(e)) n++; });
+        return n;
+    }
+
+    function updateLogMeta() {
+        var shown = shownCount();
+        if (logEntries.length === 0) {
+            logEmpty.textContent = '暂无日志（等待服务端产生）';
+            show(logEmpty);
+        } else if (shown === 0) {
+            logEmpty.textContent = '无匹配当前筛选的日志';
+            show(logEmpty);
+        } else {
+            hide(logEmpty);
+        }
+        logCount.textContent = '显示 ' + shown + ' / 缓存 ' + logEntries.length + ' 条（上限 ' + LOG_CAP + '）'
+            + (logPaused ? ' · 已暂停' : '');
+    }
+
+    function nearBottom() {
+        return logStream.scrollTop + logStream.clientHeight >= logStream.scrollHeight - 24;
+    }
+
+    function stickBottom(force) {
+        if (force || logAutoScroll) logStream.scrollTop = logStream.scrollHeight;
+    }
+
+    // 全量重绘（筛选变化/清屏/纪元重置）：本地数组是唯一事实来源
+    function rerenderLog() {
+        logStream.textContent = '';
+        var frag = document.createDocumentFragment();
+        logEntries.forEach(function (e) {
+            if (!passesFilter(e)) return;
+            frag.appendChild(buildLogLine(e));
+        });
+        logStream.appendChild(frag);
+        updateLogMeta();
+        stickBottom();
+    }
+
+    // 服务端条目宽松整形入库；返回新增子集（供增量追加渲染）
+    function ingestEntries(rawList) {
+        var added = [];
+        (Array.isArray(rawList) ? rawList : []).forEach(function (raw) {
+            if (!raw || typeof raw.seq !== 'number' || typeof raw.msg !== 'string') return; // 异常结构静默丢弃
+            var e = {
+                seq: raw.seq,
+                t: typeof raw.t === 'string' ? raw.t : '',
+                level: raw.level === 'warn' || raw.level === 'error' ? raw.level : 'info',
+                msg: raw.msg,
+            };
+            e.type = classifyType(e.msg);
+            logEntries.push(e);
+            added.push(e);
+        });
+        if (logEntries.length > LOG_CAP) logEntries.splice(0, logEntries.length - LOG_CAP); // 超上限丢最旧
+        return added;
+    }
+
+    function appendLogLines(added) {
+        var frag = document.createDocumentFragment();
+        added.forEach(function (e) {
+            if (!passesFilter(e)) return;
+            frag.appendChild(buildLogLine(e));
+        });
+        if (frag.childNodes.length === 0) { updateLogMeta(); return; }
+        var stick = logAutoScroll && nearBottom(); // 先判再插：插入会改变 scrollHeight
+        logStream.appendChild(frag);
+        updateLogMeta();
+        if (stick) stickBottom(true);
+    }
+
+    function showLogError(msg) {
+        if (logFailing) return; // 连续失败不堆叠提示
+        logFailing = true;
+        logErrorLine.textContent = msg;
+        show(logErrorLine);
+    }
+
+    function clearLogError() {
+        if (!logFailing) return;
+        logFailing = false;
+        hide(logErrorLine);
+    }
+
+    function stopLogPoller() {
+        if (logTimer) { clearInterval(logTimer); logTimer = null; }
+    }
+
+    async function pollLogs() {
+        if (logPaused || logFetching) return;
+        logFetching = true;
+        try {
+            var res = await fetchJSON('/_admin/api/logs?since=' + (logSince === null ? 0 : logSince));
+            if (res.status === 401) { // 会话过期：停表提示一次（loadConfig 401 分支亦兜底停表）
+                stopLogPoller();
+                showLogError('会话已过期，请刷新页面重新登录');
+                return;
+            }
+            if (res.status !== 200 || !res.data || !Array.isArray(res.data.entries)) {
+                showLogError('日志拉取失败（HTTP ' + res.status + '），将持续重试');
+                return;
+            }
+            clearLogError();
+            var lastSeq = typeof res.data.lastSeq === 'number' && isFinite(res.data.lastSeq)
+                ? res.data.lastSeq : null;
+            // seq 纪元倒退（服务端进程重启 seq 归零）：本地全量重置重拉，避免游标永久超前漏收
+            if (logSince !== null && lastSeq !== null && lastSeq < logSince) {
+                logEntries = [];
+                logSince = 0;
+                rerenderLog();
+            }
+            var added = ingestEntries(res.data.entries);
+            if (lastSeq !== null) logSince = Math.max(logSince || 0, lastSeq);
+            else if (added.length) logSince = Math.max(logSince || 0, added[added.length - 1].seq);
+            appendLogLines(added);
+        } catch (e) {
+            showLogError('日志拉取失败（' + e.message + '），将持续重试');
+        } finally {
+            logFetching = false;
+        }
+    }
+
+    function ensureLogPoller() {
+        if (logTimer) return; // 单一 2s 定时器：已存在则复用，绝不叠加
+        logTimer = setInterval(pollLogs, LOG_POLL_MS);
+        pollLogs(); // 起表即拉一次，登录后无需等首个 2s
+    }
+
+    logPauseBtn.addEventListener('click', function () {
+        logPaused = !logPaused;
+        logPauseBtn.textContent = logPaused ? '继续' : '暂停';
+        logStream.classList.toggle('log-paused', logPaused);
+        updateLogMeta();
+        if (!logPaused) pollLogs(); // 恢复即补拉一次
+    });
+    logClearBtn.addEventListener('click', function () {
+        logEntries = []; // 仅本地清空视图与缓存；since 游标保留，服务端缓冲不动
+        logStream.textContent = '';
+        updateLogMeta();
+    });
+    logAutoBox.addEventListener('change', function () {
+        logAutoScroll = logAutoBox.checked;
+        if (logAutoScroll) stickBottom(true);
+    });
+    logStream.addEventListener('scroll', function () {
+        var nb = nearBottom();
+        if (nb !== logAutoScroll) { // 上滚暂停滚底 / 滚回底部恢复，开关状态随动
+            logAutoScroll = nb;
+            logAutoBox.checked = nb;
+        }
+    });
+    Object.keys(logLvlBoxes).forEach(function (lv) {
+        logLvlBoxes[lv].addEventListener('change', rerenderLog);
+    });
+    Object.keys(logTypeBoxes).forEach(function (k) {
+        logTypeBoxes[k].addEventListener('change', rerenderLog);
     });
 
     loadConfig();
