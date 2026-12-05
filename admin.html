@@ -57,6 +57,14 @@ header { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
 h1 { font-size: 18px; margin: 0; font-weight: 600; }
 h2 { font-size: 14px; margin: 30px 0 10px; color: var(--muted); font-weight: 600; letter-spacing: 0.08em; }
 .hidden { display: none !important; }
+/* 页面分派（body[data-mode]）显隐：只对「不属于本模式」的区块补 display:none，
+   不强制显示、不碰现有 .hidden 门控。#page-content 限 config 独占；
+   #cap-block 今天仍活在 config 模式（抓包开关 .hidden 门控），故规则只压 capture
+   模式（log 模式已被 #page-content 规则覆盖），Task 10 迁移区块时翻转为终态规则；
+   #log-block 区块 Task 9 才迁出 #page-content，规则先立好届时接管 */
+body:not([data-mode="config"]) #page-content { display: none !important; }
+body:not([data-mode="log"]) #log-block { display: none !important; }
+body[data-mode="capture"] #cap-block { display: none !important; }
 .muted { color: var(--muted); }
 .card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
 .badge {
@@ -291,6 +299,11 @@ input[type="checkbox"], input[type="radio"] {
         <p id="login-error" class="error-line hidden"></p>
     </div>
 
+    <!-- log/capture 模式占位：登录态检查通过后显示（真实区块 Task 9/10 迁入） -->
+    <div id="mode-placeholder" class="card hidden">
+        <p class="ctrl-note">页面建设中</p>
+    </div>
+
     <div id="page-content" class="hidden">
         <h2>后端</h2>
         <div class="card table-card">
@@ -442,6 +455,13 @@ input[type="checkbox"], input[type="radio"] {
 (function () {
     'use strict';
 
+    // --- 页面分派（命名总表）：/_admin/log、/_admin/capture 为对应模式，其余含 /_admin/ 为 config ---
+    var ADMIN_MODE = location.pathname === '/_admin/log' ? 'log'
+        : location.pathname === '/_admin/capture' ? 'capture' : 'config';
+    document.title = 'Impersonator 控制台 · '
+        + ({ config: '配置', log: '日志', capture: '请求流' })[ADMIN_MODE];
+    document.body.dataset.mode = ADMIN_MODE;
+
     // XSS 防护：所有 API 返回的动态字符串一律经 textContent 注入，
     // 全文不使用 innerHTML（pattern 为用户可配正则，target/model 均外部可控）
     function el(tag, cls, text) {
@@ -500,6 +520,7 @@ input[type="checkbox"], input[type="radio"] {
     var loginBtn = document.getElementById('login-btn');
     var loginError = document.getElementById('login-error');
     var pageContent = document.getElementById('page-content');
+    var modePlaceholder = document.getElementById('mode-placeholder');
     var globalError = document.getElementById('global-error');
 
     var backendsTable = document.getElementById('backends-table');
@@ -2051,6 +2072,44 @@ input[type="checkbox"], input[type="radio"] {
         setError(globalError, '加载配置失败（HTTP ' + res.status + '）', res.data);
     }
 
+    // --- log/capture 页骨架：共享登录态检查 + 占位（真实区块逻辑 Task 9/10 迁入） ---
+    async function bootModePage() {
+        hide(globalError);
+        var res;
+        try {
+            res = await fetchJSON('/_admin/api/config');
+        } catch (e) {
+            globalError.textContent = e.message;
+            show(globalError);
+            return;
+        }
+        if (res.status === 401) {
+            hide(modePlaceholder);
+            show(authCard);
+            passwordInput.focus();
+            return;
+        }
+        if (res.status === 200) {
+            hide(authCard);
+            show(modePlaceholder); // 页面建设中
+            return;
+        }
+        setError(globalError, '加载配置失败（HTTP ' + res.status + '）', res.data);
+    }
+    function initLogPage() { return bootModePage(); }
+    function initCapturePage() { return bootModePage(); }
+
+    // 登录成功后的重查按当前模式分派：config 走完整 loadConfig，log/capture 只重跑登录态检查
+    function bootCurrentMode() {
+        if (ADMIN_MODE === 'config') return loadConfig();
+        return bootModePage();
+    }
+
+    // --- 页面入口分派（命名总表）：config 模式行为与分派引入前完全一致 ---
+    function initConfigPage() {
+        loadConfig();
+    }
+
     loginForm.addEventListener('submit', async function (ev) {
         ev.preventDefault();
         hide(loginError);
@@ -2064,7 +2123,7 @@ input[type="checkbox"], input[type="radio"] {
             });
             if (res.status === 200) {
                 passwordInput.value = '';
-                await loadConfig();
+                await bootCurrentMode();
             } else if (res.status === 401) {
                 loginError.textContent = '口令错误';
                 show(loginError);
@@ -3474,7 +3533,13 @@ input[type="checkbox"], input[type="radio"] {
         }
     }
 
-    loadConfig();
+    if (ADMIN_MODE === 'config') {
+        initConfigPage();
+    } else if (ADMIN_MODE === 'log') {
+        initLogPage();
+    } else {
+        initCapturePage();
+    }
 })();
 </script>
 </body>
