@@ -1555,14 +1555,18 @@ input[type="checkbox"], input[type="radio"] {
     // 不限 → null；配置时段 → {tz, windows:[{start,end}]}（tz 留空 → null = 服务器本地）；
     // 配置模式下无窗或时间未填全 → {error}（调用方 formFail）。窗口重叠/start=end/窗数上限、
     // tz 合法性交服务端校验（PUT 400 原文展示）；type=time 由浏览器保证 HH:MM 形态
+    // radio 组名按控件实例自增唯一：杜绝未来同表单挂多个 peak 控件时互斥串扰（单实例内
+    // 「不限/配置时段」两枚仍同组互斥）
+    var peakEditorSeq = 0;
     function buildPeakEditor(initial) {
         var wrap = el('div', 'cred-block');
         wrap.appendChild(el('p', 'field-label', '高峰时段（peak：窗口内请求 429 拒答）'));
+        var groupName = 'peak-mode-' + (++peakEditorSeq);
         var mk = function (v, text) {
             var lab = el('label', 'cred-opt');
             var r = document.createElement('input');
             r.type = 'radio';
-            r.name = 'peak-mode';
+            r.name = groupName;
             r.value = v;
             lab.appendChild(r);
             lab.appendChild(document.createTextNode(text));
@@ -1638,6 +1642,9 @@ input[type="checkbox"], input[type="radio"] {
                 var tz = tzInput.value.trim();
                 return { tz: tz === '' ? null : tz, windows: windows };
             },
+            // 初始 focus：tz 输入可见（配置时段）时落 tz；「不限」下 detail 隐藏、focus 无效，
+            // 落第一个 radio 保证有效聚焦（对齐 openEndpointEditor 的 pathInput.focus() 惯例）
+            focusFirst: function () { (rOn.checked ? tzInput : rOff).focus(); },
         };
     }
 
@@ -1660,6 +1667,7 @@ input[type="checkbox"], input[type="radio"] {
             rerender(); // 含 renderBackends：peak 摘要与脏徽标即时反映
         };
         show(editOverlay);
+        peakCtl.focusFirst();
     }
 
     function buildEditActions() {
@@ -2012,8 +2020,7 @@ input[type="checkbox"], input[type="radio"] {
             if (!isDirty()) resetEditState();
             fillBulkBackend();
             try {
-                renderBackends(backendsMap);
-                rerender();
+                rerender(); // 含 renderBackends（后端表 peak 摘要取 workingPeaks），不再重复调用
                 fillEndpointSelect(working);
                 updatePlaygroundState(working);
                 renderAdminState();
@@ -3174,7 +3181,9 @@ input[type="checkbox"], input[type="radio"] {
         return (v >= 0 && v < 1440) ? v : null;
     }
 
-    // nowMs 在 tz（空 = 浏览器本地时区）的当日分钟数 0..1439；hour % 24 归一个别 ICU 输出的 '24'
+    // nowMs 在 tz（空 = 浏览器本地时区）的当日分钟数 0..1439；hour % 24 归一个别 ICU 输出的 '24'。
+    // 峰值面板 bindings 出口已保证 tz 恒为 IANA 名（admin.js SERVER_TZ 解析 null），此空 tz
+    // 分支主要服务其他潜在调用，面板路径不再触达
     function peakMinuteOfDay(tz, nowMs) {
         var opts = { hour12: false, hour: '2-digit', minute: '2-digit' };
         if (tz) opts.timeZone = tz;
@@ -3256,11 +3265,53 @@ input[type="checkbox"], input[type="radio"] {
         peakStatusNodes.forEach(function (item) {
             setText(item.node, peakStatusText(item.b, nowMs));
         });
+        // 展开行确认钮随时间流逝同步 disabled（输入时刻被时钟追上时降级为禁用；
+        // 行内仅确认/取消两枚按钮，首枚即确认钮）
+        Array.prototype.forEach.call(peakTbody.querySelectorAll('.peak-exempt-row'), function (row) {
+            var inp = row.querySelector('input[type=datetime-local]');
+            var ok = row.querySelector('button');
+            if (inp && ok) peakSyncExemptOk(inp, ok);
+        });
+    }
+
+    // 展开行确认钮 disabled 同步（非法/过去时刻本地拦截，服务端仍权威）：
+    // input 事件、每秒 tick、重建恢复三处共用同一实现
+    function peakSyncExemptOk(input, okBtn) {
+        var t = input.value ? new Date(input.value).getTime() : NaN;
+        okBtn.disabled = !isFinite(t) || t <= Date.now();
+    }
+
+    // 重建前收集各展开行的赦免输入：{bindingKey → datetime-local 值}（值非空才收录；
+    // key 取自行上的 data-peak-key，bindingKey 为服务端受控格式，作属性值安全）
+    function collectPeakExemptInputs() {
+        var out = {};
+        Array.prototype.forEach.call(peakTbody.querySelectorAll('.peak-exempt-row'), function (row) {
+            var tr = row.closest('tr');
+            var inp = row.querySelector('input[type=datetime-local]');
+            var key = tr && tr.getAttribute('data-peak-key');
+            if (tr && inp && inp.value && key) out[key] = inp.value;
+        });
+        return out;
+    }
+
+    // 重建后按 key 恢复展开态与输入值：展开行按新表门控重建（sudo/生效态由 buildPeakRow 重算），
+    // 确认钮 disabled 由 peakSyncExemptOk 按当前时钟重算（保存的值若已成过去时刻则落为禁用）
+    function restorePeakExemptRow(tr, b, value) {
+        var opsTd = tr.querySelector('.peak-ops');
+        if (!opsTd) return;
+        togglePeakExemptRow(opsTd, b); // 展开（预填 now+1h，随后被保存值覆盖）
+        var inp = opsTd.querySelector('input[type=datetime-local]');
+        var ok = opsTd.querySelector('.peak-exempt-row button');
+        if (!inp || !ok) return;
+        inp.value = value;
+        peakSyncExemptOk(inp, ok);
     }
 
     function rebuildPeakTable(bindings) {
+        var savedInputs = collectPeakExemptInputs(); // 清空 tbody 前抢救展开行输入
         peakTbody.textContent = '';
         peakStatusNodes = [];
+        hide(peakError); // 全量重建即输入指纹已变，旧错误行（对应旧数据）一并清理
         if (bindings.length === 0) {
             hide(peakTable);
             show(peakEmpty);
@@ -3269,7 +3320,10 @@ input[type="checkbox"], input[type="radio"] {
         show(peakTable);
         hide(peakEmpty);
         bindings.forEach(function (b) {
-            peakTbody.appendChild(buildPeakRow(b));
+            var tr = buildPeakRow(b);
+            var saved = savedInputs[b.key];
+            if (saved) restorePeakExemptRow(tr, b, saved);
+            peakTbody.appendChild(tr);
         });
     }
 
@@ -3298,6 +3352,7 @@ input[type="checkbox"], input[type="radio"] {
     // 且与未提权一起禁用全部操作按钮（两层禁用取或）
     function buildPeakRow(b) {
         var tr = document.createElement('tr');
+        tr.dataset.peakKey = b.key; // 重建恢复赦免输入的定位键（bindingKey 服务端受控格式）
         var targetTd = document.createElement('td');
         targetTd.appendChild(badge(b.level, b.level === 'backend' ? 'badge-accent' : ''));
         targetTd.appendChild(el('code', 'mono', b.label));
@@ -3353,14 +3408,17 @@ input[type="checkbox"], input[type="radio"] {
         input.setAttribute('aria-label', '赦免截止时刻 ' + b.label);
         var okBtn = el('button', 'btn-sm', '确认赦免');
         okBtn.type = 'button';
-        var syncOk = function () {
-            var t = input.value ? new Date(input.value).getTime() : NaN;
-            okBtn.disabled = !isFinite(t) || t <= Date.now(); // 非法/过去时刻本地拦截，服务端仍权威
-        };
-        input.addEventListener('input', syncOk);
-        syncOk();
+        input.addEventListener('input', function () { peakSyncExemptOk(input, okBtn); });
+        peakSyncExemptOk(input, okBtn);
         okBtn.addEventListener('click', function () {
             if (okBtn.disabled) return;
+            // click 复检：disabled 同步每秒一次，输入后到点击之间存在秒级窗口，
+            // 时刻可能恰好被时钟追上——复检不过则错误行提示，不发起请求
+            var t = input.value ? Date.parse(input.value) : NaN;
+            if (!isFinite(t) || t <= Date.now()) {
+                setError(peakError, '时刻已过去，请重新选择');
+                return;
+            }
             peakPost('/_admin/api/peak/exempt',
                 { level: b.level, key: b.key, mode: 'until', until: new Date(input.value).getTime() },
                 '赦免失败');
@@ -3380,9 +3438,13 @@ input[type="checkbox"], input[type="radio"] {
     }
 
     // exempt/revoke 共用：POST + 成功后 loadConfig 刷新面板（赦免状态经 config 回读）。
-    // 403（未提权/过期）由 fetchJSON 全局挂钩自动弹提权表单；400 的服务端 error 随前缀展示
+    // 403（未提权/过期）由 fetchJSON 全局挂钩自动弹提权表单；400 的服务端 error 随前缀展示。
+    // loadConfig 会连带 hide(pgResult)，赦免动作不应藏掉刚看到的 Playground 判定行：
+    // 调 loadConfig 前记录可见性，成功刷新后按原样恢复，并在判定行旁补一句
+    // 「请重新解析刷新判定」的提示（判定行内容是赦免动作前的模拟输出，已滞后）
     async function peakPost(path, body, failPrefix) {
         hide(peakError);
+        var pgWasVisible = !pgResult.classList.contains('hidden');
         var res;
         try {
             res = await fetchJSON(path, {
@@ -3403,6 +3465,10 @@ input[type="checkbox"], input[type="radio"] {
             return;
         }
         await loadConfig();
+        if (pgWasVisible) {
+            show(pgResult);
+            pgPeak.appendChild(el('span', 'ctrl-note muted', '（赦免后请重新解析刷新判定）'));
+        }
     }
 
     loadConfig();

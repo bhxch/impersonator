@@ -291,6 +291,22 @@ describe('resolvePlayground', () => {
         assert.equal(r2.peak.level, 'backend');
         assert.equal(r2.peak.label, 'glm-b');
     });
+
+    it('endpoint 层候选 label 为纯 ep.path（无 :: 后缀），三形态并列锁定', () => {
+        // 映射/后端均无 peak 时判定落在 endpoint 层：label 不得带映射形态的 ' :: ' 分隔
+        const PEAK_DAY = { tz: null, windows: [{ startMin: 0, endMin: 1440 }], windowsRaw: [] };
+        const endpoints = [{
+            path: '/glm', default_backend: 'glm-b', protocol: 'openai', _peak: PEAK_DAY,
+            mappings: [{ pattern: 'opus', target_backend: 'glm-b', target_model: null, regex: /opus/, _peak: null }],
+        }];
+        const ctx = { exemptLookup: () => 0, nowMs: 1750000000000 };
+        const r = admin.resolvePlayground({ 'glm-b': { target: 'x', protocol: 'openai', _peak: null } },
+            endpoints, '/glm', 'claude-opus-4', ctx);
+        assert.equal(r.peak.blocked, true);
+        assert.equal(r.peak.level, 'endpoint');
+        assert.equal(r.peak.label, '/glm');
+        assert.ok(!r.peak.label.includes('::'), `endpoint 层 label 不得带映射形态后缀: ${r.peak.label}`);
+    });
 });
 
 describe('buildPeakBindings', () => {
@@ -311,6 +327,23 @@ describe('buildPeakBindings', () => {
         const b = bindOne(PEAK_TZED);
         assert.equal(b.tz, 'Asia/Shanghai');
         assert.equal(b.tzRaw, 'Asia/Shanghai');
+    });
+
+    it('三层 label 形态并列：backend=id、endpoint=纯 path、mapping=path :: pattern', () => {
+        const endpoints = [{
+            path: '/glm', default_backend: 'glm-b', protocol: 'openai', _peak: PEAK_NULL_TZ,
+            mappings: [{ pattern: 'opus', target_backend: 'glm-b', target_model: null, regex: /opus/, _peak: PEAK_NULL_TZ }],
+        }];
+        const out = admin.buildPeakBindings(
+            { 'glm-b': { target: 'x', protocol: 'openai', _peak: PEAK_NULL_TZ } },
+            endpoints, 'env', null, () => 0, true);
+        assert.deepEqual(out.map(e => [e.level, e.label]), [
+            ['backend', 'glm-b'],
+            ['endpoint', '/glm'],
+            ['mapping', '/glm :: opus'],
+        ]);
+        assert.ok(!out.find(e => e.level === 'endpoint').label.includes('::'),
+            'endpoint 层 label 不得带映射形态后缀');
     });
 });
 
