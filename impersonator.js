@@ -332,8 +332,9 @@ const auditSafeKey = (k) => String(k).replace(/[\r\n]+/g, ' ');
 
 async function handleAdminRequest(req, res, pathname, cfg) {
     try {
-        // 页面本体：总是返回，401 由页面 JS 处理
-        if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/_admin' || pathname === '/_admin/')) {
+        // 页面本体：总是返回，401 由页面 JS 处理；/_admin/log、/_admin/capture 为多页
+        // 路由别名，同一 HTML 由页面 JS 按 pathname 分视图（置于会话门前，语义同 /_admin）
+        if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/_admin' || pathname === '/_admin/' || pathname === '/_admin/log' || pathname === '/_admin/capture')) {
             if (ADMIN_HTML == null) return adminJson(res, 500, { error: 'admin.html missing' });
             res.writeHead(200, {
                 'Content-Type': 'text/html; charset=utf-8',
@@ -619,6 +620,8 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                 entries: meta.entries,
                 lastSeq: meta.lastSeq,
                 activeConnections: capState.activeRequests,
+                enabled: capture.isEnabled(capState),   // 窗口开关态（观测页状态源）
+                expiresAt: capState.expiresAt || 0,     // 截止毫秒；关闭态 0
             });
         }
         // 抓包详情：admin 会话 + sudo（headers/body 内容与开启抓包同一把钥匙，

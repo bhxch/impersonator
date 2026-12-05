@@ -702,6 +702,17 @@ describe('sudo 提权与日志 API', () => {
         assert.equal(out.activeConnections, 0, '未配 CAPTURE_DIR 时不应有任何在途计数');
     });
 
+    it('页面路由: /_admin/log 与 /_admin/capture 返回与管理页同一 HTML', async () => {
+        const base = await fetch(`${sudoUrl}/_admin`);
+        const log = await fetch(`${sudoUrl}/_admin/log`);
+        const cap = await fetch(`${sudoUrl}/_admin/capture`);
+        assert.equal(log.status, 200);
+        assert.equal(log.headers.get('content-type'), 'text/html; charset=utf-8');
+        const baseText = await base.text(); // 响应体只可消费一次，取一次复用
+        assert.equal(await log.text(), baseText, 'log 页与配置页同体');
+        assert.equal(await cap.text(), baseText, 'capture 页与配置页同体');
+    });
+
     it('连续 5 次错口令后第 6 次 429（与登录共享限流；置于最后避免锁定污染前序用例）', async () => {
         for (let i = 0; i < 5; i++) {
             const r = await fetch(`${sudoUrl}/_admin/api/sudo`, {
@@ -1422,5 +1433,22 @@ describe('抓包路由与热路径', () => {
         // 收尾停止，不给测试进程遗留运行时窗口
         const rOff = await capPost('/_admin/api/capture', { enabled: false }, `${capAdmin}; ${capSudo}`);
         assert.equal(rOff.status, 200);
+    });
+
+    it('capture/stream 含 enabled/expiresAt: 关闭态 false/0, 开启后 true/未来毫秒', async () => {
+        // 自取会话（聚焦运行时兄弟用例被跳过，describe 级 cookie 未必已置）
+        capAdmin = await capLogin();
+        capSudo = await capSudoUp();
+        const q = (o) => fetch(`${capUrl}/_admin/api/capture/stream?since=0`, { headers: { Cookie: capAdmin } }).then(o);
+        const before = await (await q(r => r)).json();
+        assert.equal(before.enabled, false);
+        assert.equal(before.expiresAt, 0);
+        // 开窗须 sudo（POST /_admin/api/capture 无 sudo 即 403，Cookie 取法对照既有用例）
+        await fetch(`${capUrl}/_admin/api/capture`, { method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: `${capAdmin}; ${capSudo}` },
+            body: JSON.stringify({ durationMin: 1 }) });
+        const after = await (await q(r => r)).json();
+        assert.equal(after.enabled, true);
+        assert.ok(after.expiresAt > Date.now());
     });
 });
