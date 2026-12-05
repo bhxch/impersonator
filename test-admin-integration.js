@@ -10,17 +10,31 @@ const net = require('net');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const zlib = require('node:zlib');
 const { spawn } = require('child_process');
 const adminMod = require('./admin');
+const captureMod = require('./capture');
 
 const PASSWORD = 'integ-pass-123';
 const SUDO_PASS = 'integ-sudo-pass-456';
 const BACKEND_API_KEY = 'sk-integ-secret-9876';
 const INBOUND_BEARER = 'inbound-bearer-integ-1234567890';
 
-// --- echo 上游：记录收到的请求，返回最小合法 OpenAI 响应（协议转换响应路径可正常解析）---
+// --- echo 上游：记录收到的请求，返回最小合法 OpenAI 响应（协议转换响应路径可正常解析）；
+// /sse 结尾路径走 SSE 分支（供抓包/流式场景：单事件 ~530B，3 事件 ~1.6KB，
+// 远超抓包测试实例的 CAPTURE_MAX_BODY=1024，触发响应侧截断）---
 const upstreamRecords = [];
 const echoServer = http.createServer((req, res) => {
+    if (req.url.endsWith('/sse')) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        let i = 0;
+        const timer = setInterval(() => {
+            i++;
+            res.write(`data: ${JSON.stringify({ n: i, pad: 'x'.repeat(500) })}\n\n`);
+            if (i >= 3) { clearInterval(timer); res.end(); }
+        }, 120);
+        return;
+    }
     const chunks = [];
     req.on('data', c => chunks.push(c));
     req.on('end', () => {
@@ -454,7 +468,7 @@ describe('config 扩展与 sudo 状态', () => {
         assert.equal(cfg.admin.sudoActive, false, '无 sudo cookie → sudoActive false');
         assert.equal(cfg.admin.sudoExpiresAt, 0, '无 sudo cookie → sudoExpiresAt 0');
         assert.equal(cfg.admin.endpointsFileAvailable, false, '未配 ENDPOINTS_FILE → endpointsFileAvailable false');
-        assert.deepEqual(cfg.capture, { available: false, enabled: false, expiresAt: 0 }, 'capture 占位形状应稳定（Task 11 接线前硬编码）');
+        assert.deepEqual(cfg.capture, { available: false, enabled: false, expiresAt: 0 }, 'capture 由状态机驱动：未配 dir → available false 且默认关闭');
     });
 
     it('sudo cookie 注入后 config 报 sudoActive true 与 exp（epoch 秒）', async () => {
@@ -973,5 +987,295 @@ describe('PUT /_admin/api/endpoints 保存全链', () => {
         } finally {
             fs.chmodSync(envExtraPath, 0o644);
         }
+    });
+});
+
+// ---------- 抓包路由与热路径（独立实例: CAPTURE_DIR/CAPTURE_MAX_BODY 隔离; /sse 走 echo 流式分支） ----------
+describe('抓包路由与热路径', () => {
+    const tmpCap = fs.mkdtempSync(path.join(os.tmpdir(), 'imp-cap-'));
+    const capDir = path.join(tmpCap, 'impersonator'); // 尾段恰为 impersonator → 专属目录, 落盘路径可预期
+    const capToday = captureMod.dayStr();
+    let capChild = null;
+    let capUrl = '';
+    let capAdmin = '';
+    let capSudo = '';
+
+    const capFile = (seq) => path.join(capDir, `capture-${capToday}-${String(seq).padStart(3, '0')}.zst`);
+
+    const readZst = (p) => new Promise((resolve, reject) => {
+        const chunks = [];
+        fs.createReadStream(p).pipe(zlib.createZstdDecompress())
+            .on('data', c => chunks.push(c))
+            .on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+            .on('error', reject);
+    });
+
+    // 等待抓包文件落盘且字节数稳定（停止 → closeCurrent 排空写队列；轮询等待，不悬挂计时器）
+    async function untilStable(file) {
+        await waitFor(() => {
+            assert.ok(fs.existsSync(file), '抓包文件未落盘');
+        }, 5000, '抓包文件出现');
+        await waitFor(async () => {
+            const size = fs.statSync(file).size;
+            assert.ok(size > 0, '抓包文件应为非空');
+            await new Promise(r => setTimeout(r, 200));
+            assert.equal(fs.statSync(file).size, size, '文件字节数应稳定(写队列已排空)');
+        }, 5000, '抓包文件稳定');
+    }
+
+    async function capLogin() {
+        const r = await fetch(`${capUrl}/_admin/api/login`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: PASSWORD }),
+        });
+        assert.equal(r.status, 200, 'login 应成功');
+        return cookieOf(r);
+    }
+
+    async function capSudoUp() {
+        const r = await fetch(`${capUrl}/_admin/api/sudo`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: SUDO_PASS }),
+        });
+        assert.equal(r.status, 200, 'sudo 提权应成功');
+        return cookieOf(r);
+    }
+
+    function capPost(pathname, body, cookie) {
+        return fetch(`${capUrl}${pathname}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}) },
+            body: JSON.stringify(body),
+        });
+    }
+
+    before(async () => {
+        const port = await findFreePort(24749);
+        capUrl = `http://127.0.0.1:${port}`;
+        capChild = spawn('bun', ['impersonator.js'], {
+            env: {
+                ...process.env,
+                LISTEN_HOST: '127.0.0.1', LISTEN_PORT: String(port),
+                ADMIN_PASSWORD: PASSWORD, SUDO_PASSWORD: SUDO_PASS,
+                CAPTURE_DIR: capDir,
+                CAPTURE_MAX_BODY: '1024', // 小上限：SSE 载荷 ~1.6KB 快速截断，缩短测试时长
+                BACKENDS: JSON.stringify({
+                    up: { target: `http://127.0.0.1:${echoPort}`, protocol: 'openai', apiKey: BACKEND_API_KEY },
+                }),
+                ENDPOINTS: JSON.stringify([
+                    { path: '/plain', default_backend: 'up', protocol: 'openai' },
+                    {
+                        path: '/glm', default_backend: 'up', protocol: 'anthropic', stripPathPrefix: true,
+                        inboundBearer: INBOUND_BEARER,
+                        mappings: [{ pattern: 'opus', target_backend: 'up', target_model: 'glm-5.3-flash' }],
+                    },
+                ]),
+            },
+            cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        capChild.stdout.resume();
+        capChild.stderr.resume();
+        await waitFor(async () => {
+            const r = await fetch(`${capUrl}/_admin`);
+            if (r.status !== 200) throw new Error(`status ${r.status}`);
+        }, 15000, '抓包实例启动');
+    });
+
+    after(async () => {
+        if (capChild) {
+            capChild.kill('SIGTERM');
+            await new Promise(resolve => {
+                if (capChild.exitCode !== null) return resolve();
+                capChild.once('exit', resolve);
+                setTimeout(() => { try { capChild.kill('SIGKILL'); } catch {} resolve(); }, 2000);
+            });
+        }
+        fs.rmSync(tmpCap, { recursive: true, force: true });
+    });
+
+    it('门禁: stream 无会话 401; capture/detail 未提权 403; 默认关闭; detail 不存在 id 404', async () => {
+        capAdmin = await capLogin();
+        capSudo = await capSudoUp();
+
+        const rs = await fetch(`${capUrl}/_admin/api/capture/stream`);
+        assert.equal(rs.status, 401, 'stream 无 admin 会话应 401');
+
+        const rc = await capPost('/_admin/api/capture', { durationMin: 1 }, capAdmin);
+        assert.equal(rc.status, 403, 'capture 仅 admin 会话无 sudo 应 403');
+
+        const rd = await fetch(`${capUrl}/_admin/api/capture/detail?id=1`, { headers: { Cookie: capAdmin } });
+        assert.equal(rd.status, 403, 'detail 无 sudo 应 403');
+
+        // 重启后默认关闭：config 的 capture 由状态机驱动（运行时内存态初始即关）
+        const cfg = await (await fetch(`${capUrl}/_admin/api/config`, { headers: { Cookie: capAdmin } })).json();
+        assert.deepEqual(cfg.capture, { available: true, enabled: false, expiresAt: 0 });
+
+        const r404 = await fetch(`${capUrl}/_admin/api/capture/detail?id=99999`, { headers: { Cookie: `${capAdmin}; ${capSudo}` } });
+        assert.equal(r404.status, 404, '不存在的 id 应 404');
+    });
+
+    it('端到端: 开窗 → JSON/转换/SSE/admin 请求 → 停止 → 落盘成对/三元组/截断/掩码', async () => {
+        const rOn = await capPost('/_admin/api/capture', { durationMin: 1 }, `${capAdmin}; ${capSudo}`);
+        assert.equal(rOn.status, 200, '提权后开启抓包应 200');
+        const onBody = await rOn.json();
+        assert.equal(onBody.ok, true);
+        assert.ok(onBody.expiresAt > Date.now(), 'expiresAt 应为未来时刻');
+
+        const r0 = await capPost('/_admin/api/capture', { durationMin: 0 }, `${capAdmin}; ${capSudo}`);
+        assert.equal(r0.status, 400, '非法 durationMin(0) 应 400');
+
+        // 先轮询一次 stream：建立内存缓冲惰性填充窗口
+        await (await fetch(`${capUrl}/_admin/api/capture/stream`, { headers: { Cookie: capAdmin } })).json();
+
+        // 1) 普通 JSON（直连 pipe 出口），带 Authorization → 应被掩码
+        const p1 = await fetch(`${capUrl}/plain/v1/chat/completions`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${INBOUND_BEARER}` },
+            body: JSON.stringify({ model: 'keep-me', messages: [] }),
+        });
+        assert.equal(p1.status, 200);
+        await p1.text();
+
+        // 2) 协议转换 JSON（缓冲出口）: upstreamRequestBody 应为转换后报文
+        const p2 = await fetch(`${capUrl}/glm/v1/messages`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${INBOUND_BEARER}` },
+            body: JSON.stringify({ model: 'opus-20240229', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] }),
+        });
+        assert.equal(p2.status, 200);
+        await p2.text();
+
+        // 3) SSE（直连 pipe + 流式）: 载荷 ~1.6KB > maxBody=1024 → 截断，客户端仍完整收完
+        const sse = await fetch(`${capUrl}/plain/sse`);
+        assert.equal(sse.status, 200);
+        const sseText = await sse.text();
+        assert.equal((sseText.match(/data: /g) || []).length, 3, '客户端应完整收到 3 个 SSE 事件(tee 不得影响流式语义)');
+
+        // 4) 开着抓包调管理 API: /_admin 永不入抓包
+        await (await capPost('/_admin/api/login', { password: PASSWORD })).text();
+        await (await fetch(`${capUrl}/_admin/api/config`, { headers: { Cookie: capAdmin } })).text();
+
+        // 停止（收尾当前文件并排空写队列）
+        const rOff = await capPost('/_admin/api/capture', { enabled: false }, `${capAdmin}; ${capSudo}`);
+        assert.equal(rOff.status, 200);
+        assert.deepEqual(await rOff.json(), { ok: true });
+        const cfgOff = await (await fetch(`${capUrl}/_admin/api/config`, { headers: { Cookie: capAdmin } })).json();
+        assert.equal(cfgOff.capture.enabled, false, '停止后 config 应报 enabled false');
+
+        const file = capFile(1);
+        await untilStable(file);
+        const text = await readZst(file);
+        const recs = text.split('\n').filter(Boolean).map(l => JSON.parse(l)); // 每行均可解析
+
+        // 成对完整性与三元组: id 唯一, header 扁平偶长数组
+        const ids = recs.map(r => r.id);
+        assert.ok(ids.length >= 3, `应至少有 3 条代理记录, 实得 ${ids.length}`);
+        assert.equal(new Set(ids).size, ids.length, 'id 应唯一');
+        for (const r of recs) {
+            for (const k of ['v', 't', 'id', 'method', 'path', 'endpoint', 'backend', 'status', 'protocolConverted',
+                'stream', 'durationMs', 'requestHeaders', 'upstreamRequestHeaders', 'responseHeaders',
+                'requestBodyTruncated', 'responseBodyTruncated', 'requestBody', 'responseBody']) {
+                assert.ok(k in r, `记录缺字段 ${k}`);
+            }
+            for (const k of ['requestHeaders', 'upstreamRequestHeaders', 'responseHeaders']) {
+                assert.ok(Array.isArray(r[k]) && r[k].length % 2 === 0, `${k} 应为扁平偶长数组`);
+            }
+            assert.ok(typeof r.status === 'number' && r.status > 0, '成功转发记录 status 应为真实状态码');
+        }
+
+        // 普通请求: 直连 pipe, 双向 body 均未截断
+        const plainRec = recs.find(r => r.path === '/plain/v1/chat/completions');
+        assert.ok(plainRec, '应存在 /plain 记录');
+        assert.equal(plainRec.requestBodyTruncated, false, '小 JSON 请求体不得截断');
+        assert.equal(plainRec.responseBodyTruncated, false);
+        assert.ok(plainRec.requestBody.includes('keep-me'));
+        assert.equal(plainRec.stream, false, 'echo JSON 响应非流式');
+
+        // SSE 记录: 原始 SSE 文本截断于 1024
+        const sseRec = recs.find(r => r.path === '/plain/sse');
+        assert.ok(sseRec, '应存在 /sse 记录');
+        assert.equal(sseRec.stream, true);
+        assert.equal(sseRec.responseBodyTruncated, true, 'SSE 响应应标记截断');
+        assert.equal(sseRec.responseBody.length, 1024, '响应捕获应截断于 CAPTURE_MAX_BODY');
+
+        // 转换记录: requestBody 为收到的原始报文, upstreamRequestBody 为转换后报文
+        const glmRec = recs.find(r => r.path === '/glm/v1/messages');
+        assert.ok(glmRec, '应存在 /glm 记录');
+        assert.equal(glmRec.protocolConverted, true);
+        assert.equal(glmRec.modelRequested, 'opus-20240229');
+        assert.equal(glmRec.modelFinal, 'glm-5.3-flash');
+        assert.ok(glmRec.requestBody.includes('opus-20240229'), 'requestBody 应为收到的原始 anthropic 报文');
+        assert.ok(glmRec.upstreamRequestBody.includes('glm-5.3-flash'), 'upstreamRequestBody 应为转换后报文');
+
+        // 掩码: 无完整凭据/口令入盘, 掩码形态在盘, 键偶位值奇位保序
+        for (const leak of [INBOUND_BEARER, BACKEND_API_KEY, PASSWORD, SUDO_PASS]) {
+            assert.ok(!text.includes(leak), `明文泄漏: ${leak}`);
+        }
+        const authIdx = plainRec.requestHeaders.findIndex((k, i) => i % 2 === 0 && String(k).toLowerCase() === 'authorization');
+        assert.ok(authIdx >= 0, 'requestHeaders 应含 authorization 键值对');
+        assert.equal(plainRec.requestHeaders[authIdx + 1], 'Bearer inbo...7890', '入站 Bearer 应以掩码形态落盘');
+        assert.ok(text.includes('sk-i...9876'), '出站 apiKey 应以掩码形态落盘');
+        assert.ok(!recs.some(r => String(r.path).startsWith('/_admin')), '/_admin 请求不得入抓包');
+    });
+
+    it('窗口: 停止后落盘不再增长', async () => {
+        const file = capFile(1);
+        const sizeBefore = fs.statSync(file).size;
+        await (await fetch(`${capUrl}/plain/v1/chat/completions`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model: 'after-stop', messages: [] }),
+        })).text();
+        await (await fetch(`${capUrl}/plain/sse`)).text();
+        await new Promise(r => setTimeout(r, 600)); // 给假想"仍在落盘"的实现留暴露时间
+        assert.equal(fs.statSync(file).size, sizeBefore, '停止后文件字节数不得增长');
+    });
+
+    it('stream 仅元数据; detail(sudo) 完整记录; 续期重置截止时刻', async () => {
+        // 重新开窗(enable)后续期(extend): 截止时刻重置为 now+5min，不叠加
+        const rOn = await capPost('/_admin/api/capture', { durationMin: 1 }, `${capAdmin}; ${capSudo}`);
+        assert.equal(rOn.status, 200);
+        const e1 = (await rOn.json()).expiresAt;
+        const rExt = await capPost('/_admin/api/capture', { durationMin: 5 }, `${capAdmin}; ${capSudo}`);
+        assert.equal(rExt.status, 200);
+        const e2 = (await rExt.json()).expiresAt;
+        assert.ok(e2 > e1 + 3 * 60000, '续期应重置截止时刻');
+
+        // 先轮询建立惰性窗口，再发请求
+        await (await fetch(`${capUrl}/_admin/api/capture/stream`, { headers: { Cookie: capAdmin } })).json();
+        await (await fetch(`${capUrl}/plain/v1/chat/completions`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model: 'meta-probe', messages: [] }),
+        })).text();
+
+        let out = null;
+        await waitFor(async () => {
+            const r = await fetch(`${capUrl}/_admin/api/capture/stream?since=0`, { headers: { Cookie: capAdmin } });
+            assert.equal(r.status, 200);
+            const o = await r.json();
+            assert.ok(Array.isArray(o.entries));
+            assert.ok(o.entries.length >= 1, '窗口内记录应入内存缓冲');
+            out = o;
+        }, 5000, 'stream 出现记录');
+
+        const entry = out.entries[out.entries.length - 1];
+        for (const banned of ['requestHeaders', 'upstreamRequestHeaders', 'responseHeaders',
+            'requestBody', 'upstreamRequestBody', 'responseBody']) {
+            assert.ok(!(banned in entry), `元数据不得含 ${banned}`);
+        }
+        assert.ok(Number.isInteger(entry.id), '元数据应含 id');
+        assert.ok(Number.isInteger(entry.seq) && entry.seq > 0, '元数据应含 seq');
+        assert.ok(Number.isInteger(out.lastSeq) && out.lastSeq >= entry.seq, 'lastSeq 应不小于最新条目 seq');
+        assert.ok(Number.isInteger(out.activeConnections) && out.activeConnections >= 0, 'activeConnections 应为非负整数');
+
+        const dr = await fetch(`${capUrl}/_admin/api/capture/detail?id=${entry.id}`, { headers: { Cookie: `${capAdmin}; ${capSudo}` } });
+        assert.equal(dr.status, 200, 'detail(sudo) 应 200');
+        const detail = await dr.json();
+        assert.equal(detail.id, entry.id);
+        assert.ok(Array.isArray(detail.requestHeaders), 'detail 应含 headers 三元组');
+        assert.ok('requestBody' in detail, 'detail 应含 body');
+
+        // 收尾停止，不给测试进程遗留运行时窗口
+        const rOff = await capPost('/_admin/api/capture', { enabled: false }, `${capAdmin}; ${capSudo}`);
+        assert.equal(rOff.status, 200);
     });
 });

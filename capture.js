@@ -195,6 +195,10 @@ const getDetail = (state, id) => state.mem.find(r => r.id === id) || null;
 const reqInc = (state) => { state.activeRequests += 1; };
 const reqDec = (state) => { state.activeRequests = Math.max(0, state.activeRequests - 1); };
 
+// 运行时开关查询（热路径 O(1) 判定用）：抓包窗口是否开启。
+// 路由层语义分叉也依赖它——disabled 时 POST capture 走 enable、enabled 时走 extend
+const isEnabled = (state) => !!state.enabled;
+
 // ---------------------------------------------------------------------------
 // 写流水线区（Task 6）：zstd 压缩落盘 / 有界写队列 / 滚动 / 过期清理
 // ---------------------------------------------------------------------------
@@ -365,7 +369,7 @@ module.exports = {
     // 纯函数区
     resolveCaptureDir, maskHeaders, fileDateOf, makeName,
     // 状态机区（checkExpiry/armTimer 供测试假计时与缩短窗口重挂）
-    createState, enable, disable, extend, checkExpiry, armTimer,
+    createState, enable, disable, extend, checkExpiry, armTimer, isEnabled,
     noteStreamPoll, pushMem, memMetaSince, getDetail, reqInc, reqDec,
     // 写流水线区（dayStr 供测试对齐文件名日期段）
     ingest, closeCurrent, cleanupOld, dayStr,
