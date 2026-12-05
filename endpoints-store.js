@@ -3,6 +3,7 @@
 // PUT /_admin/api/endpoints（Task 10）的写盘前置工具，全部零依赖纯函数（串行链除外）
 
 const fs = require('fs');
+const crypto = require('crypto');
 
 // 端点白名单字段：落盘唯一形态，其余（含 matchPath 等提交期标记）一律剥离
 const EP_FIELDS = ['path', 'protocol', 'stripPathPrefix', 'responseModel', 'maxRetryAfter',
@@ -34,8 +35,10 @@ function mergeCredentials(submitted, currentEndpoints) {
                 out[f] = v;
             } else if (v === null) {
                 out[f] = null; // 显式清除
-            } else {
+            } else if (v === undefined) {
                 out[f] = cur ? cur[f] : undefined; // 缺席=保持；新端点无继承值
+            } else {
+                return { error: '凭据字段必须为字符串或 null' }; // 数字/对象等：fail-fast，不静默按保持处理
             }
         }
         arr.push(out);
@@ -86,7 +89,8 @@ function validateNoDupPath(arr) {
  * 原子写：tmp 同目录（同文件系统保证 rename 原子），0600 落盘，失败清理 tmp。
  */
 function atomicWrite0600(filePath, content) {
-    const tmp = `${filePath}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+    // randomBytes 定长 8 hex:Math.random().toString(36) 可能短于 6 字符(0 开头等),碰撞面更大
+    const tmp = `${filePath}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
     try {
         fs.writeFileSync(tmp, content, { mode: 0o600 });
         fs.renameSync(tmp, filePath);

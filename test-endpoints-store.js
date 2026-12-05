@@ -17,6 +17,22 @@ describe('mergeCredentials', () => {
         const e = store.mergeCredentials([{ path:'/old', inboundBearer:'sk-re...6789', mappings:[] }], cur);
         assert.ok(e.error && /掩码/.test(e.error));
     });
+    it('inboundApiKey 三态: 继承 / null 清除 / 掩码回传 400 文案', () => {
+        const cur = [{ path:'/ep', inboundApiKey:'ak-real-123456789' }];
+        const keep = store.mergeCredentials([{ path:'/ep', mappings:[] }], cur);
+        assert.equal(keep.arr[0].inboundApiKey, 'ak-real-123456789');
+        const clear = store.mergeCredentials([{ path:'/ep', inboundApiKey:null, mappings:[] }], cur);
+        assert.equal(clear.arr[0].inboundApiKey, null);
+        const masked = store.mergeCredentials([{ path:'/ep', inboundApiKey:'ak-re...6789', mappings:[] }], cur);
+        assert.ok(masked.error && /掩码/.test(masked.error));
+    });
+    it('凭据字段非字符串非 null 返回类型错误(fail-fast, 不静默按保持处理)', () => {
+        const cur = [{ path:'/ep', inboundBearer:'sk-real-123456789', inboundApiKey:'ak-real-123456789' }];
+        const num = store.mergeCredentials([{ path:'/ep', inboundBearer:123, mappings:[] }], cur);
+        assert.ok(num.error && /字符串或 null/.test(num.error));
+        const obj = store.mergeCredentials([{ path:'/ep', inboundApiKey:{ steal:true }, mappings:[] }], cur);
+        assert.ok(obj.error && /字符串或 null/.test(obj.error));
+    });
 });
 
 describe('reshapeWhitelist', () => {
