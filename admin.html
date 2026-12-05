@@ -3149,8 +3149,10 @@ input[type="checkbox"], input[type="radio"] {
 
     // --- 区块 13：高峰时段状态面板（peak.bindings 只读展示 + 赦免/撤销操作） ---
     // 数据源 state.peakBindings（loadConfig 存入），条目 {level, key, label, source, effective,
-    // tz, windowsRaw, exemptUntil}（exemptUntil 为 epoch ms，0 = 无赦免）。状态判定纯本地，
-    // 浏览器 Intl 时区数学与服务端 peak.js 同款（直窗/跨午夜统一式）。
+    // tz, tzRaw, windowsRaw, exemptUntil}（exemptUntil 为 epoch ms，0 = 无赦免）。tz 已由服务端
+    // 在 bindings 出口把 null 解析为服务器 IANA 名（tzRaw 保留原值）——状态判定按 tz 计算，
+    // 与服务端 peak.js 同语义；时段列显示用 tzRaw（null → 「服务器本地」）。
+    // 判定纯本地，浏览器 Intl 时区数学与服务端 peak.js 同款（直窗/跨午夜统一式）。
     // 挂 renderAdminState 每 tick 而非独立 60s interval，理由：
     // 1) sudo 提权/降级翻转须即时反映到操作按钮门控（60s interval 最长滞后一分钟，不可接受）；
     // 2) 「段内·剩 mm:ss」每秒跳动，与抓包「运行中·剩余」倒计时观感一致；
@@ -3302,7 +3304,8 @@ input[type="checkbox"], input[type="radio"] {
         tr.appendChild(targetTd);
         tr.appendChild(el('td', '', b.source === 'env' ? 'env' : 'file'));
         var winTd = document.createElement('td');
-        winTd.appendChild(el('span', 'peak-summary mono', peakSummary({ tz: b.tz, windows: b.windowsRaw })));
+        // 时段列消费原值 tzRaw（null → peakSummary 显示「服务器本地」），状态判定才用解析后的 tz
+        winTd.appendChild(el('span', 'peak-summary mono', peakSummary({ tz: b.tzRaw, windows: b.windowsRaw })));
         tr.appendChild(winTd);
         var statusTd = document.createElement('td');
         statusTd.className = 'peak-status';

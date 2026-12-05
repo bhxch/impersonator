@@ -46,7 +46,7 @@ The peak-hours feature makes the gateway locally short-circuit requests with 429
 
 Config shape `{ "tz": "Asia/Shanghai", "windows": [{ "start": "08:30", "end": "00:30" }] }`: `tz` is optional (server-local time zone by default); `HH:MM` is strictly two-digit 24-hour (`8:30` / `24:00` rejected); 1..16 windows, pairwise non-overlapping (adjacent edges allowed); `start` must differ from `end`, and `start > end` means a window crossing midnight. Around-the-clock blocking is expressed as two windows: `00:00–12:00` + `12:00–00:00`.
 
-The gate only applies to non-idempotent methods: list-style requests such as `GET /v1/models` pass as usual, while `POST` consumption requests are still blocked (including models given in the path). The 429 response carries `Retry-After` (seconds to the end of the current window) and `{"error":"Rate limited: peak hours"}`.
+The gate exempts only GET/HEAD/OPTIONS requests: list-style requests such as `GET /v1/models` pass as usual, while `POST` consumption requests are still blocked (including models given in the path). The 429 response carries `Retry-After` (seconds to the end of the current window) and `{"error":"Rate limited: peak hours"}`.
 
 **Exemptions (sudo escalation required)**: the admin console's "Peak hours" panel operates per binding — "exempt once" (until the end of the current window occurrence, or the next one when outside a window), "exempt until…" a given instant (crossing multiple windows), and "revoke"; the corresponding APIs are `POST /_admin/api/peak/exempt` (`{"level","key","mode":"once"}` or `{"mode":"until","until":<epoch ms>}`) and `POST /_admin/api/peak/revoke`. Exemptions are purely in-memory: never written back to config, preserved across SIGHUP reloads, and **lost on process restart**; every operation is audit-logged (the "audit" filter in the admin log view and journald).
 
@@ -92,6 +92,8 @@ One-time enablement: update `impersonator.service` (adds `Environment=ENV_FILE=.
 ⚠️ The pre-upgrade process has no SIGHUP handler — a bare `kill -HUP` will terminate it via the default signal disposition. Do not send HUP manually before the upgrade is deployed.
 
 ⚠️ After upgrading to a version with peak-hours rejection, refresh the admin page before editing endpoints/mappings: a tab opened before the upgrade has no peak fields in memory, and saving from it silently drops that config (see "Peak-hours rejection").
+
+⚠️ Before rolling back, check `ENDPOINTS_FILE`: once endpoints have been saved through the web UI, the file is in object form `{endpoints, backendPeaks}` — an older pre-peak process parses it as a bare array, fails, and exits at startup. Restore the file to array form by hand (or point `ENDPOINTS_FILE` at a backup) before rolling back.
 
 ### Multi-file split & permissions
 

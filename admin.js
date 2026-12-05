@@ -201,9 +201,16 @@ function buildSanitizedConfig(BACKENDS, ENDPOINTS) {
     };
 }
 
+// 服务器 IANA 时区名：peak tz:null 的服务端语义是「服务器本地时区」，bindings 出口据此把
+// null 解析为具体名字，管理页状态判定经浏览器 Intl 按同一时区计算（浏览器时区 ≠ 服务器时区
+// 时不再给出相反状态）。进程生命周期内时区不变，取一次即可。
+const SERVER_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
 /**
  * 高峰绑定状态列表（管理页 peak 段）：三层各「配置了 peak（生效或被覆盖）」的绑定一条，
- * 条目 {level, key, label, source, effective, tz, windowsRaw, exemptUntil}。
+ * 条目 {level, key, label, source, effective, tz, tzRaw, windowsRaw, exemptUntil}。
+ * tz:null（= 服务器本地时区）在本出口解析为服务器 IANA 名（面板状态判定恒按 tz 计算），
+ * tzRaw 保留原值供面板「时段」列显示「服务器本地」；tz 已设置时两者同值透传。
  * backend 层：_peak 生效 → source=peakBackendSource/effective=true；仅被文件覆盖的 env peak
  * （peakOverriddenEnv[id]）→ source='env'/effective=false（不拦请求，仅展示）。
  * endpoint/mapping 层：source 随 ENDPOINTS_FILE 可用性（file|env）、effective 随自身 _peak。
@@ -217,7 +224,8 @@ function buildPeakBindings(BACKENDS, ENDPOINTS, peakBackendSource, peakOverridde
         label,
         source,
         effective,
-        tz: p.tz,
+        tz: p.tz || SERVER_TZ,
+        tzRaw: p.tz,
         windowsRaw: p.windowsRaw,
         exemptUntil: exemptLookup(key) || 0,
     });

@@ -842,7 +842,7 @@ const server = http.createServer(async (req, res) => {
         return;
     }
 
-    // [C-1.5] 高峰闸门：非幂等方法过闸，mapping→endpoint→backend 细到粗评估，
+    // [C-1.5] 高峰闸门：仅放行 GET/HEAD/OPTIONS，其余方法过闸，mapping→endpoint→backend 细到粗评估，
     // 首个「在窗且未赦免」的层即 429 本地短路（与既有 4xx 短路同款：不组装抓包记录、无特判）。
     // GET/HEAD/OPTIONS 永不拦；无 peak 配置时零候选，每请求仅一次方法判定 + 三次属性读
     if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {

@@ -293,6 +293,27 @@ describe('resolvePlayground', () => {
     });
 });
 
+describe('buildPeakBindings', () => {
+    const PEAK_NULL_TZ = { tz: null, windows: [{ startMin: 480, endMin: 720 }], windowsRaw: [{ start: '08:00', end: '12:00' }] };
+    const PEAK_TZED = { tz: 'Asia/Shanghai', windows: PEAK_NULL_TZ.windows, windowsRaw: PEAK_NULL_TZ.windowsRaw };
+    const bindOne = peak => admin.buildPeakBindings(
+        { 'glm-b': { target: 'x', protocol: 'openai', _peak: peak } }, [], 'env', null, () => 0, true)[0];
+
+    it('null tz 在 bindings 出口解析为服务器 IANA 时区名（面板状态判定与服务端同语义）', () => {
+        const b = bindOne(PEAK_NULL_TZ);
+        assert.equal(typeof b.tz, 'string');
+        assert.ok(b.tz.length > 0, '解析后的 tz 为非空字符串');
+        assert.equal(b.tz, Intl.DateTimeFormat().resolvedOptions().timeZone);
+        assert.equal(b.tzRaw, null, '原值保留 null，供面板时段列显示「服务器本地」');
+    });
+
+    it('显式 tz 原样透传（tz 与 tzRaw 同值）', () => {
+        const b = bindOne(PEAK_TZED);
+        assert.equal(b.tz, 'Asia/Shanghai');
+        assert.equal(b.tzRaw, 'Asia/Shanghai');
+    });
+});
+
 describe('admin.html 静态校验', () => {
     const html = fs.readFileSync(path.join(__dirname, 'admin.html'), 'utf8');
     const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
