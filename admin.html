@@ -69,6 +69,9 @@ h2 { font-size: 14px; margin: 30px 0 10px; color: var(--muted); font-weight: 600
 body:not([data-mode="config"]) #page-content { display: none !important; }
 body:not([data-mode="log"]) #log-block { display: none !important; }
 body[data-mode="capture"] #cap-block { display: none !important; }
+/* #btn-playground 活在 header（三模式共享），但 Playground 依赖 config 模式拉到的端点数据
+   （openPlayground → serverEndpoints），故除 config 外一律藏（Task 7） */
+body:not([data-mode="config"]) #btn-playground { display: none !important; }
 .muted { color: var(--muted); }
 .card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
 .badge {
@@ -162,7 +165,7 @@ input[type="checkbox"], input[type="radio"] {
 /* 端点/映射编辑模态 */
 /* 遮罩层基座：编辑模态与确认模态共用（独立类名保证 .edit-overlay 选择器唯一，
    e2e 深色遮罩用例按该类取样式）；深色模式遮罩 0.65 可辨（浅色 0.45 经 --overlay-bg 分档） */
-.edit-overlay, .confirm-overlay {
+.edit-overlay, .confirm-overlay, .playground-overlay {
     position: fixed; inset: 0; z-index: 40;
     background: var(--overlay-bg);
     display: flex; align-items: flex-start; justify-content: center;
@@ -272,6 +275,8 @@ input[type="checkbox"], input[type="radio"] {
         <h1>Impersonator 配置查看</h1>
         <!-- 初始占位省略号防首载闪「只读」：首次 renderBadge（config 落地或 401 登录页）即覆写 -->
         <span id="sudo-badge" class="badge badge-accent">…</span>
+        <!-- Playground 顶栏入口（Task 7）：点击开 #playground-modal；仅 config 模式可见（mode CSS 门控） -->
+        <button type="button" id="btn-playground">Playground</button>
     </header>
 
     <p id="global-error" class="error-line hidden"></p>
@@ -364,36 +369,6 @@ input[type="checkbox"], input[type="radio"] {
         <div id="endpoints-list"></div>
         <p id="endpoints-empty" class="empty-note hidden">无端点配置</p>
 
-        <h2>Playground</h2>
-        <div class="card">
-            <div class="playground-form">
-                <select id="pg-endpoint" aria-label="选择端点"></select>
-                <input type="text" id="pg-model" placeholder="模型名，如 claude-opus-4-1" aria-label="模型名">
-                <button type="button" id="pg-resolve">解析</button>
-            </div>
-            <p id="pg-error" class="error-line hidden"></p>
-            <div id="pg-result" class="pg-result hidden">
-                <div class="pg-badges">
-                    <span id="pg-match-badge" class="badge"></span>
-                    <span id="pg-pattern" class="mono pg-pattern hidden"></span>
-                    <span id="pg-proto-badge" class="badge"></span>
-                </div>
-                <div class="pg-row">
-                    <span class="pg-label">最终模型名</span>
-                    <span id="pg-final-model" class="mono final-model"></span>
-                </div>
-                <div class="pg-row">
-                    <span class="pg-label">目标后端</span>
-                    <span id="pg-backend"></span>
-                </div>
-                <div id="pg-peak-row" class="pg-row hidden">
-                    <span class="pg-label">高峰判定</span>
-                    <span id="pg-peak"></span>
-                </div>
-                <p id="pg-backend-warn" class="warn-line hidden">后端未配置（检查映射或 default_backend）</p>
-            </div>
-        </div>
-
         <h2>日志</h2>
         <div class="card">
             <p class="ctrl-note">页面仅保留最近 5000 条（进程内存缓冲，超出丢最旧），完整日志见 journald</p>
@@ -458,6 +433,44 @@ input[type="checkbox"], input[type="radio"] {
         <div class="edit-actions">
             <button type="button" id="confirm-ok"></button>
             <button type="button" id="confirm-cancel" class="btn-sm btn-plain">取消</button>
+        </div>
+    </div>
+</div>
+
+<!-- Playground 模态（Task 7，spec §5.2）：顶栏 #btn-playground 触发，原 #page-content 的
+     Playground 区块整体迁入（#pg-* ID 原样）。遮罩取独立类 .playground-overlay（共用基座，
+     同 .confirm-overlay 先例——保持 .edit-overlay 选择器唯一，e2e 深色遮罩用例按类取样）。
+     端点选项每次 open 从 serverEndpoints（服务端已保存态，loadConfig 存入）重建而非
+     working——未保存工作副本不进 Playground（消解发现⑥）；pg-error/pg-result 随每次
+     open 重置；无脏概念，Esc/遮罩直关 -->
+<div id="playground-modal" class="playground-overlay hidden">
+    <div class="card edit-card">
+        <h3 id="pg-modal-title" class="edit-title">Playground</h3>
+        <div class="playground-form">
+            <select id="pg-endpoint" aria-label="选择端点"></select>
+            <input type="text" id="pg-model" placeholder="模型名，如 claude-opus-4-1" aria-label="模型名">
+            <button type="button" id="pg-resolve">解析</button>
+        </div>
+        <p id="pg-error" class="error-line hidden"></p>
+        <div id="pg-result" class="pg-result hidden">
+            <div class="pg-badges">
+                <span id="pg-match-badge" class="badge"></span>
+                <span id="pg-pattern" class="mono pg-pattern hidden"></span>
+                <span id="pg-proto-badge" class="badge"></span>
+            </div>
+            <div class="pg-row">
+                <span class="pg-label">最终模型名</span>
+                <span id="pg-final-model" class="mono final-model"></span>
+            </div>
+            <div class="pg-row">
+                <span class="pg-label">目标后端</span>
+                <span id="pg-backend"></span>
+            </div>
+            <div id="pg-peak-row" class="pg-row hidden">
+                <span class="pg-label">高峰判定</span>
+                <span id="pg-peak"></span>
+            </div>
+            <p id="pg-backend-warn" class="warn-line hidden">后端未配置（检查映射或 default_backend）</p>
         </div>
     </div>
 </div>
@@ -570,6 +583,7 @@ input[type="checkbox"], input[type="radio"] {
     var pgBackendWarn = document.getElementById('pg-backend-warn');
 
     var sudoBadge = document.getElementById('sudo-badge');
+    var btnPlayground = document.getElementById('btn-playground');
     var sudoCard = document.getElementById('sudo-card');
     var sudoForm = document.getElementById('sudo-form');
     var sudoPassword = document.getElementById('sudo-password');
@@ -978,6 +992,19 @@ input[type="checkbox"], input[type="radio"] {
         }
     }
 
+    // 模态化入口（Task 7，spec §5.2）：顶栏 #btn-playground 触发。端点选项每次 open 从
+    // serverEndpoints（服务端已保存态）重建而非 working——未保存工作副本不进 Playground
+    // （消解发现⑥）；pg-error/pg-result 随每次 open 重置；无脏概念，Esc/遮罩直关。
+    // updatePlaygroundState 按 serverEndpoints 门控：无端点时禁解析按钮并给明确文案
+    //（原 loadConfig 常驻预填已随区块迁出删除，此为唯一填充/门控时机）
+    function openPlayground() {
+        hide(pgError);
+        hide(pgResult);
+        fillEndpointSelect(serverEndpoints);
+        updatePlaygroundState(serverEndpoints);
+        openModal(playgroundModal, { initialFocus: pgEndpoint, labelledBy: 'pg-modal-title' });
+    }
+
     // --- 区块 4：sudo 提权徽标 + 抓包定时开关 ---
     // 提权/抓包运行状态（模块级）：由 config 响应驱动，倒计时本地推算
     var state = {
@@ -1252,6 +1279,8 @@ input[type="checkbox"], input[type="radio"] {
     var confirmBody = document.getElementById('confirm-body');
     var confirmOk = document.getElementById('confirm-ok');
     var confirmCancel = document.getElementById('confirm-cancel');
+
+    var playgroundModal = document.getElementById('playground-modal');
 
     // --- 共享模态基建（命名总表 openModal/closeModal/confirmDialog/formSnapshot）---
     // openModal：a11y（role=dialog / aria-modal / aria-labelledby 指向标题）+ Tab 焦点陷阱
@@ -2239,8 +2268,7 @@ input[type="checkbox"], input[type="radio"] {
             fillBulkBackend();
             try {
                 rerender(); // 含 renderBackends（后端表 peak 摘要取 workingPeaks），不再重复调用
-                fillEndpointSelect(working);
-                updatePlaygroundState(working);
+                // Playground 选项不再常驻预填（Task 7）：openPlayground 每次 open 从 serverEndpoints 重建
                 renderAdminState();
             } catch (e) {
                 globalError.textContent = '页面渲染出错：' + e.message;
@@ -2343,6 +2371,7 @@ input[type="checkbox"], input[type="radio"] {
     pgModel.addEventListener('keydown', function (ev) {
         if (ev.key === 'Enter') doResolve();
     });
+    btnPlayground.addEventListener('click', function () { openPlayground(); });
 
     sudoForm.addEventListener('submit', function (ev) {
         ev.preventDefault();

@@ -273,3 +273,17 @@ test('模态按钮叫「应用」且注记未落盘;保存后出成功反馈', a
     await page.locator('#ep-save').click();
     await expect(page.locator('#save-ok')).toContainText('已保存', { timeout: 15_000 });
 });
+
+test('Playground 模态:打开现拉端点、解析映射生效', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    await page.locator('#btn-playground').click();
+    await expect(page.locator('#playground-modal')).toBeVisible();
+    await expect(page.locator('#pg-endpoint option')).toHaveCount(3);   // /mock/v1 + /mock/peak（初始 fixture）+ /mock/e2e（serial 前段 UI 新增）
+    await page.locator('#pg-model').fill('claude-x');
+    await page.locator('#pg-resolve').click();
+    // 期望 renamed-model 而非初始 fixture 的 mock-model：serial 前段「批量文本换名」已把
+    // ^claude- 映射的 target_model 改名并保存——打开现拉已保存端点的直接证据（spec §5.2）
+    await expect(page.locator('#pg-final-model')).toContainText('renamed-model');
+    await page.keyboard.press('Escape');                                 // 无脏 → 直关
+    await expect(page.locator('#playground-modal')).not.toBeVisible();
+});
