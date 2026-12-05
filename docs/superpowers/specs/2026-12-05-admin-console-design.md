@@ -310,12 +310,17 @@
 - 隐私：**记录全部 header**（见上记录格式——凭据类值掩码，BACKENDS apiKey 明文
    不落盘、不经网页回显的反目标不破）；body 只记内容与元数据；文件含用户对话内容，
    env.example 与 README 明确警告目录权限（建议 700、root 属主）。
-- 内存请求对缓冲(请求流视图数据源):记录对象另 push 进独立环形缓冲,双界常量写死
-  不进 env:最多 64 条且未压缩字节总量 ≤128MB,任一越界丢最旧(旁路纪律)。
-  `GET /_admin/api/capture/stream?since=<seq>`(admin 会话 + sudo)增量拉取,响应附
-  activeConnections(当前 TCP 连接数,由 server 的 connection/connectionClose 事件
-  维护,不在请求路径上)。缓冲随进程重启清空。浏览抓包内容一律 sudo——与开启抓包
-  同一把钥匙,不低于落盘 0700 的暴露面。
+- 内存请求对缓冲（请求流视图数据源）：记录对象另 push 进独立环形缓冲，双界常量写死
+   不进 env：最多 64 条且未压缩字节总量 ≤128MB，任一越界丢最旧（旁路纪律）。缓冲随
+   进程重启清空。
+- 懒加载通道（防一次性吐全量）：`GET /_admin/api/capture/stream?since=<seq>`（仅
+   admin 会话）只返回**元数据行**——id/方法/路径/端点/后端/模型/状态/耗时/截断
+   标记/时间，不含 headers 与 body，单条数百字节量级，2s 轮询带宽可忽略；响应附
+   lastSeq 与 activeConnections（connection/connectionClose 事件维护，不在请求路径
+   上）。详情走 `GET /_admin/api/capture/detail?id=<id>`（**admin 会话 + sudo**）
+   按需整条取回（headers 三元组 + body），前端展开时才请求并缓存（上限 20 条，越界
+   丢最旧）。门禁分层：元数据不含内容，admin 足矣；内容（body/headers）一律 sudo
+   ——与开启抓包同一把钥匙，不低于落盘 0700 的暴露面。
 - 启停走运行时开关接口,不重启不重载;重启后默认关闭。
 
 ### 5.7 前端（admin.html 内演进）
@@ -329,11 +334,12 @@
   重置为 now + 时长。
 - 编辑/保存入口仅在 `sudoEnabled && endpointsFileAvailable` 时显示；缺任一条件时
   页面注明原因（如"需在 env 配置 ENDPOINTS_FILE 后方可网页编辑"）。
-- 请求流视图(抓包开启后出现的独立区块):页头显示活跃连接数 + 抓包状态;主体为
-  请求→响应成对卡片——元数据一行(方法/路径/端点/后端/请求模型→最终模型/状态码/
-   耗时/截断标记），body 与 headers 三元组默认折叠、按需展开查看（headers 便于对比
-   入口/出口差异）；sudo 过期后 body/headers 隐藏、仅剩元数据。
-  轮询 2s 同节奏,走 capture/stream 增量。
+- 请求流视图（抓包开启后出现的独立区块）：页头显示活跃连接数 + 抓包状态；卡片列表
+   只渲染轮询来的元数据行（方法/路径/端点/后端/请求模型→最终模型/状态码/耗时/截断
+   标记）；展开卡片才拉 detail（headers 三元组 + body），已取详情缓存、不重复请求；
+   单侧 body 超过 64KB 时先渲染前 64KB 预览，提示"完整 N KB/MB，点击查看全文/下载"
+   （主动点击，带宽自负）；sudo 过期后展开不可用、仅剩元数据行。轮询 2s 同节奏，
+   走 capture/stream 增量。
 - 端点区：每张端点卡片加 [↑][↓][编辑][删除]；列表上方 [＋新增端点]；
   "保存 / 放弃更改"常驻顶栏，有未保存改动时徽标提示（脏状态）。
 - 映射表：行首加 checkbox，行尾加 [编辑][删除][↑][↓]；端点卡片头部加"全选本端点"。
@@ -367,7 +373,8 @@ SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
 | `POST /_admin/api/sudo` | 无需登录态 | 提权，失败计入登录限流；未配置 SUDO_PASSWORD → 403 |
 | `PUT /_admin/api/endpoints` | admin 会话 + sudo，且 ENDPOINTS_FILE 已配 | `{rev, endpoints}` 整体替换（端点可带 matchPath 供凭据合并）；rev 不符 409；校验→写盘→reload |
 | `POST /_admin/api/capture` | admin 会话 + sudo | `{durationMin}` 开启/续期窗口（默认 15，正整数、无上限）；`{enabled:false}` 立即停止；即时生效，不 reload |
-| `GET /_admin/api/capture/stream` | admin 会话 + sudo | `?since=<seq>` 增量拉取请求对(内存缓冲),附 activeConnections;抓包未开启时缓冲为空 |
+| `GET /_admin/api/capture/stream` | admin 会话 | `?since=<seq>` 增量拉取请求对**元数据**（不含 headers/body，单条数百字节），附 lastSeq/activeConnections |
+| `GET /_admin/api/capture/detail` | admin 会话 + sudo | `?id=<id>` 按需返回完整记录（headers 三元组 + body），前端展开卡片时调用 |
 | `GET /_admin/api/logs` | admin 会话 | `?since=<seq>` 增量日志 |
 | `GET /_admin/api/config`（改） | admin 会话 | 响应增加 `admin:{sudoEnabled,sudoActive,sudoExpiresAt,endpointsFileAvailable}`、`capture:{available,enabled,expiresAt}` 与 `rev` |
 
@@ -396,7 +403,8 @@ SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
     保留期内文件不动。
     目录探测:设共享父目录/专属目录两种 env,断言实际落盘路径、自动创建与 0700;
     size 滚动:单文件超 `CAPTURE_MAX_FILE_SIZE` 后新开序号文件,按日期清理仍工作;
-    capture/stream:门禁(无 sudo 403)、增量拉取、缓冲双界丢旧、重启清空。
+    capture/stream：仅返回元数据（断言无 headers/body 字段）；capture/detail：门禁
+    （无 sudo 403）、不存在 id 404。
     定时窗口：开启后到期自动停（含审计日志）、窗口内再点重置截止时刻、立即停止、
     durationMin 大值（如 10080）接受、非正整数 400；凭据类 header 掩码落盘且完整值
     不出现在文件中，非敏感 header 原样且保序。
@@ -492,3 +500,10 @@ SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
 1. 代理请求体上限 MAX_BODY_SIZE 由 10MB 提至 100MB（常量变更，impersonator.js:15；
    全量缓冲 + JSON.parse,大请求内存峰值同步升高,属有意取舍);`CAPTURE_MAX_BODY`
    钳制上限随之对齐 100MB——设为上限值即请求侧永不截断;其默认值仍为 1MB。
+
+## 17. 七轮修订拍板记录（设计者拍板，2026-12-05）
+
+1. 页 B 改两段式懒加载：capture/stream 只发元数据行（不含 headers/body，单条数百
+   字节，轮询带宽可忽略）；详情经 capture/detail（admin+sudo）展开时按需取回，
+   前端缓存上限 20 条；大 body 先 64KB 预览、全文/下载主动点击取（带宽自负）——
+   解决"一次轮询吐全量内容，浪费性能与带宽"。
