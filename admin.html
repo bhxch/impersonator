@@ -2255,8 +2255,10 @@ input[type="checkbox"], input[type="radio"] {
             added.push(e);
         });
         var trimmed = false;
+        var removed = 0;
         if (capEntries.length > CAP_CAP) {
-            capEntries.splice(0, capEntries.length - CAP_CAP); // 超上限丢最旧
+            removed = capEntries.length - CAP_CAP;
+            capEntries.splice(0, removed); // 超上限丢最旧
             trimmed = true;
             var live = {}; // 展开集与缓存裁剪同步：丢掉的行不再保留展开态
             capEntries.forEach(function (e) { live[e.id] = true; });
@@ -2264,7 +2266,7 @@ input[type="checkbox"], input[type="radio"] {
             capExpanded.forEach(function (id) { if (live[id]) next.add(id); });
             capExpanded = next;
         }
-        return { added: added, trimmed: trimmed };
+        return { added: added, trimmed: trimmed, removed: removed };
     }
 
     // JSON 简易格式化：解析成功且体量允许时缩进 pretty-print 纯文本展示
@@ -2273,7 +2275,10 @@ input[type="checkbox"], input[type="radio"] {
         var out = String(text);
         if (allowPretty && out.length <= CAP_JSON_PRETTY_MAX) {
             try {
-                out = JSON.stringify(JSON.parse(out), null, 2);
+                var pretty = JSON.stringify(JSON.parse(out), null, 2);
+                // 二次上限检查（按渲染后体积）：2 空格缩进对紧凑 JSON 膨胀 2-4 倍+，
+                // pretty 结果超渲染硬上限即回退原文，不让膨胀文本绕过">2MB 不进 DOM"
+                if (pretty.length <= CAP_FULL_HARD) out = pretty;
             } catch (e) { /* 非 JSON：按纯文本 */ }
         }
         return out;
@@ -2330,7 +2335,7 @@ input[type="checkbox"], input[type="radio"] {
             btn.textContent = '完整 ' + fmtBytes(total) + '，点击查看全文';
             btn.addEventListener('click', function () {
                 area.textContent = '';
-                area.appendChild(buildBodyPre(full, true)); // ≤2MB 才可达：pretty 安全
+                area.appendChild(buildBodyPre(full, true)); // 原文 ≤2MB；pretty 后仍受二次上限检查约束（超限回退原文）
                 hide(btn);
             });
         }
@@ -2502,6 +2507,21 @@ input[type="checkbox"], input[type="radio"] {
         updateCapMeta();
     }
 
+    // 稳态裁剪增量移除首部对应数量的卡片 DOM（与缓存裁剪同步），不全量重建：
+    // textContent 清空重建会打回展开卡片的预览态（全文态是 DOM 态）并把 scrollTop
+    // 钳 0 跳顶；移除高度从 scrollTop 中补偿，视口内容不动。sudo 翻转/纪元重置仍走
+    // 全量重绘（低频，本就要求收起全部展开）。
+    function pruneCapDomStart(count) {
+        var removedH = 0;
+        for (var i = 0; i < count; i++) {
+            var node = capList.firstChild;
+            if (!node) break; // DOM 与缓存不一致时静默自愈（理论不可达：append 路径同源）
+            removedH += node.offsetHeight;
+            capList.removeChild(node);
+        }
+        if (removedH > 0) capList.scrollTop = Math.max(0, capList.scrollTop - removedH);
+    }
+
     function appendCapRows(added) {
         if (!added.length) { updateCapMeta(); return; }
         var frag = document.createDocumentFragment();
@@ -2549,8 +2569,8 @@ input[type="checkbox"], input[type="radio"] {
             var ingested = ingestCapEntries(res.data.entries);
             if (lastSeq !== null) capSince = Math.max(capSince || 0, lastSeq);
             else if (ingested.added.length) capSince = Math.max(capSince || 0, ingested.added[ingested.added.length - 1].seq);
-            if (ingested.trimmed) rerenderCapList(); // 裁剪发生即全量重绘：DOM 与缓存同步收敛
-            else appendCapRows(ingested.added);
+            if (ingested.trimmed) pruneCapDomStart(ingested.removed); // 裁剪走增量裁首，不全量重建
+            appendCapRows(ingested.added);
         } catch (e) {
             capFailMsg('抓包流拉取失败（' + e.message + '），将持续重试');
         } finally {
