@@ -665,7 +665,9 @@ describe('sudo 提权与日志 API', () => {
         const out2 = await r2.json();
         assert.ok(out2.entries.length >= 1 && out2.entries.length <= 500, '续拉应拿到剩余条目且不超过 500');
         assert.equal(out2.entries[0].seq, cursor + 1, '续拉首页应紧接本页末条（无遗漏）');
-        assert.equal(out2.lastSeq, last, 'lastSeq 保持全局值');
+        // lastSeq 保持全局值：信令不排队，灌入循环停发后仍可能有迟到 SIGHUP 在两次拉取间
+        // 入账（基线偶发 537!==536），断言单调不减而非恰等
+        assert.ok(out2.lastSeq >= last, 'lastSeq 保持全局值（单调不减）');
     });
 
     it('capture/stream: 未配 CAPTURE_DIR 时计数零钩子（activeConnections 恒 0）', async () => {
