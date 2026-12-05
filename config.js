@@ -1,10 +1,16 @@
 // config.js — env 文件解析与配置快照构建(配置热重载的基础模块)
-// 职责:parseEnvFile(systemd EnvironmentFile 风格)、mergeEnvFirstWins(前者为准分层 + 敏感 key 限位)、
+// 职责:parseEnvFile(systemd EnvironmentFile 风格)、mergeEnvFirstWins(前者为准分层 + 敏感 key 限位 + 保留键拒绝)、
 //       buildConfig(配置预处理与校验,失败抛错,由调用方决定退出或保留旧配置)
+
+const { parsePeakConfig } = require('./peak'); // peak 配置校验/解析(零依赖纯函数,无循环引用)
 
 // 敏感 key:只允许出现在 ENV_FILE 列表第一个文件(或 unit 环境);
 // 出现在其后文件(常为可写文件)即视为配置错误/篡改,合并时抛错拒绝
 const SENSITIVE_KEYS = ['BACKENDS', 'ADMIN_PASSWORD', 'ADMIN_COOKIE_SECURE', 'LISTEN_HOST', 'LISTEN_PORT', 'ENV_FILE', 'ENDPOINTS_FILE', 'SUDO_PASSWORD', 'CAPTURE_DIR'];
+
+// 保留 key:BACKEND_PEAKS 仅由 ENDPOINTS_FILE 注入(端点文件 backendPeaks 顶替 env 各后端 peak),
+// 任何 env 层(含第一文件)或进程 env 手写即配置错误,合并时抛错拒绝
+const RESERVED_KEYS = ['BACKEND_PEAKS'];
 
 /**
  * 解析 systemd EnvironmentFile 风格文本为 { KEY: value }。
@@ -70,11 +76,17 @@ function parseEnvFile(text, onWarning) {
  * 多层合并:文件层前者为准(同 key 以靠前文件为准,靠后层同名定义一律忽略),
  * baseEnv(启动注入值)仅作兜底——所有文件都不再定义的 key 回退 baseEnv(删行回退启动值)。
  * 敏感 key 出现在 layers[1] 及之后(常为可写文件)→ 抛错,堵"可写文件定义敏感配置"漏洞。
+ * 保留 key(BACKEND_PEAKS)出现在任何层(含第一文件)或 baseEnv → 抛错:该键仅由 ENDPOINTS_FILE
+ * 注入后写入 mergedEnv,env 手写即配置错误(即便同名定义会被靠前层忽略也拒绝)。
  */
 function mergeEnvFirstWins(baseEnv, layers) {
     const out = {};
-    layers.forEach((layer, idx) => {
+    const layerList = Array.isArray(layers) ? layers : [layers]; // 裸对象层按单层处理(约定传数组)
+    layerList.forEach((layer, idx) => {
         for (const key of Object.keys(layer)) {
+            if (RESERVED_KEYS.includes(key)) {
+                throw new Error(`保留键 [${key}] 仅由 ENDPOINTS_FILE 注入,不得写在 env 文件或进程环境`);
+            }
             if (idx >= 1 && SENSITIVE_KEYS.includes(key)) {
                 throw new Error(`敏感 key [${key}] 只允许出现在 ENV_FILE 列表第一个文件`);
             }
@@ -82,6 +94,9 @@ function mergeEnvFirstWins(baseEnv, layers) {
         }
     });
     for (const key of Object.keys(baseEnv)) {
+        if (RESERVED_KEYS.includes(key)) {
+            throw new Error(`保留键 [${key}] 仅由 ENDPOINTS_FILE 注入,不得写在 env 文件或进程环境`);
+        }
         if (!Object.hasOwn(out, key)) out[key] = baseEnv[key];
     }
     return out;
@@ -109,7 +124,9 @@ function intEnv(raw, def, min, max, name, strict) {
 
 /**
  * 从 env 构建配置快照。预处理逻辑与现行 impersonator.js 一致(原样搬移),
- * 失败(坏 JSON/坏 URL/坏正则/坏引用)抛 Error,由调用方决定启动退出或保留旧配置。
+ * 失败(坏 JSON/坏 URL/坏正则/坏引用/坏 peak/保留键手写)抛 Error,由调用方决定启动退出或保留旧配置。
+ * peak 三层解析:backends[id]._peak / endpoints[*]._peak / mappings[*]._peak(详见各段注释),
+ * 返回对象附 peakBackendSource('file'|'env')与 peakOverriddenEnv(文件模式下被覆盖的 env peak,仅供展示)。
  */
 function buildConfig(env) {
     const listen = { host: env.LISTEN_HOST || '127.0.0.1', port: env.LISTEN_PORT || 80 };
@@ -146,15 +163,52 @@ function buildConfig(env) {
     });
     endpoints.forEach(ep => {
         ep.protocol = ep.protocol || 'openai';
+        ep._peak = parsePeakConfig(ep.peak, `端点 [${ep.path}]`);
         if (ep.path === '/_admin' || ep.path.startsWith('/_admin/')) {
             console.warn(`[${new Date().toISOString()}] 端点 [${ep.path}] 与管理页面路径冲突,该端点将被管理分支遮蔽`);
         }
     });
 
+    // peak 三层解析之后端层(两模式):BACKEND_PEAKS(保留键)在 env 出现 = ENDPOINTS_FILE 已注入
+    // 文件 backendPeaks——文件优先,env 各后端 peak 全部不生效(非空者解析后记入 peakOverriddenEnv 供展示);
+    // 否则 env 模式,BACKENDS[*].peak 原样生效。endpoint/mapping 两级不区分模式,各自 peak 字段已在上方解析。
+    let peakBackendSource = 'env';
+    const peakOverriddenEnv = {};
+    if (env.BACKEND_PEAKS !== undefined) {
+        peakBackendSource = 'file';
+        let filePeaks;
+        try {
+            filePeaks = JSON.parse(env.BACKEND_PEAKS || '{}');
+        } catch (e) {
+            throw new Error(`BACKEND_PEAKS 解析失败: ${e.message}`);
+        }
+        if (!filePeaks || typeof filePeaks !== 'object' || Array.isArray(filePeaks)) {
+            throw new Error('BACKEND_PEAKS 须为 {后端id: peak} 对象');
+        }
+        // 引用完整性:backendPeaks 每个 key 必须是已定义后端(配置期报错而非运行期静默失效)
+        for (const id of Object.keys(filePeaks)) {
+            if (!Object.hasOwn(backends, id)) {
+                throw new Error(`backendPeaks 引用了未定义的后端 [${id}]`);
+            }
+        }
+        Object.keys(backends).forEach(id => {
+            const envPeak = backends[id].peak;
+            if (envPeak != null) peakOverriddenEnv[id] = parsePeakConfig(envPeak, `后端 [${id}]`);
+            const filePeak = Object.hasOwn(filePeaks, id) ? filePeaks[id] : null;
+            backends[id].peak = filePeak; // 生效原始值替换为文件形态(无文件项 → null 不限制)
+            backends[id]._peak = parsePeakConfig(filePeak, `后端 [${id}]`);
+        });
+    } else {
+        Object.keys(backends).forEach(id => {
+            backends[id]._peak = parsePeakConfig(backends[id].peak, `后端 [${id}]`);
+        });
+    }
+
     // 预编译正则 & responseModel 校验
     endpoints.forEach(ep => {
         if (ep.mappings) {
             ep.mappings.forEach(m => {
+                m._peak = parsePeakConfig(m.peak, `端点 [${ep.path}] 映射 [${m.pattern}]`);
                 try {
                     m.regex = new RegExp(m.pattern);
                 } catch (e) {
@@ -195,7 +249,7 @@ function buildConfig(env) {
         }
     });
 
-    return { listen, log, admin, capture, backends, endpoints };
+    return { listen, log, admin, capture, backends, endpoints, peakBackendSource, peakOverriddenEnv };
 }
 
-module.exports = { parseEnvFile, mergeEnvFirstWins, SENSITIVE_KEYS, buildConfig };
+module.exports = { parseEnvFile, mergeEnvFirstWins, SENSITIVE_KEYS, RESERVED_KEYS, buildConfig };

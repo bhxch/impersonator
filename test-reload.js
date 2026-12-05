@@ -232,4 +232,44 @@ describe('mergeEnvFirstWins', () => {
         const out = config.mergeEnvFirstWins({}, [{}, { ENDPOINTS: '[]' }, { LOG_MODEL_MAPPING: 'false' }]);
         assert.deepEqual(out, { ENDPOINTS: '[]', LOG_MODEL_MAPPING: 'false' });
     });
+
+    it('保留键: 任何 env 层(含第一文件)与 baseEnv 手写即拒', () => {
+        assert.throws(() => config.mergeEnvFirstWins({}, [{ BACKEND_PEAKS: '{}' }]), /保留键/);
+        assert.throws(() => config.mergeEnvFirstWins({}, [{}, { BACKEND_PEAKS: '{}' }]), /保留键/);
+    });
+});
+
+// ---------- peak 配置(三层解析 + BACKEND_PEAKS 保留键/文件覆盖) ----------
+const PEAK = { tz: 'UTC', windows: [{ start: '09:00', end: '10:00' }] };
+const bk = (peak) => JSON.stringify({ a: { target: 'https://x', ...(peak ? { peak } : {}) } });
+
+describe('peak 配置', () => {
+    it('env 模式：BACKENDS[*].peak / endpoint.peak / mapping.peak 解析为 _peak', () => {
+        const cfg = config.buildConfig({
+            BACKENDS: bk(PEAK),
+            ENDPOINTS: JSON.stringify([{ path: '/e', peak: PEAK, mappings: [{ pattern: 'p', target_backend: 'a', peak: PEAK }] }]),
+        });
+        assert.deepEqual(cfg.backends.a._peak.windows, [{ startMin: 540, endMin: 600 }]);
+        assert.deepEqual(cfg.backends.a.peak, PEAK, 'env 模式 peak 原样保留(生效原始值)');
+        assert.equal(cfg.endpoints[0]._peak.tz, 'UTC');
+        assert.equal(cfg.endpoints[0].mappings[0]._peak.windows[0].startMin, 540);
+        assert.equal(cfg.peakBackendSource, 'env');
+        assert.deepEqual(cfg.peakOverriddenEnv, {});
+    });
+    it('文件模式：BACKEND_PEAKS 覆盖 env peak 并记入 peakOverriddenEnv；引用缺失抛错', () => {
+        const PEAK2 = { tz: 'UTC', windows: [{ start: '11:00', end: '12:00' }] };
+        const cfg = config.buildConfig({ BACKENDS: bk(PEAK), BACKEND_PEAKS: JSON.stringify({ a: PEAK2 }), ENDPOINTS: '[]' });
+        assert.equal(cfg.backends.a._peak.windows[0].startMin, 660);
+        assert.equal(cfg.backends.a.peak.windows[0].start, '11:00');
+        assert.equal(cfg.peakBackendSource, 'file');
+        assert.deepEqual(cfg.peakOverriddenEnv.a.windows, [{ startMin: 540, endMin: 600 }]);
+        assert.throws(() => config.buildConfig({ BACKENDS: bk(), BACKEND_PEAKS: '{"zz":{}}', ENDPOINTS: '[]' }), /未定义的后端 \[zz\]/);
+        assert.throws(() => config.buildConfig({ BACKENDS: bk(), BACKEND_PEAKS: 'not-json', ENDPOINTS: '[]' }), /BACKEND_PEAKS 解析失败/);
+    });
+    it('非法 peak（坏 tz / 重叠）抛错带层级标签；RESERVED_KEYS 手写拒绝', () => {
+        assert.throws(() => config.buildConfig({ BACKENDS: bk({ tz: 'Bad/Tz', windows: [{ start: '09:00', end: '10:00' }] }), ENDPOINTS: '[]' }), /后端 \[a\]/);
+        assert.throws(() => config.buildConfig({ BACKENDS: bk(), ENDPOINTS: JSON.stringify([{ path: '/e', peak: { windows: [{ start: '08:00', end: '10:00' }, { start: '09:00', end: '12:00' }] } }] ) }), /端点 \[\/e\]/);
+        assert.throws(() => config.mergeEnvFirstWins({}, { BACKEND_PEAKS: '{}' }), /保留键/);
+        assert.throws(() => config.mergeEnvFirstWins({ BACKEND_PEAKS: '{}' }, []), /保留键/);
+    });
 });
