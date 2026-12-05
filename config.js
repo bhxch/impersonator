@@ -91,14 +91,15 @@ function mergeEnvFirstWins(baseEnv, layers) {
 const RESPONSE_MODEL_MODES = ['upstream', 'requested'];
 
 /**
- * 数值 env 解析:未设置静默取默认;设置但非法(NaN,或 strict 时越出 [min,max])
+ * 数值 env 解析:未设置静默取默认;设置但非法(非严格整数形态如 '100abc'/'1e3',或 strict 时越出 [min,max])
  * → 回退默认并 warn;否则钳制 [min,max]。
  * strict 用于 CAPTURE_MAX_BODY:越界视为无效配置直接回退默认(spec:非法/越界值回退默认并 warn),
  * 其余字段越界按钳制归位。
  */
 function intEnv(raw, def, min, max, name, strict) {
     if (raw === undefined) return def;
-    const v = parseInt(raw, 10);
+    // 严格整数形态校验:parseInt 宽松('100abc'→100、'1e3'→1),先以正则拒尾部垃圾再解析
+    const v = /^-?\d+$/.test(raw) ? parseInt(raw, 10) : NaN;
     if (Number.isNaN(v) || (strict && (v < min || v > max))) {
         console.warn(`[${new Date().toISOString()}] 配置 ${name}=${raw} 无效,回退默认 ${def}`);
         return def;

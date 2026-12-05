@@ -179,6 +179,23 @@ describe('buildConfig', () => {
         assert.throws(() => config.mergeEnvFirstWins({}, [{}, { CAPTURE_DIR: 'x' }]));
         assert.throws(() => config.mergeEnvFirstWins({}, [{}, { ENDPOINTS_FILE: 'x' }]));
     });
+    it('intEnv 严格整数: 尾部垃圾/科学计数回退默认并 warn, 负整数照常钳制', () => {
+        const origWarn = console.warn;
+        const warns = [];
+        console.warn = (m) => warns.push(String(m));
+        let cfg;
+        try {
+            cfg = config.buildConfig({ LOG_BUFFER_SIZE: '100abc', CAPTURE_KEEP_DAYS: '1e3' });
+        } finally {
+            console.warn = origWarn;
+        }
+        assert.equal(cfg.log.bufferSize, 1000, "'100abc' 不得被 parseInt 宽松收为 100");
+        assert.equal(cfg.capture.keepDays, 7, "'1e3' 不得被 parseInt 宽松收为 1");
+        assert.equal(warns.length, 2, '两个非法值各发一条回退告警');
+        assert.ok(warns.every(m => m.includes('无效')));
+        const clamped = config.buildConfig({ CAPTURE_KEEP_DAYS: '-5' });
+        assert.equal(clamped.capture.keepDays, 1, '严格通过后负整数仍走钳制下界');
+    });
 });
 
 describe('mergeEnvFirstWins', () => {
