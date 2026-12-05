@@ -60,6 +60,15 @@ test('POST 过闸 429:Retry-After 头 + 拒答文案 + mock 零收到(本地短�
 });
 
 test('赦免一次 → 状态「已赦免至」→ 同一 POST 200 且命中 mock 预置响应(真实转发)', async ({ page }) => {
+    // once 赦免至下一 UTC 12:00/00:00 边界;若此刻距边界 <5s,「已赦免至」断言与随后的
+    // POST 之间可能跨过边界(赦免已过期 → 复拦),断言随机翻车——诚实跳过(每日约 2×5s
+    // 暴露面),不改变用例语义
+    const nowMs = Date.now();
+    const d = new Date(nowMs);
+    const boundary = new Date(d);
+    boundary.setUTCMinutes(0, 0, 0);
+    boundary.setUTCHours(d.getUTCHours() < 12 ? 12 : 24);
+    if (boundary.getTime() - nowMs < 5000) test.skip(true, '边界竞态窗口，跳过本用例');
     await loginAndSudo(page);
     const row = page.locator('#peak-tbody tr', { hasText: '/mock/peak' });
     await row.locator('button', { hasText: '赦免一次' }).click();
@@ -81,22 +90,36 @@ test('撤销 → 状态回「段内」→ POST 复拦 429', async ({ page }) => 
 
     const res = await api.post(`${PROXY}/mock/peak/chat`, { data: { model: 'x', messages: [] } });
     expect(res.status()).toBe(429);
-    expect(res.headers()['retry-after']).toBeTruthy();
+    expect(res.headers()['retry-after'], '复拦 Retry-After 须为正整数秒(与首拦一致)').toMatch(/^[1-9]\d*$/);
     // 复拦 = 未转发,mock 侧 POST 计数维持赦免期的 1 次
     const seen = await (await api.get(`${MOCK}/__requests`)).json();
     expect(seen.entries.filter(r => r.path === '/mock/peak/chat' && r.method === 'POST')).toHaveLength(1);
 });
 
-test('端点编辑器给 /mock/v1 加 peak → 保存 → 面板出现新绑定', async ({ page }) => {
+test('端点编辑器给 /mock/v1 加 peak → 保存 → 面板出现新绑定(段外)', async ({ page }) => {
+    // 相对当前 UTC 时刻构造 [start, start+1h) 直窗(取整到分钟):默认取未来窗 [now+2h, now+3h),
+    // 当前墙钟距窗起点 ≥2h、距窗终点 ≥1h → 恒段外;若起点墙钟 ≥23:00 直窗将跨午夜
+    // (start>end 会被服务端解释为跨午夜窗并反包含当前时刻),改用等距过去窗
+    // [now-2h, now-1h)(起点小时 ≤21,恒直窗,当前距窗终点 ≥1h)——两分支均恒段外。
+    // tz 留空覆盖「缺省=服务器本地」的摘要显示;impersonator 由 start-impersonator.js 以
+    // TZ=UTC 启动(服务器本地=UTC),状态判定按 UTC 墙钟与窗对表,段外结论确定成立
+    const pad = n => String(n).padStart(2, '0');
+    const wall = ms => { const d = new Date(ms); return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`; };
+    const alignUp = ms => Math.ceil(ms / 60000) * 60000;
+    let startMs = alignUp(Date.now() + 2 * 3600000);
+    if (new Date(startMs).getUTCHours() >= 23) startMs = alignUp(Date.now() - 2 * 3600000);
+    const start = wall(startMs);
+    const end = wall(startMs + 3600000);
     await loginAndSudo(page);
     const card = page.locator('#endpoints-list .endpoint-card', { hasText: '/mock/v1' });
     await card.locator('button[title="编辑端点"]').click();
     const overlay = page.locator('#edit-overlay');
     await expect(overlay).toBeVisible();
-    // peak 区:radio 切「配置时段」,tz 留空 = 服务器本地,窗口 03:00–04:00
-    await page.locator('#edit-form input[name="peak-mode"][value="on"]').check();
-    await page.locator('#edit-form input[aria-label="窗口开始"]').fill('03:00');
-    await page.locator('#edit-form input[aria-label="窗口结束"]').fill('04:00');
+    // peak 区:radio 切「配置时段」,tz 留空 = 服务器本地,窗口 [start, end)
+    // (radio 组名按控件实例自增唯一,用前缀匹配)
+    await page.locator('#edit-form input[name^="peak-mode"][value="on"]').check();
+    await page.locator('#edit-form input[aria-label="窗口开始"]').fill(start);
+    await page.locator('#edit-form input[aria-label="窗口结束"]').fill(end);
     await page.locator('#edit-form button[type=submit]').click();
     await expect(overlay).not.toBeVisible();
 
@@ -104,5 +127,8 @@ test('端点编辑器给 /mock/v1 加 peak → 保存 → 面板出现新绑定'
     const newRow = page.locator('#peak-tbody tr', { hasText: '/mock/v1' });
     await expect(newRow).toBeVisible();
     await expect(newRow).toContainText('endpoint');
-    await expect(newRow.locator('.peak-summary')).toContainText('03:00–04:00');
+    await expect(newRow.locator('.peak-summary')).toContainText(`${start}–${end}`);
+    await expect(newRow.locator('.peak-summary')).toContainText('服务器本地');
+    // 相对未来窗,当前不在窗内 → 状态段外(全套件唯一覆盖段外状态的断言)
+    await expect(newRow.locator('.peak-status-text')).toContainText('段外');
 });

@@ -49,7 +49,9 @@ fs.writeFileSync(path.join(__dirname, '.e2e-credentials.json'), JSON.stringify({
 
 const child = spawn('bun', ['impersonator.js'], {
     cwd: path.join(__dirname, '..', '..'),
-    env: Object.assign({}, process.env, { ENV_FILE: envFile }),
+    // TZ 显式固定 UTC：不随宿主机时区漂移——peak-gating 用例 5 的「tz 留空=服务器本地」
+    // 相对窗「恒段外」判定、状态摘要推导均依赖服务器时区确定（= UTC）
+    env: Object.assign({}, process.env, { ENV_FILE: envFile, TZ: 'UTC' }),
     stdio: 'inherit',
 });
 const cleanup = () => { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} };
