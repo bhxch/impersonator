@@ -189,9 +189,25 @@ test('删除映射走确认模态:取消保留/确认删除', async ({ page }) =
     await expect(page.locator('#dirty-badge')).toBeVisible();     // 删除只进工作副本
     await expect(row).not.toBeVisible();
 });
-test.fixme('叠层 Esc 归属:确认层关闭、编辑层与焦点陷阱完好', async ({ page }) => {
-    // Task 4 落地脏快照后启用:打开端点编辑器 → 切凭据 radio 触发 warning 确认层 →
-    // Esc 后断言 #confirm-modal 隐藏而 #edit-overlay 仍可见(焦点未逃逸)
+test('叠层 Esc 归属:确认层关闭、编辑层与焦点陷阱完好', async ({ page }) => {
+    // 凭据三态切换确认层叠于编辑模态之上:Esc 只归栈顶确认层——#confirm-modal 关闭而
+    // #edit-overlay 仍可见,焦点留在编辑模态内未逃逸
+    await loginAndSudo(page);
+    await page.locator('#ep-add').click();
+    // 凭据块按字段收窄(bearer/apiKey 两块同占位符,strict mode 需消歧)
+    const credBlock = page.locator('#edit-form .cred-block', { hasText: 'inboundBearer' });
+    await credBlock.locator('input[name="inboundBearer-mode"][value="set"]').check();
+    await credBlock.locator('input[placeholder^="输入新的凭据明文"]').fill('plain-e2e-secret');
+    await credBlock.locator('input[name="inboundBearer-mode"][value="keep"]').check();
+    await expect(page.locator('#confirm-modal')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#confirm-modal')).not.toBeVisible();
+    await expect(page.locator('#edit-overlay')).toBeVisible();
+    const focusInEdit = await page.evaluate(() => {
+        const ov = document.getElementById('edit-overlay');
+        return !!(ov && document.activeElement && ov.contains(document.activeElement));
+    });
+    expect(focusInEdit, 'Esc 关闭确认层后焦点应留在编辑模态内').toBeTruthy();
 });
 test('深色模式遮罩对比度', async ({ page }) => {
     await page.emulateMedia({ colorScheme: 'dark' });
@@ -200,4 +216,34 @@ test('深色模式遮罩对比度', async ({ page }) => {
     await page.locator('#login-btn').click();
     const bg = await page.locator('.edit-overlay').evaluate(el => getComputedStyle(el).backgroundColor);
     expect(bg).toBe('rgba(0, 0, 0, 0.65)');
+});
+
+test('编辑模态脏关闭确认:Esc/遮罩需确认,应用直关', async ({ page }) => {
+    await loginAndSudo(page);
+    await page.locator('#ep-add').click();
+    await page.locator('#edit-form input[placeholder="/api/v1"]').fill('/dirty/e2e');
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#confirm-modal')).toBeVisible();       // 快照偏离 → 拦
+    await page.locator('#confirm-ok').click();
+    await expect(page.locator('#edit-overlay')).not.toBeVisible();
+    await page.locator('#ep-add').click();                            // 干净模态 Esc 直关
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#edit-overlay')).not.toBeVisible();
+});
+
+test('beforeunload 双条件:模态有输入拦、干净态不拦', async ({ page }) => {
+    await loginAndSudo(page);
+    await page.locator('#ep-add').click();
+    await page.locator('#edit-form input[placeholder="/api/v1"]').fill('/dirty/e2e');
+    let fired = false;
+    // beforeunload 弹层用 accept 放行:dismiss 会取消导航,page.reload() 等不到 load 永远挂起;
+    // accept 让 reload 真正完成,页面回到干净态,第二段 reload 才构成「干净态不拦」的前提
+    page.on('dialog', d => { if (d.type() === 'beforeunload') fired = true; return d.accept(); });
+    await page.reload();
+    expect(fired, '模态有输入时刷新应弹 beforeunload').toBeTruthy();
+    await page.waitForLoadState();
+    let fired2 = false;
+    page.on('dialog', d => { if (d.type() === 'beforeunload') fired2 = true; return d.accept(); });
+    await page.reload();
+    expect(fired2, '干净态刷新不应弹 beforeunload').toBeFalsy();
 });

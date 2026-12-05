@@ -1200,6 +1200,8 @@ input[type="checkbox"], input[type="radio"] {
     var lastCanEdit = null;
     var editCtx = null;   // {type:'endpoint', idx} | {type:'mapping', epIdx, mapIdx(null=新增)}
     var editApply = null; // 当前编辑表单的提交闭包（随 openEditor 重建）
+    var editorSnap = null; // 编辑模态打开时刻的 formSnapshot 基线（Task 4 脏关闭确认与
+                           // beforeunload 守卫共用；随 openModal 前取样、resetEditorFields 复位）
     var backendsMap = {};
     var serverEndpoints = [];
     // backend peak 三态镜像（backendId → peak 原始值|null，键仅存非 null 绑定，缺席 = 不限）：
@@ -1387,6 +1389,23 @@ input[type="checkbox"], input[type="radio"] {
         return JSON.stringify(working) !== JSON.stringify(lastSaved)
             || JSON.stringify(workingPeaks) !== JSON.stringify(savedPeaks);
     }
+
+    // 编辑模态脏判定（Task 4）：当前表单快照 vs 打开时刻基线 editorSnap。三个编辑器 opener
+    // 在 openModal 前取样并把它接进 openModal 的 isDirty（Esc/遮罩 → modalRequestClose 先
+    // confirmDialog）；beforeunload 守卫复用同一出处
+    function editFormDirty() { return formSnapshot(editForm) !== editorSnap; }
+
+    // beforeunload 守卫第二条件：编辑模态开着（editorSnap 非 null，生命周期同模态开合）且
+    // 表单已偏离打开时刻。unload 事件触发时实时求值即可保证正确，无需随键入逐次刷新标志
+    function editorModalOpenDirty() { return editorSnap !== null && editFormDirty(); }
+
+    // beforeunload 双条件守卫（spec §5.3）：working 偏离服务端基线，或编辑模态开着且表单
+    // 已有未提交输入。监听常驻、条件在事件时点求值——无常驻标志刷新，也无装卸监听的泄漏面
+    window.addEventListener('beforeunload', function (e) {
+        if (!isDirty() && !editorModalOpenDirty()) return;
+        e.preventDefault();
+        e.returnValue = '';
+    });
 
     function setHidden(node, hid) { if (hid) hide(node); else show(node); }
 
@@ -1633,6 +1652,7 @@ input[type="checkbox"], input[type="radio"] {
     function resetEditorFields() {
         editCtx = null;
         editApply = null;
+        editorSnap = null; // 脏快照基线随编辑态一并复位（Esc/遮罩/取消/应用各关闭路径全经此）
         editForm.textContent = '';
         hide(editError);
     }
@@ -1853,7 +1873,8 @@ input[type="checkbox"], input[type="radio"] {
             closeEditor();
             rerender(); // 含 renderBackends：peak 摘要与脏徽标即时反映
         };
-        openModal(editOverlay, { initialFocus: peakCtl.focusFirst, labelledBy: 'edit-title', onClose: resetEditorFields });
+        editorSnap = formSnapshot(editForm); // 打开时刻取样：Esc/遮罩脏确认与 beforeunload 比对基线
+        openModal(editOverlay, { initialFocus: peakCtl.focusFirst, labelledBy: 'edit-title', isDirty: editFormDirty, onClose: resetEditorFields });
     }
 
     function buildEditActions() {
@@ -1914,7 +1935,8 @@ input[type="checkbox"], input[type="radio"] {
         editApply = function () {
             applyEndpointForm(idx, pathInput, protoSel, stripCb, rmSel, mraInput, dbSel, credBearer, credKey, peakCtl);
         };
-        openModal(editOverlay, { initialFocus: pathInput, labelledBy: 'edit-title', onClose: resetEditorFields });
+        editorSnap = formSnapshot(editForm); // 打开时刻取样：Esc/遮罩脏确认与 beforeunload 比对基线
+        openModal(editOverlay, { initialFocus: pathInput, labelledBy: 'edit-title', isDirty: editFormDirty, onClose: resetEditorFields });
     }
 
     function applyEndpointForm(idx, pathInput, protoSel, stripCb, rmSel, mraInput, dbSel, credBearer, credKey, peakCtl) {
@@ -2031,7 +2053,8 @@ input[type="checkbox"], input[type="radio"] {
             closeEditor();
             rerender();
         };
-        openModal(editOverlay, { initialFocus: patInput, labelledBy: 'edit-title', onClose: resetEditorFields });
+        editorSnap = formSnapshot(editForm); // 打开时刻取样：Esc/遮罩脏确认与 beforeunload 比对基线
+        openModal(editOverlay, { initialFocus: patInput, labelledBy: 'edit-title', isDirty: editFormDirty, onClose: resetEditorFields });
     }
 
     // --- 区块 8：批量操作底栏 ---
