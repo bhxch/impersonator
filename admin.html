@@ -160,6 +160,7 @@ input[type="checkbox"], input[type="radio"] {
 .field-label { min-width: 150px; color: var(--muted); font-size: 13px; }
 .form-row input[type="text"], .form-row input[type="number"] { flex: 1 1 180px; }
 .cred-block { border: 1px dashed var(--border); border-radius: 8px; padding: 8px 12px; margin: 10px 0; flex: 1 1 100%; }
+.cred-block input[type="password"] { width: 100%; margin-top: 6px; }
 .cred-opt { display: block; font-size: 13px; margin: 3px 0; word-break: break-all; }
 .regex-hint { font-size: 12px; margin: -4px 0 0; color: var(--muted); }
 .regex-hint.bad { color: var(--danger-fg); }
@@ -1033,19 +1034,12 @@ input[type="checkbox"], input[type="radio"] {
         };
     }
 
-    // 凭据基线：经 baseIdx 找到该端点在 GET 基线中的身份——已存在端点取基线掩码/null；
-    // 新增端点（baseIdx=-1）回落 working 现值（复制端点即被复制源的掩码）；
-    // 编辑表单打开但尚未入列时（idx<0）视为未配置
-    function baselineCred(i, f) {
-        if (i < 0 || !working || !working[i]) return null;
-        var bi = baseIdx[i];
-        if (bi >= 0 && lastSaved && lastSaved[bi]) return lastSaved[bi][f];
-        return working[i][f];
-    }
-
-    // 服务端基线（仅用于展示与提交比较）：无服务端身份（新增端点）一律视为未配置，
-    // 绝不把 working 中用户新输入的明文当基线渲染出去
+    // 凭据基线（唯一实现：卡片展示/提交比较/编辑器还原共用）：经 baseIdx 找到该端点在 GET
+    // 基线中的身份——已存在端点取基线掩码/null（复制端点即被复制源的掩码）；无服务端身份
+    // （新增端点 baseIdx=-1、表单未入列 idx<0）一律视为未配置。绝不把 working 中用户新输入
+    // 的明文当基线拼进任何 DOM 文本或参与比较（明文红线：type=password + 不进 label/卡片）
     function serverBaseCred(i, f) {
+        if (i < 0) return null;
         var bi = baseIdx[i];
         return bi >= 0 && lastSaved && lastSaved[bi] ? lastSaved[bi][f] : null;
     }
@@ -1251,7 +1245,7 @@ input[type="checkbox"], input[type="radio"] {
     // 凭据三态控件（spec §5.3）：保持不变（默认，提交缺席）/ 清除（null）/ 输入新值（明文）。
     // 返回 {mode(), value()} 供表单提交时取值；绝不允许掩码形态值进入提交链
     function buildCredTriState(f, idx) {
-        var base = baselineCred(idx, f);
+        var base = serverBaseCred(idx, f); // 新增端点（无服务端身份）→ 未配置，keep label 绝不含 pending 明文
         var cur = idx >= 0 && working && working[idx] ? working[idx][f] : null;
         var wrap = el('div', 'cred-block');
         wrap.appendChild(el('p', 'field-label', f + '（inbound 凭据三态）'));
@@ -1270,10 +1264,12 @@ input[type="checkbox"], input[type="radio"] {
         var rClear = isNull(base) ? null : mk('clear', '清除'); // 基线本就未配置时“清除”无意义，不渲染
         var rSet = mk('set', '输入新值');
         var valInput = document.createElement('input');
-        valInput.type = 'text';
+        // spec 铁律：凭据输入框 type=password，值仅在提交时读取；重开编辑器按 working 现值
+        // 还原待提交状态（还原进 password 字段即视觉掩码，明文不回显为可见文本）
+        valInput.type = 'password';
         valInput.placeholder = '输入新的凭据明文（仅本次提交使用）';
+        valInput.setAttribute('autocomplete', 'new-password');
         wrap.appendChild(valInput);
-        // 重开编辑器时按 working 现值还原待提交状态
         var mode = 'keep';
         if (typeof cur === 'string' && cur !== base) { mode = 'set'; valInput.value = cur; }
         else if (isNull(cur) && !isNull(base)) mode = 'clear';
@@ -1377,7 +1373,7 @@ input[type="checkbox"], input[type="radio"] {
                 if (/\.{3}|\*{3,}/.test(v)) return formFail(f + ' 呈掩码形态（含 ... 或 ***），请输入真实明文，不可回传脱敏值');
                 credOut[f] = v;
             } else {
-                credOut[f] = baselineCred(idx, f); // 保持不变：留在 working 的基线掩码/null
+                credOut[f] = serverBaseCred(idx, f); // 保持不变：基线掩码/null（新增端点=未配置，丢弃 pending 明文）
             }
         }
         var obj = normalizeEp({
