@@ -816,7 +816,7 @@ describe('PUT /_admin/api/endpoints 保存全链', () => {
 
         // 改 path + 带 matchPath 定位现端点;inboundBearer 缺席 = 保持;杂字段应被白名单剥离
         const renamed = [{ matchPath: '/file-ep', path: '/file-ep2', default_backend: 'up', protocol: 'openai', bogusField: 'x' }];
-        const r = await epPut(cookie, { rev: before.rev, endpoints: renamed });
+        const r = await epPut(cookie, { rev: before.rev, endpoints: renamed, backendPeaks: {} });
         assert.equal(r.status, 200, '合法提交应 200');
         const out = await r.json();
         assert.equal(out.ok, true);
@@ -830,11 +830,12 @@ describe('PUT /_admin/api/endpoints 保存全链', () => {
 
         const onDisk = fs.readFileSync(epJsonPath, 'utf8');
         assert.equal(fs.statSync(epJsonPath).mode & 0o777, 0o600, 'endpoints.json 应以 0600 落盘');
-        const diskArr = JSON.parse(onDisk);
-        assert.deepEqual(diskArr.map(e => e.path), ['/file-ep2']);
-        assert.equal(diskArr[0].inboundBearer, FILE_BEARER, '文件内凭据应为继承后的明文值');
-        assert.equal('matchPath' in diskArr[0], false, 'matchPath 传输期字段不得沉淀进文件');
-        assert.equal('bogusField' in diskArr[0], false, '白名单外字段不得沉淀进文件');
+        const diskFile = JSON.parse(onDisk);
+        assert.deepEqual(diskFile.endpoints.map(e => e.path), ['/file-ep2']);
+        assert.deepEqual(diskFile.backendPeaks, {}, '保存应写对象形态（backendPeaks 键随文件落盘）');
+        assert.equal(diskFile.endpoints[0].inboundBearer, FILE_BEARER, '文件内凭据应为继承后的明文值');
+        assert.equal('matchPath' in diskFile.endpoints[0], false, 'matchPath 传输期字段不得沉淀进文件');
+        assert.equal('bogusField' in diskFile.endpoints[0], false, '白名单外字段不得沉淀进文件');
 
         // reload 生效的端到端证明:新 path + 继承凭据可走完整代理链
         const prev = upstreamRecords.length;
@@ -862,7 +863,7 @@ describe('PUT /_admin/api/endpoints 保存全链', () => {
         const before = await epConfig(cookie);
         const fileBefore = fs.readFileSync(epJsonPath, 'utf8');
         const bad = [{ path: '/bad-re', default_backend: 'up', mappings: [{ pattern: '[', target_backend: 'up' }] }];
-        const r = await epPut(cookie, { rev: before.rev, endpoints: bad });
+        const r = await epPut(cookie, { rev: before.rev, endpoints: bad, backendPeaks: {} });
         assert.equal(r.status, 400, '坏正则应 400');
         const body = await r.json();
         assert.match(body.error, /正则编译失败/, '错误应来自 buildConfig 的正则校验');
@@ -878,7 +879,7 @@ describe('PUT /_admin/api/endpoints 保存全链', () => {
         const before = await epConfig(cookie);
         const fileBefore = fs.readFileSync(epJsonPath, 'utf8');
         const dup = [{ path: '/dup', default_backend: 'up' }, { path: '/dup', default_backend: 'up' }];
-        const r = await epPut(cookie, { rev: before.rev, endpoints: dup });
+        const r = await epPut(cookie, { rev: before.rev, endpoints: dup, backendPeaks: {} });
         assert.equal(r.status, 400, '完全重复 path 应 400');
         const body = await r.json();
         assert.match(body.error, /完全重复/);
@@ -983,8 +984,8 @@ describe('PUT /_admin/api/endpoints 保存全链', () => {
         const cookie = await epLogin();
         const before = await epConfig(cookie);
         const [ra, rb] = await Promise.all([
-            epPut(cookie, { rev: before.rev, endpoints: [{ path: '/conc-a', default_backend: 'up' }] }),
-            epPut(cookie, { rev: before.rev, endpoints: [{ path: '/conc-b', default_backend: 'up' }] }),
+            epPut(cookie, { rev: before.rev, endpoints: [{ path: '/conc-a', default_backend: 'up' }], backendPeaks: {} }),
+            epPut(cookie, { rev: before.rev, endpoints: [{ path: '/conc-b', default_backend: 'up' }], backendPeaks: {} }),
         ]);
         const statuses = [ra.status, rb.status].sort();
         assert.deepEqual(statuses, [200, 409], '同 rev 并发应恰好一成一败');
@@ -1008,7 +1009,7 @@ describe('PUT /_admin/api/endpoints 保存全链', () => {
             },
             { path: '/quoted-ep/sub', default_backend: 'up', protocol: 'openai' }, // 前缀重叠 → warnings
         ];
-        const r = await epPut(cookie, { rev: before.rev, endpoints: quoted });
+        const r = await epPut(cookie, { rev: before.rev, endpoints: quoted, backendPeaks: {} });
         assert.equal(r.status, 200);
         const out = await r.json();
         assert.equal(out.ok, true);
@@ -1042,13 +1043,13 @@ describe('PUT /_admin/api/endpoints 保存全链', () => {
         const cookie = await epLogin();
         const before = await epConfig(cookie);
         fs.writeFileSync(epJsonPath, '{bad');
-        const r = await epPut(cookie, { rev: before.rev, endpoints: [{ path: '/healed', default_backend: 'up' }] });
+        const r = await epPut(cookie, { rev: before.rev, endpoints: [{ path: '/healed', default_backend: 'up' }], backendPeaks: {} });
         assert.equal(r.status, 200, '坏文件不应阻碍保存（候选完全来自提交数组,自愈）');
         await r.text();
         const after = await epConfig(cookie);
         assert.ok(after.endpoints.some(ep => ep.path === '/healed'), 'reload 应读回新文件并生效');
         const diskArr = JSON.parse(fs.readFileSync(epJsonPath, 'utf8'));
-        assert.deepEqual(diskArr.map(e => e.path), ['/healed'], '文件应被原子覆盖为合法 JSON');
+        assert.deepEqual(diskArr.endpoints.map(e => e.path), ['/healed'], '文件应被原子覆盖为合法 JSON');
     });
 
     it('PUT: env 文件读取失败 500 且不写盘', { skip: isRoot }, async () => {
@@ -1057,7 +1058,7 @@ describe('PUT /_admin/api/endpoints 保存全链', () => {
         const fileBefore = fs.readFileSync(epJsonPath, 'utf8');
         fs.chmodSync(envExtraPath, 0o000); // 第二 env 文件不可读 → 部分失败
         try {
-            const r = await epPut(cookie, { rev: before.rev, endpoints: [{ path: '/never', default_backend: 'up' }] });
+            const r = await epPut(cookie, { rev: before.rev, endpoints: [{ path: '/never', default_backend: 'up' }], backendPeaks: {} });
             assert.equal(r.status, 500, 'env 层读取失败应 500 拒绝保存');
             const body = await r.json();
             assert.match(body.error, /拒绝保存/);

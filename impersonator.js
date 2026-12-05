@@ -40,10 +40,9 @@ function readEnvFiles() {
     return { parsed, failures };
 }
 
-// 读 ENDPOINTS_FILE 指向的端点文件(裸 JSON 数组)。
+// 读 ENDPOINTS_FILE 指向的端点文件(裸文本,JSON 合法性与形态由 parseEndpointsFileText 校验)。
 // 返回 {content} 成功 / {missing} 文件不存在 / {error} 存在但不可读;
-// 不做 ENOENT 回退——显式配置了文件路径而文件缺失即配置错误(先配键后建文件不再可用);
-// JSON 合法性交由 buildConfig 校验(文件内容直接顶替 ENDPOINTS)。
+// 不做 ENOENT 回退——显式配置了文件路径而文件缺失即配置错误(先配键后建文件不再可用)。
 function readEndpointsFile(file) {
     let content;
     try {
@@ -53,6 +52,18 @@ function readEndpointsFile(file) {
         return { error: `${file}: ${e.message}` };
     }
     return { content };
+}
+
+// env 层 BACKENDS 任一后端含自有 peak 属性 → true(供 ENDPOINTS_FILE 覆盖告警);
+// 解析失败 → false:坏 BACKENDS 稍后由 buildConfig 拒掉,告警助手不越权报错。
+// 只看后端级:端点/映射级 peak 不受 ENDPOINTS_FILE 模式影响(config.js 两模式均解析)。
+function envBackendsHavePeak(mergedEnv) {
+    try {
+        const backends = JSON.parse(mergedEnv.BACKENDS);
+        return Object.values(backends).some(b => b && typeof b === 'object' && Object.hasOwn(b, 'peak'));
+    } catch (e) {
+        return false;
+    }
 }
 
 // 读 env 层并合并(SIGHUP 重载与网页保存共用同一条路径,消除两处平行实现的漂移):
@@ -70,7 +81,8 @@ let endpointsFileAvailable = false;
 
 // 把 ENDPOINTS_FILE 内容套用到合并 env 上(覆盖任何来源的 ENDPOINTS)。
 // ENDPOINTS_FILE 属第一文件敏感键:直接读 merged env(进程 env/第一文件值已并入),不走文件层覆盖。
-// 文件缺失/不可读抛错,由调用方决定语义:启动退出,reload 保旧;env 层同有 ENDPOINTS 时告警被覆盖。
+// 文件缺失/不可读/形态无效/坏 JSON 抛错,由调用方决定语义:启动退出,reload 保旧;
+// env 层同有 ENDPOINTS 时告警被覆盖,env 各后端写了 peak 时告警不再生效(后端级一律以文件为准)。
 function applyEndpointsFile(mergedEnv) {
     endpointsFileAvailable = !!mergedEnv.ENDPOINTS_FILE;
     const file = mergedEnv.ENDPOINTS_FILE;
@@ -81,7 +93,13 @@ function applyEndpointsFile(mergedEnv) {
     const r = readEndpointsFile(file);
     if (r.missing) throw new Error(`ENDPOINTS_FILE 不存在: ${r.missing}`);
     if (r.error) throw new Error(`ENDPOINTS_FILE 读取失败: ${r.error}`);
-    mergedEnv.ENDPOINTS = r.content;
+    // 形态解析(旧数组 → backendPeaks:{}):坏形态与坏 JSON 同语义,在此抛错
+    const parsed = store.parseEndpointsFileText(r.content);
+    if (envBackendsHavePeak(mergedEnv)) {
+        console.warn(`[${new Date().toISOString()}] ENDPOINTS_FILE=${file} 已配置,env 层 BACKENDS[*].peak 不再生效`);
+    }
+    mergedEnv.ENDPOINTS = JSON.stringify(parsed.endpoints);
+    mergedEnv.BACKEND_PEAKS = JSON.stringify(parsed.backendPeaks); // 始终注入:键存在即文件模式(config.js)
 }
 
 let config; // 配置快照;SIGHUP 热重载时整体替换
@@ -353,8 +371,9 @@ async function handleAdminRequest(req, res, pathname, cfg) {
         }
         // PUT /_admin/api/endpoints:端点保存全链(spec §5.3,顺序固定)
         // 401 → 403 sudo(无/过期/未启用文案区分) → 403 ENDPOINTS_FILE 未配 → 409 快速路径
-        // → saveChain 串行段[rev 重查 → env 读取 → merge → dupPath → reshape → buildConfig
-        //   校验副本 → 0600 原子写 → reload → 审计日志]
+        // → 400 endpoints 数组/400 backendPeaks 必填(元素级预校验,不入串行段)
+        // → saveChain 串行段[rev 重查 → env 读取 → merge → dupPath → reshape → 注入 ENDPOINTS/BACKEND_PEAKS
+        //   → buildConfig 校验副本 → 对象形态 0600 原子写 → reload → 审计日志]
         if (pathname === '/_admin/api/endpoints' && req.method === 'PUT') {
             // 鉴权链第二环:sudo。open 模式(无 ADMIN_PASSWORD)下写接口也被 sudo 口令挡住
             if (!cfg.admin.sudoPassword) return adminJson(res, 403, { error: 'sudo 模式未启用' });
@@ -377,6 +396,11 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                 || body.endpoints.some(ep => !ep || typeof ep !== 'object' || Array.isArray(ep))) {
                 return adminJson(res, 400, { error: 'endpoints 必须为端点对象数组' });
             }
+            // backendPeaks 必填(可为空对象):缺席/非对象/数组一律 400——峰值绑定是显式语义,
+            // 不做"缺席默认 {}"的静默降级,防旧客户端在不知情时清空全部高峰绑定
+            if (!body.backendPeaks || typeof body.backendPeaks !== 'object' || Array.isArray(body.backendPeaks)) {
+                return adminJson(res, 400, { error: 'backendPeaks 必填（可为空对象）' });
+            }
 
             let warnings;
             try {
@@ -397,22 +421,26 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                     // 执行无变更窗口:SIGHUP 变更必先推 rev 触发链内 revCheck 409,此处只取值供写盘
                     const epFilePath = mergedEnv.ENDPOINTS_FILE;
 
-                    // 校验链顺序:merge → dupPath → reshape → buildConfig
+                    // 校验链顺序:merge → dupPath → reshape → 注入保留键 → buildConfig
                     const mergedCred = store.mergeCredentials(body.endpoints, cfg.endpoints);
                     if (mergedCred.error) throw { code: 400, error: mergedCred.error };
                     const dup = store.validateNoDupPath(mergedCred.arr);
                     if (dup.error) throw { code: 400, error: dup.error };
-                    mergedEnv.ENDPOINTS = JSON.stringify(store.reshapeWhitelist(mergedCred.arr));
+                    const reshaped = store.reshapeWhitelist(mergedCred.arr);
+                    mergedEnv.ENDPOINTS = JSON.stringify(reshaped);
+                    // BACKEND_PEAKS 是保留键,仅此处合法注入 env 合并结果;随后的 buildConfig 副本校验
+                    // 天然覆盖其引用完整性(未知后端)与各 peak 形状,非法即 400 透传,不写盘
+                    mergedEnv.BACKEND_PEAKS = JSON.stringify(body.backendPeaks);
 
                     // buildConfig 会改写入参(预编译 regex、填默认值):校验跑在现场 JSON.parse 出的
-                    // 副本上,写盘保持 mergedEnv.ENDPOINTS 原文,不受变异污染
+                    // 副本上,写盘保持提交数据原文,不受变异污染
                     try {
                         configMod.buildConfig({ ...mergedEnv });
                     } catch (e) {
                         throw { code: 400, error: e.message };
                     }
 
-                    store.atomicWrite0600(epFilePath, mergedEnv.ENDPOINTS);
+                    store.atomicWrite0600(epFilePath, store.serializeEndpointsFile(reshaped, body.backendPeaks));
                     const revBefore = currentRev();
                     reloadConfig(); // 内部失败保旧配置并 console.error
                     if (currentRev() === revBefore) {

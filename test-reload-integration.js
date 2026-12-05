@@ -633,7 +633,7 @@ describe('ENV_FILE 未设形态热重载', () => {
         assert.equal(cfg.admin.endpointsFileAvailable, true, 'ENV_FILE 未设但 ENDPOINTS_FILE 经进程 env 应判定可用');
         const put = await fetch(`${url5}/_admin/api/endpoints`, {
             method: 'PUT', headers: { ...both.headers, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ rev: cfg.rev, endpoints: [{ path: '/ep-z', default_backend: 'up', protocol: 'openai' }] }),
+            body: JSON.stringify({ rev: cfg.rev, endpoints: [{ path: '/ep-z', default_backend: 'up', protocol: 'openai' }], backendPeaks: {} }),
         });
         const putText = await put.text();
         assert.equal(put.status, 200, `PUT 应 200 而非 reload 失败: ${putText}`);

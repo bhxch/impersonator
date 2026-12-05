@@ -37,9 +37,9 @@ describe('mergeCredentials', () => {
 
 describe('reshapeWhitelist', () => {
     it('白名单整形剥离杂字段与 matchPath', () => {
-        const out = store.reshapeWhitelist([{ path:'/a', matchPath:'/a', evil:'x', mappings:[{pattern:'p', target_backend:'b', extra:1}] }]);
-        assert.deepEqual(Object.keys(out[0]).sort(), ['default_backend','inboundApiKey','inboundBearer','mappings','maxRetryAfter','path','protocol','responseModel','stripPathPrefix']);
-        assert.deepEqual(Object.keys(out[0].mappings[0]), ['pattern','target_backend','target_model']);
+        const out = store.reshapeWhitelist([{ path:'/a', matchPath:'/a', evil:'x', peak:null, mappings:[{pattern:'p', target_backend:'b', extra:1}] }]);
+        assert.deepEqual(Object.keys(out[0]).sort(), ['default_backend','inboundApiKey','inboundBearer','mappings','maxRetryAfter','path','peak','protocol','responseModel','stripPathPrefix']);
+        assert.deepEqual(Object.keys(out[0].mappings[0]), ['pattern','target_backend','target_model','peak']);
     });
 });
 
@@ -63,6 +63,29 @@ describe('atomicWrite0600', () => {
         assert.equal(fs.readFileSync(fp, 'utf8'), 'A=1\nB=2\n');
         assert.equal(fs.statSync(fp).mode & 0o777, 0o600);
         assert.deepEqual(fs.readdirSync(dir), ['endpoints.env']); // 无 tmp 残留
+    });
+});
+
+describe('ENDPOINTS_FILE 对象形态', () => {
+    it('parseEndpointsFileText：旧数组 / 对象 / 坏形态', () => {
+        assert.deepEqual(store.parseEndpointsFileText('[]'), { endpoints: [], backendPeaks: {} });
+        const obj = store.parseEndpointsFileText('{"endpoints":[{"path":"/a"}],"backendPeaks":{"b":{"tz":"UTC"}}}');
+        assert.equal(obj.endpoints[0].path, '/a');
+        assert.deepEqual(obj.backendPeaks.b, { tz: 'UTC' });
+        assert.deepEqual(store.parseEndpointsFileText('{"endpoints":[]}').backendPeaks, {});
+        assert.throws(() => store.parseEndpointsFileText('{}'), /形态无效/);
+        assert.throws(() => store.parseEndpointsFileText('{"backendPeaks":{}}'), /形态无效/);
+        assert.throws(() => store.parseEndpointsFileText('{"endpoints":{},"backendPeaks":{}}'), /形态无效/);
+        assert.throws(() => store.parseEndpointsFileText('{"endpoints":[],"backendPeaks":[]}'), /形态无效/);
+    });
+    it('serializeEndpointsFile 往返', () => {
+        const s = store.serializeEndpointsFile([{ path: '/a', peak: null }], { b: { tz: 'UTC', windows: [] } });
+        assert.deepEqual(store.parseEndpointsFileText(s), { endpoints: [{ path: '/a', peak: null }], backendPeaks: { b: { tz: 'UTC', windows: [] } } });
+    });
+    it('reshapeWhitelist 透传 peak、剥离杂字段（更新既有键序断言含 peak）', () => {
+        const out = store.reshapeWhitelist([{ path: '/a', peak: { tz: 'UTC' }, evil: 1, mappings: [{ pattern: 'p', peak: null, extra: 1 }] }]);
+        assert.deepEqual(Object.keys(out[0]).sort(), ['default_backend','inboundApiKey','inboundBearer','mappings','maxRetryAfter','path','peak','protocol','responseModel','stripPathPrefix']);
+        assert.deepEqual(Object.keys(out[0].mappings[0]).sort(), ['pattern','peak','target_backend','target_model']);
     });
 });
 

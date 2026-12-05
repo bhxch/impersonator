@@ -5,10 +5,11 @@
 const fs = require('fs');
 const crypto = require('crypto');
 
-// 端点白名单字段：落盘唯一形态，其余（含 matchPath 等提交期标记）一律剥离
+// 端点白名单字段：落盘唯一形态，其余（含 matchPath 等提交期标记）一律剥离；
+// peak（端点/映射级高峰窗口）属三层绑定中下两级，随端点与映射透传落盘
 const EP_FIELDS = ['path', 'protocol', 'stripPathPrefix', 'responseModel', 'maxRetryAfter',
-    'default_backend', 'inboundBearer', 'inboundApiKey', 'mappings'];
-const MAP_FIELDS = ['pattern', 'target_backend', 'target_model'];
+    'default_backend', 'inboundBearer', 'inboundApiKey', 'peak', 'mappings'];
+const MAP_FIELDS = ['pattern', 'target_backend', 'target_model', 'peak'];
 
 // 乐观锁失败文案：saveChain 的 409 对象与路由快速路径共用单一出处（防字面漂移）
 const REV_STALE_ERROR = '配置已被其他保存更新，请刷新后重试';
@@ -122,4 +123,36 @@ function saveChain(run, revCheck) {
     return exec;
 }
 
-module.exports = { mergeCredentials, reshapeWhitelist, validateNoDupPath, atomicWrite0600, saveChain, REV_STALE_ERROR };
+/**
+ * ENDPOINTS_FILE 文本解析：对象形态 {endpoints:[...], backendPeaks:{...}}。
+ * 旧数组形态兼容读取（backendPeaks 视为 {}）；对象缺 endpoints 数组 → 抛错；
+ * backendPeaks 缺省宽容为 {}（显式给出时须为普通对象，null/数组等 → 抛错）。
+ * 全部抛错与坏 JSON 同语义（启动退出 / 重载保旧）。
+ */
+function parseEndpointsFileText(text) {
+    let parsed;
+    try {
+        parsed = JSON.parse(text);
+    } catch (e) {
+        throw new Error(`ENDPOINTS_FILE JSON 解析失败: ${e.message}`);
+    }
+    if (Array.isArray(parsed)) return { endpoints: parsed, backendPeaks: {} };
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.endpoints)) {
+        throw new Error('ENDPOINTS_FILE 形态无效: 须为端点数组（旧形态）或 {endpoints:[...], backendPeaks:{...}} 对象');
+    }
+    const bp = parsed.backendPeaks === undefined ? {} : parsed.backendPeaks;
+    if (!bp || typeof bp !== 'object' || Array.isArray(bp)) {
+        throw new Error('ENDPOINTS_FILE 形态无效: backendPeaks 须为 {后端id: peak} 普通对象');
+    }
+    return { endpoints: parsed.endpoints, backendPeaks: bp };
+}
+
+/**
+ * ENDPOINTS_FILE 写盘序列化：对象形态整体落盘（endpoints 数组 + backendPeaks 绑定表），
+ * 由 atomicWrite0600 的调用方取其返回值写入。
+ */
+function serializeEndpointsFile(endpoints, backendPeaks) {
+    return JSON.stringify({ endpoints, backendPeaks }, null, 2);
+}
+
+module.exports = { mergeCredentials, reshapeWhitelist, validateNoDupPath, atomicWrite0600, saveChain, REV_STALE_ERROR, parseEndpointsFileText, serializeEndpointsFile };
