@@ -107,13 +107,13 @@ const sudoKey = (password) =>
     crypto.createHash('sha256').update(`impersonator-sudo:${password}`).digest(); // 密钥域与 sessionKey 隔离，admin token 无法冒充 sudo
 
 /**
- * 签发短期提权会话 JWT（payload: iat/exp/sudo:true），ttlSec 默认 900 秒
+ * 签发短期提权会话 JWT（payload: iat/exp/sudo:true），ttlSec 默认 900 秒。
+ * nowSec 可选：调用方已有取好的秒级时刻时传入，保证 exp 与响应字段同一时钟读数
  */
-function issueSudo(password, ttlSec = 900) {
+function issueSudo(password, ttlSec = 900, nowSec = Math.floor(Date.now() / 1000)) {
     const key = sudoKey(password);
     const header = b64url({ alg: 'HS256', typ: 'JWT' });
-    const now = Math.floor(Date.now() / 1000);
-    const payload = b64url({ iat: now, exp: now + ttlSec, sudo: true });
+    const payload = b64url({ iat: nowSec, exp: nowSec + ttlSec, sudo: true });
     return `${header}.${payload}.${sign(key, `${header}.${payload}`)}`;
 }
 

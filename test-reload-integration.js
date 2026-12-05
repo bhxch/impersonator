@@ -320,19 +320,28 @@ describe('多文件分层与失败语义', () => {
         fs.rmSync(tmp2, { recursive: true, force: true });
     });
 
-    it('只改可写端点文件即生效(含审计日志与 admin 视图)', async () => {
-        writeEndpoints(PLAIN_AND_EXTRA);
-        hup2();
-        await waitFor(() => proxyOk2('/extra/v1/chat/completions'), 5000, '/extra 生效');
-        await proxyOk2('/plain/v1/chat/completions');
-        assert.ok(/端点变更: \+\//.test(stdout2), '应记录端点变更审计日志');
-        // admin 脱敏视图反映新配置
+    it('只改可写端点文件即生效(含审计日志与 admin 视图,lastSeq 连续)', async () => {
+        // reload 前基线:登录并取当前 lastSeq(T9-M2 断言锚点)
         const lr = await fetch(`${multiUrl}/_admin/api/login`, {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ password: 'integ-pass' }),
         });
         assert.equal(lr.status, 200);
         const cookie = lr.headers.get('set-cookie').split(';')[0];
+        const logsBefore = await (await fetch(`${multiUrl}/_admin/api/logs?since=0`, { headers: { Cookie: cookie } })).json();
+
+        writeEndpoints(PLAIN_AND_EXTRA);
+        hup2();
+        await waitFor(() => proxyOk2('/extra/v1/chat/completions'), 5000, '/extra 生效');
+        await proxyOk2('/plain/v1/chat/completions');
+        assert.ok(/端点变更: \+\//.test(stdout2), '应记录端点变更审计日志');
+        // reload 成功后 lastSeq 连续(T9-M2):增量条目 seq 全部大于 reload 前值——
+        // seq 归零则 since 增量恒空,此断言即回归锁
+        const logsAfter = await (await fetch(`${multiUrl}/_admin/api/logs?since=${logsBefore.lastSeq}`, { headers: { Cookie: cookie } })).json();
+        assert.ok(logsAfter.lastSeq > logsBefore.lastSeq, 'reload 后 lastSeq 应增长');
+        assert.ok(logsAfter.entries.length >= 1, 'reload 应产生新日志条目');
+        for (const e of logsAfter.entries) assert.ok(e.seq > logsBefore.lastSeq, 'seq 应连续不归零');
+        // admin 脱敏视图反映新配置
         const cr = await fetch(`${multiUrl}/_admin/api/config`, { headers: { Cookie: cookie } });
         const cfg = await cr.json();
         assert.ok(cfg.endpoints.some(ep => ep.path === '/extra'), 'admin config 视图应含新端点');

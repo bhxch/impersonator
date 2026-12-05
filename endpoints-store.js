@@ -10,6 +10,9 @@ const EP_FIELDS = ['path', 'protocol', 'stripPathPrefix', 'responseModel', 'maxR
     'default_backend', 'inboundBearer', 'inboundApiKey', 'mappings'];
 const MAP_FIELDS = ['pattern', 'target_backend', 'target_model'];
 
+// 乐观锁失败文案：saveChain 的 409 对象与路由快速路径共用单一出处（防字面漂移）
+const REV_STALE_ERROR = '配置已被其他保存更新，请刷新后重试';
+
 // 掩码形态判定：含 *** 或含 '...'（maskToken 分隔符）均视为展示值被原样回传
 function looksMasked(v) {
     return /\*{3,}/.test(v) || v.includes('...');
@@ -111,7 +114,7 @@ let chain = Promise.resolve();
 function saveChain(run, revCheck) {
     const exec = chain.then(() => {
         if (typeof revCheck === 'function' && !revCheck()) {
-            throw { code: 409, error: '配置已被其他保存更新，请刷新后重试' };
+            throw { code: 409, error: REV_STALE_ERROR };
         }
         return run(revCheck);
     });
@@ -119,4 +122,4 @@ function saveChain(run, revCheck) {
     return exec;
 }
 
-module.exports = { mergeCredentials, reshapeWhitelist, validateNoDupPath, atomicWrite0600, saveChain };
+module.exports = { mergeCredentials, reshapeWhitelist, validateNoDupPath, atomicWrite0600, saveChain, REV_STALE_ERROR };

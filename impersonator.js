@@ -18,8 +18,6 @@ const configMod = require('./config');
 const ADMIN_COOKIE = 'admin_session';
 const SUDO_COOKIE = 'admin_sudo';
 const MAX_BODY_SIZE = 100 * 1024 * 1024; // 100MB:全量缓冲+JSON.parse 内存峰值同步升高,属有意取舍
-// 乐观锁失败文案(与 endpoints-store.saveChain 抛出的 409 对象共用语义;快速路径直接回这个)
-const REV_STALE_ERROR = '配置已被其他保存更新，请刷新后重试';
 
 // 配置代数(rev):启动秒级时间戳 + 成功重载计数;reload 失败保旧配置时代数不变,
 // 管理接口以 currentRev() 做乐观并发校验(陈旧 rev 的写入会被拒绝)
@@ -320,13 +318,14 @@ async function handleAdminRequest(req, res, pathname, cfg) {
         if (pathname === '/_admin/api/sudo' && req.method === 'POST') {
             if (!cfg.admin.sudoPassword) return adminJson(res, 403, { error: 'sudo 模式未启用' });
             if (!(await verifyPasswordGate(req, res, cfg.admin.sudoPassword))) return;
-            const token = admin.issueSudo(cfg.admin.sudoPassword, 900);
+            const nowSec = Math.floor(Date.now() / 1000); // JWT exp 与响应 expiresAt 同一时刻,杜绝双取时钟 1s 偏差
+            const token = admin.issueSudo(cfg.admin.sudoPassword, 900, nowSec);
             res.writeHead(200, {
                 'Content-Type': 'application/json',
                 'Cache-Control': 'no-store',
                 'Set-Cookie': `${SUDO_COOKIE}=${token}; HttpOnly; Path=/_admin; SameSite=Lax; Max-Age=900${cfg.admin.cookieSecure ? '; Secure' : ''}`,
             });
-            res.end(JSON.stringify({ ok: true, expiresAt: Math.floor(Date.now() / 1000) + 900 }));
+            res.end(JSON.stringify({ ok: true, expiresAt: nowSec + 900 }));
             return;
         }
 
@@ -370,7 +369,7 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
             // 乐观锁快速路径:rev 缺失或不符不入串行段直接 409(串行段内 revCheck 还会二次重查)
             if (typeof body.rev !== 'string' || body.rev !== currentRev()) {
-                return adminJson(res, 409, { error: REV_STALE_ERROR, rev: currentRev() });
+                return adminJson(res, 409, { error: store.REV_STALE_ERROR, rev: currentRev() });
             }
             // 元素级预校验（saveChain 之前）：null/原始值/数组等非端点对象元素会让
             // mergeCredentials/reshapeWhitelist 抛 TypeError 落进外层 catch 变 500
@@ -394,8 +393,9 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                     if (!parsed.length && process.env.ENV_FILE) {
                         throw { code: 500, error: 'ENV_FILE 均不可读，已拒绝保存（避免写盘后 reload 中止）' };
                     }
-                    const epFilePath = mergedEnv.ENDPOINTS_FILE; // 与 applyEndpointsFile 同源
-                    if (!epFilePath) throw { code: 403, error: '需先在 env 配置 ENDPOINTS_FILE' };
+                    // epFilePath 由模块级 endpointsFileAvailable 守卫(链外 403 已拒)。串行段同步
+                    // 执行无变更窗口:SIGHUP 变更必先推 rev 触发链内 revCheck 409,此处只取值供写盘
+                    const epFilePath = mergedEnv.ENDPOINTS_FILE;
 
                     // 校验链顺序:merge → dupPath → reshape → buildConfig
                     const mergedCred = store.mergeCredentials(body.endpoints, cfg.endpoints);
@@ -575,6 +575,9 @@ function attachTee(src, maxBody) {
     tee.on('end', settle);
     tee.on('error', settle);
     src.once('close', settle);
+    // 备忘（有意行为差异）：tee 给 src 挂 error 监听后，上游/客户端中途 error 不再是
+    // 未处理事件崩溃，而是静默结算旁路收集。主链路错误语义不变（proxyReq 'error'/
+    // 管道各自处理），此处仅旁路兜底，绝不悬挂收集
     src.once('error', settle);
     src.once('aborted', settle);
     src.pipe(tee);
@@ -607,6 +610,7 @@ const server = http.createServer(async (req, res) => {
         proxyRes: null,
         reqTee: null,
         resP: null, // 响应侧 tee 回填 promise（缓冲出口同步回填，保持 null）
+        resBuffering: false, // 缓冲出口收集进行中（客户端中途断连时兜底组装据此标 truncated）
         requestBody: '', requestBodyTruncated: false,
         responseBody: '', responseBodyTruncated: false,
     } : null;
@@ -787,51 +791,56 @@ const server = http.createServer(async (req, res) => {
         if (aeKey) delete outboundHeaders[aeKey];
     }
 
-    // [F-1] 抓包记录组装（仅 capturing 时定义）：响应侧出口或 proxyReq error 触发，幂等。
-    // 等请求侧旁路结算后组装三元组/截断标记，交 ingest（落盘队列）+ pushMem（内存环形缓冲）；
-    // 任何组装异常仅 warn 丢弃本条，绝不影响代理
-    const finalizeCapture = async (extra = {}) => {
-        if (!capCtx || capCtx.finished) return;
-        capCtx.finished = true;
-        try {
-            if (capCtx.reqTee) {
-                const buf = await capCtx.reqTee.done;
-                capCtx.requestBody = buf.toString('utf8');
-                capCtx.requestBodyTruncated = capCtx.reqTee.state.truncated;
-            }
-            if (capCtx.resP) await capCtx.resP; // 响应侧 tee 回填完成（缓冲出口为同步回填，无 resP）
-            const record = {
-                v: 1,
-                t: new Date(capCtx.t0).toISOString(),
-                id: capCtx.id,
-                method: req.method,
-                path: pathname,
-                endpoint: endpoint.path,
-                backend: targetBackendId,
-                modelRequested: requestedModel || null,
-                modelFinal: (bodyJson && typeof bodyJson.model === 'string' && bodyJson.model) || detectedModel || null,
-                status: extra.status !== undefined ? extra.status : (capCtx.proxyRes ? capCtx.proxyRes.statusCode : 0),
-                protocolConverted: needsConversion,
-                stream: capCtx.stream,
-                durationMs: Date.now() - capCtx.t0,
-                requestHeaders: capture.maskHeaders(req.rawHeaders),
-                upstreamRequestHeaders: capture.maskHeaders(flattenHeaders(outboundHeaders)),
-                responseHeaders: capCtx.proxyRes ? capture.maskHeaders(capCtx.proxyRes.rawHeaders) : [],
-                requestBodyTruncated: capCtx.requestBodyTruncated,
-                responseBodyTruncated: capCtx.responseBodyTruncated,
-                requestBody: capCtx.requestBody,
-                responseBody: capCtx.responseBody,
-            };
-            if (needsConversion && bodyData !== null) record.upstreamRequestBody = bodyData; // 仅转换时有
-            if (extra.error) record.error = extra.error; // proxyReq error → status:0 + error
-            capture.ingest(capState, cfg, record);
-            capture.pushMem(capState, record);
-        } catch (e) {
-            console.warn(`[${new Date().toISOString()}] 抓包: 记录组装异常(${e.message})，丢弃本条`);
-        }
-    };
-    // 兜底：响应 close（含客户端提前断开）时强制结算请求侧旁路并组装，保证记录不悬挂
+    // [F-1] 抓包记录组装（仅 capturing 时定义，off 请求零闭包分配）：响应侧出口或
+    // proxyReq error 触发，幂等。等请求侧旁路结算后组装三元组/截断标记，交 ingest
+    // （落盘队列）+ pushMem（内存环形缓冲）；任何组装异常仅 warn 丢弃本条，绝不影响代理
+    let finalizeCapture = null;
     if (capCtx) {
+        finalizeCapture = async (extra = {}) => {
+            if (capCtx.finished) return;
+            capCtx.finished = true;
+            try {
+                if (capCtx.reqTee) {
+                    const buf = await capCtx.reqTee.done;
+                    capCtx.requestBody = buf.toString('utf8');
+                    capCtx.requestBodyTruncated = capCtx.reqTee.state.truncated;
+                }
+                if (capCtx.resP) await capCtx.resP; // 响应侧 tee 回填完成（缓冲出口为同步回填，无 resP）
+                // 兜底组装先于缓冲出口 'end'（客户端中途断连）时收集未完成，空体+truncated=false
+                // 自相矛盾——统一标 truncated 表达"记录侧不完整"（tee 出口由 settle 的
+                // total>maxBody 语义覆盖，不受此影响）
+                if (capCtx.resBuffering) capCtx.responseBodyTruncated = true;
+                const record = {
+                    v: 1,
+                    t: new Date(capCtx.t0).toISOString(),
+                    id: capCtx.id,
+                    method: req.method,
+                    path: pathname,
+                    endpoint: endpoint.path,
+                    backend: targetBackendId,
+                    modelRequested: requestedModel || null,
+                    modelFinal: (bodyJson && typeof bodyJson.model === 'string' && bodyJson.model) || detectedModel || null,
+                    status: extra.status !== undefined ? extra.status : (capCtx.proxyRes ? capCtx.proxyRes.statusCode : 0),
+                    protocolConverted: needsConversion,
+                    stream: capCtx.stream,
+                    durationMs: Date.now() - capCtx.t0,
+                    requestHeaders: capture.maskHeaders(req.rawHeaders),
+                    upstreamRequestHeaders: capture.maskHeaders(flattenHeaders(outboundHeaders)),
+                    responseHeaders: capCtx.proxyRes ? capture.maskHeaders(capCtx.proxyRes.rawHeaders) : [],
+                    requestBodyTruncated: capCtx.requestBodyTruncated,
+                    responseBodyTruncated: capCtx.responseBodyTruncated,
+                    requestBody: capCtx.requestBody,
+                    responseBody: capCtx.responseBody,
+                };
+                if (needsConversion && bodyData !== null) record.upstreamRequestBody = bodyData; // 仅转换时有
+                if (extra.error) record.error = extra.error; // proxyReq error → status:0 + error
+                capture.ingest(capState, cfg, record);
+                capture.pushMem(capState, record);
+            } catch (e) {
+                console.warn(`[${new Date().toISOString()}] 抓包: 记录组装异常(${e.message})，丢弃本条`);
+            }
+        };
+        // 兜底：响应 close（含客户端提前断开）时强制结算请求侧旁路并组装，保证记录不悬挂
         res.once('close', () => {
             if (capCtx.reqTee) capCtx.reqTee.finish();
             finalizeCapture();
@@ -888,11 +897,10 @@ const server = http.createServer(async (req, res) => {
             if (cfg.log.rateLimit) console.warn(`${logPrefix} 限流/过载: 后端返回 ${proxyRes.statusCode}, Retry-After: ${retryInfo}, 模型: ${detectedModel || 'unknown'}, 入口: ${endpoint.path}, 后端: ${targetBackendId}${isPassthrough ? `, Token: ${tokenInfo}` : ''}`);
         }
 
-        // 响应侧旁路收集（仅 capturing 时生效）：tee 出口挂 capped tee（同请求侧 drain 规则）；
-        // 改写/转换 JSON 出口复用现有 chunks 缓冲，不再加 tee（少一次 copy）。
-        // 收集结算即回填 responseBody 并组装记录（幂等由 finalizeCapture 保证）
-        const wireResTee = (stream) => {
-            if (!capCtx) return;
+        // 响应侧旁路收集（仅 capturing 时非 null，off 请求零闭包分配）：tee 出口挂 capped
+        // tee（同请求侧 drain 规则）；改写/转换 JSON 出口复用现有 chunks 缓冲，不再加 tee
+        // （少一次 copy）。收集结算即回填 responseBody 并组装记录（幂等由 finalizeCapture 保证）
+        const wireResTee = capCtx ? (stream) => {
             capCtx.stream = stream;
             const tee = attachTee(proxyRes, cfg.capture.maxBody);
             // 回填经 resP 暴露给 finalizeCapture：兜底路径若先触发组装，
@@ -902,16 +910,16 @@ const server = http.createServer(async (req, res) => {
                 capCtx.responseBodyTruncated = tee.state.truncated;
                 finalizeCapture(); // tee 结算即组装（幂等）；兜底 res close 为候补触发
             });
-        };
-        const captureBufferedBody = (buf) => {
-            if (!capCtx) return;
+        } : null;
+        const captureBufferedBody = capCtx ? (buf) => {
+            capCtx.resBuffering = false; // 'end' 兜底落地:收集已完成
             capCtx.stream = false;
             capCtx.responseBodyTruncated = cfg.capture.maxBody > 0 && buf.length > cfg.capture.maxBody;
             capCtx.responseBody = (capCtx.responseBodyTruncated
                 ? buf.subarray(0, cfg.capture.maxBody)
                 : buf).toString('utf8');
             finalizeCapture();
-        };
+        } : null;
 
         if (!needsConversion) {
             if (rewriteModel) {
@@ -921,12 +929,13 @@ const server = http.createServer(async (req, res) => {
                     delete responseHeaders['content-length'];
                     res.writeHead(proxyRes.statusCode, responseHeaders);
                     proxyRes.pipe(converter.createModelRewriteStream(requestedModel)).pipe(res);
-                    wireResTee(true);
+                    if (wireResTee) wireResTee(true);
                     return;
                 }
                 // 非流式 JSON：缓冲后改写顶层 model 字段
                 if (contentType.includes('application/json')) {
                     const rawChunks = [];
+                    if (capCtx) capCtx.resBuffering = true; // 缓冲出口开始收集
                     proxyRes.on('data', chunk => rawChunks.push(chunk));
                     proxyRes.on('end', () => {
                         const rawBody = Buffer.concat(rawChunks);
@@ -943,14 +952,14 @@ const server = http.createServer(async (req, res) => {
                         responseHeaders['content-length'] = out.length;
                         res.writeHead(proxyRes.statusCode, responseHeaders);
                         res.end(out);
-                        captureBufferedBody(rawBody); // 抓原始上游响应体，非改写产物
+                        if (captureBufferedBody) captureBufferedBody(rawBody); // 抓原始上游响应体，非改写产物
                     });
                     return;
                 }
             }
             res.writeHead(proxyRes.statusCode, responseHeaders);
             proxyRes.pipe(res);
-            if (capCtx) wireResTee((proxyRes.headers['content-type'] || '').includes('text/event-stream'));
+            if (wireResTee) wireResTee((proxyRes.headers['content-type'] || '').includes('text/event-stream'));
             return;
         }
 
@@ -971,9 +980,10 @@ const server = http.createServer(async (req, res) => {
                 anthropicInputTokens
             );
             proxyRes.pipe(transformer).pipe(res);
-            wireResTee(true);
+            if (wireResTee) wireResTee(true);
         } else {
             const chunks = [];
+            if (capCtx) capCtx.resBuffering = true; // 缓冲出口开始收集
             proxyRes.on('data', chunk => chunks.push(chunk));
             proxyRes.on('end', () => {
                 const rawBuf = Buffer.concat(chunks);
@@ -999,28 +1009,39 @@ const server = http.createServer(async (req, res) => {
                     res.writeHead(proxyRes.statusCode, responseHeaders);
                     res.end(rawBody);
                 }
-                captureBufferedBody(rawBuf); // 抓原始上游响应体，非转换产物
+                if (captureBufferedBody) captureBufferedBody(rawBuf); // 抓原始上游响应体，非转换产物
             });
         }
     });
 
-    proxyReq.on('error', (e) => {
-        console.error(`${logPrefix} 代理层异常: ${e.message}`);
-        if (capCtx) {
+    // 上游连接错误：capturing 时先结算请求侧旁路再组装记录（status:0 + error），均回 502
+    if (capCtx) {
+        proxyReq.on('error', (e) => {
+            console.error(`${logPrefix} 代理层异常: ${e.message}`);
             if (capCtx.reqTee) capCtx.reqTee.finish(); // 请求侧旁路立即结算（已收内容如实入记录）
             finalizeCapture({ status: 0, error: e.message });
-        }
-        if (!res.headersSent) {
-            res.writeHead(502, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: "Proxy upstream error" }));
-        }
-    });
+            if (!res.headersSent) {
+                res.writeHead(502, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: "Proxy upstream error" }));
+            }
+        });
+    } else {
+        proxyReq.on('error', (e) => {
+            console.error(`${logPrefix} 代理层异常: ${e.message}`);
+            if (!res.headersSent) {
+                res.writeHead(502, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: "Proxy upstream error" }));
+            }
+        });
+    }
 
     if (bodyData !== null) {
         proxyReq.write(bodyData);
         proxyReq.end();
-    } else if (capCtx) {
-        // 非 JSON/GET 的 pipe 路径：capturing 时加 capped tee（PassThrough 分流，收满 drain 丢弃）
+    } else if (capCtx && !capCtx.requestBody) {
+        // 非 JSON/GET 的 pipe 路径：capturing 且请求体未经 readBody 缓冲时加 capped tee
+        // （PassThrough 分流，收满 drain 丢弃）。JSON 请求体（含 'null' 字面量→bodyData=null）
+        // 已被 readBody 消费且原文在 requestBody，再挂 tee 只会拿空缓冲覆盖回填
         capCtx.reqTee = attachTee(req, cfg.capture.maxBody);
         req.pipe(proxyReq);
     } else {

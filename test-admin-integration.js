@@ -21,18 +21,36 @@ const BACKEND_API_KEY = 'sk-integ-secret-9876';
 const INBOUND_BEARER = 'inbound-bearer-integ-1234567890';
 
 // --- echo 上游：记录收到的请求，返回最小合法 OpenAI 响应（协议转换响应路径可正常解析）；
-// /sse 结尾路径走 SSE 分支（供抓包/流式场景：单事件 ~530B，3 事件 ~1.6KB，
-// 远超抓包测试实例的 CAPTURE_MAX_BODY=1024，触发响应侧截断）---
+// /sse 结尾路径走 SSE 分支（OpenAI 风格 chunk 流，供直连 SSE 与 anthropic→openai 转换 SSE
+// 场景：首 chunk 带大 pad，总载荷 >1KB，超抓包测试实例的 CAPTURE_MAX_BODY=1024 触发截断；
+// 不发 [DONE]，转换层由 flush 兜底收尾）；/hang 路径先回半截 body 后挂起（客户端中途断连
+// → 缓冲出口收集未完成场景），2s 后销毁收尾---
 const upstreamRecords = [];
 const echoServer = http.createServer((req, res) => {
     if (req.url.endsWith('/sse')) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        const chunks = [
+            { id: 'chatcmpl-sse', object: 'chat.completion.chunk', created: 1, model: 'echo', pad: 'x'.repeat(600),
+                choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] },
+            { id: 'chatcmpl-sse', object: 'chat.completion.chunk', created: 1, model: 'echo',
+                choices: [{ index: 0, delta: { content: 'hello' }, finish_reason: null }] },
+            { id: 'chatcmpl-sse', object: 'chat.completion.chunk', created: 1, model: 'echo',
+                choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+                usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 } },
+        ];
         let i = 0;
         const timer = setInterval(() => {
+            res.write(`data: ${JSON.stringify(chunks[i])}\n\n`);
             i++;
-            res.write(`data: ${JSON.stringify({ n: i, pad: 'x'.repeat(500) })}\n\n`);
-            if (i >= 3) { clearInterval(timer); res.end(); }
+            if (i >= chunks.length) { clearInterval(timer); res.end(); }
         }, 120);
+        return;
+    }
+    if (req.url.endsWith('/hang')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.write('{"partial":');
+        const t = setTimeout(() => res.destroy(), 2000);
+        res.on('close', () => clearTimeout(t));
         return;
     }
     const chunks = [];
@@ -1055,13 +1073,13 @@ describe('PUT /_admin/api/endpoints 保存全链', () => {
 describe('抓包路由与热路径', () => {
     const tmpCap = fs.mkdtempSync(path.join(os.tmpdir(), 'imp-cap-'));
     const capDir = path.join(tmpCap, 'impersonator'); // 尾段恰为 impersonator → 专属目录, 落盘路径可预期
-    const capToday = captureMod.dayStr();
     let capChild = null;
     let capUrl = '';
     let capAdmin = '';
     let capSudo = '';
 
-    const capFile = (seq) => path.join(capDir, `capture-${capToday}-${String(seq).padStart(3, '0')}.zst`);
+    // 日期段用例内动态取(capToday 顶部一次性取值会在午夜翻日用例中写读不一致)
+    const capFile = (seq) => path.join(capDir, `capture-${captureMod.dayStr()}-${String(seq).padStart(3, '0')}.zst`);
 
     const readZst = (p) => new Promise((resolve, reject) => {
         const chunks = [];
@@ -1289,6 +1307,71 @@ describe('抓包路由与热路径', () => {
         await (await fetch(`${capUrl}/plain/sse`)).text();
         await new Promise(r => setTimeout(r, 600)); // 给假想"仍在落盘"的实现留暴露时间
         assert.equal(fs.statSync(file).size, sizeBefore, '停止后文件字节数不得增长');
+    });
+
+    it('(d) 转换 SSE 出口: 抓 upstreamRequestBody(转换后)+responseBody(上游原始 SSE), 客户端收 anthropic 事件', async () => {
+        // 重开窗口(上一用例已停止):001 已在盘,新窗口滚动到 002
+        const rOn = await capPost('/_admin/api/capture', { durationMin: 1 }, `${capAdmin}; ${capSudo}`);
+        assert.equal(rOn.status, 200);
+        await (await fetch(`${capUrl}/_admin/api/capture/stream`, { headers: { Cookie: capAdmin } })).json(); // 惰性窗口
+
+        // anthropic 端点 + stream:true + messages 数组 → 转换 SSE 路径(上游 echo /sse)
+        const r = await fetch(`${capUrl}/glm/sse`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${INBOUND_BEARER}` },
+            body: JSON.stringify({ model: 'm1', stream: true, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] }),
+        });
+        assert.equal(r.status, 200);
+        assert.ok((r.headers.get('content-type') || '').includes('text/event-stream'), '转换 SSE 出口应为 text/event-stream');
+        const clientText = await r.text();
+        assert.ok(clientText.includes('event: message_start'), '客户端应收到 anthropic message_start');
+        assert.ok(clientText.includes('text_delta') && clientText.includes('hello'), '客户端应收到 content 增量');
+        assert.ok(clientText.includes('event: message_stop'), '客户端应收到 message_stop');
+        assert.ok(!clientText.includes('chat.completion.chunk'), '客户端不得收到 OpenAI 原始 chunk');
+
+        const rOff = await capPost('/_admin/api/capture', { enabled: false }, `${capAdmin}; ${capSudo}`);
+        assert.equal(rOff.status, 200);
+        const file = capFile(2);
+        await untilStable(file);
+        const recs = (await readZst(file)).split('\n').filter(Boolean).map(l => JSON.parse(l));
+        const rec = recs.find(x => x.path === '/glm/sse');
+        assert.ok(rec, '应存在 /glm/sse 转换 SSE 记录');
+        assert.equal(rec.protocolConverted, true);
+        assert.equal(rec.stream, true);
+        assert.ok(rec.requestBody.includes('"stream":true'), 'requestBody 应为收到的原始 anthropic 报文');
+        assert.ok(rec.upstreamRequestBody.includes('"stream_options"'), 'upstreamRequestBody 应为转换后的 OpenAI 报文');
+        assert.ok(rec.responseBody.includes('chat.completion.chunk'), 'responseBody 应为上游原始 OpenAI SSE(非转换产物)');
+        assert.equal(rec.responseBodyTruncated, true, '原始 SSE 载荷 >1KB 应标截断');
+    });
+
+    it('缓冲出口客户端中途断连: 兜底组装标 responseBodyTruncated(空体与 truncated=false 不再并存)', async () => {
+        const rOn = await capPost('/_admin/api/capture', { durationMin: 1 }, `${capAdmin}; ${capSudo}`);
+        assert.equal(rOn.status, 200);
+        await (await fetch(`${capUrl}/_admin/api/capture/stream`, { headers: { Cookie: capAdmin } })).json();
+
+        // /glm/hang:上游挂起响应;转换 JSON 缓冲出口在缓冲期不发响应头,客户端在途即中止 →
+        // 兜底 res close 组装(不能等响应头:缓冲出口在 'end' 前不给客户端任何字节)
+        const ac = new AbortController();
+        const p = fetch(`${capUrl}/glm/hang`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${INBOUND_BEARER}` },
+            body: JSON.stringify({ model: 'hang-probe', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] }),
+            signal: ac.signal,
+        });
+        await new Promise(r => setTimeout(r, 150)); // 请求已达上游且挂起(响应头仍在代理缓冲中)
+        ac.abort();
+        await p.catch(() => {}); // 在途中止 → fetch 拒绝属预期
+        await new Promise(r => setTimeout(r, 300)); // 给兜底组装留时间
+
+        const rOff = await capPost('/_admin/api/capture', { enabled: false }, `${capAdmin}; ${capSudo}`);
+        assert.equal(rOff.status, 200);
+        const file = capFile(3);
+        await untilStable(file);
+        const recs = (await readZst(file)).split('\n').filter(Boolean).map(l => JSON.parse(l));
+        const rec = recs.find(x => String(x.requestBody).includes('hang-probe'));
+        assert.ok(rec, '应存在断连请求的抓包记录');
+        assert.equal(rec.responseBodyTruncated, true, '缓冲出口未完成收集应标 truncated');
+        assert.equal(rec.responseBody, '', '未完成的缓冲收集不得有半截内容');
     });
 
     it('stream 仅元数据; detail(sudo) 完整记录; 续期重置截止时刻', async () => {
