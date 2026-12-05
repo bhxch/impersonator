@@ -36,6 +36,26 @@ Set `SUDO_PASSWORD` (separate from the view-only `ADMIN_PASSWORD`; use different
 
 **Prefer using `ENDPOINTS_FILE` together with `ENV_FILE`**: hot reload works in both setups — when `ENDPOINTS_FILE` is configured through systemd `Environment=` (process env) while `ENV_FILE` is unset, both SIGHUP and web saves re-read config normally; the combined setup remains recommended so all config stays under the multi-file split (root-trusted first file + writable endpoint file). Note that when `ENV_FILE` is set but every file in its list is unreadable, reload still degrades (only the admin page is refreshed, config is not re-read — nginx-style, guarding against partially broken file layers).
 
+### Peak-hours rejection
+
+The peak-hours feature makes the gateway locally short-circuit requests with 429 (without forwarding upstream) inside configured time windows — for standing down during peak / rate-limited hours of metered upstreams. Bindings exist at three levels; any level inside a window blocks (evaluated fine-to-coarse: mapping → endpoint → backend):
+
+- **Backend**: `BACKENDS[id].peak` (env config) or the `backendPeaks` section of `ENDPOINTS_FILE` (file config) — consuming requests to that backend are rejected inside the window
+- **Endpoint**: `endpoint.peak` — consuming requests through that entry are rejected inside the window
+- **Mapping**: `mapping.peak` — only requests hitting that mapping are rejected
+
+Config shape `{ "tz": "Asia/Shanghai", "windows": [{ "start": "08:30", "end": "00:30" }] }`: `tz` is optional (server-local time zone by default); `HH:MM` is strictly two-digit 24-hour (`8:30` / `24:00` rejected); 1..16 windows, pairwise non-overlapping (adjacent edges allowed); `start` must differ from `end`, and `start > end` means a window crossing midnight. Around-the-clock blocking is expressed as two windows: `00:00–12:00` + `12:00–00:00`.
+
+The gate only applies to non-idempotent methods: list-style requests such as `GET /v1/models` pass as usual, while `POST` consumption requests are still blocked (including models given in the path). The 429 response carries `Retry-After` (seconds to the end of the current window) and `{"error":"Rate limited: peak hours"}`.
+
+**Exemptions (sudo escalation required)**: the admin console's "Peak hours" panel operates per binding — "exempt once" (until the end of the current window occurrence, or the next one when outside a window), "exempt until…" a given instant (crossing multiple windows), and "revoke"; the corresponding APIs are `POST /_admin/api/peak/exempt` (`{"level","key","mode":"once"}` or `{"mode":"until","until":<epoch ms>}`) and `POST /_admin/api/peak/revoke`. Exemptions are purely in-memory: never written back to config, preserved across SIGHUP reloads, and **lost on process restart**; every operation is audit-logged (the "audit" filter in the admin log view and journald).
+
+Other admin entries: the "Peak" button in the backends table and the peak fields in the endpoint/mapping editors handle configuration; Playground results include the peak verdict (a three-level simulation of a POST at the current instant). When a backend peak configured via env is overridden by `ENDPOINTS_FILE`, the panel shows it as an "ineffective" entry with operations disabled (billing-safe default: overridden means not enforced, with a warning log) — maintain backend peaks in the file's `backendPeaks` section in that case.
+
+Note: `BACKEND_PEAKS` is a reserved key, injected only by the service when loading `ENDPOINTS_FILE`; hand-writing it in any env file or the process environment is a configuration error (reload rejected / startup exits).
+
+⚠️ After upgrading, refresh the admin page before editing: a tab opened before the upgrade has no peak fields in memory, and saving from it silently drops endpoint/mapping peak config (the rev optimistic lock only guards against "someone else changed the config", not this missing-field case).
+
 ### Logs
 
 The admin console provides two live stream views:
@@ -65,11 +85,13 @@ For concrete endpoint and mapping configuration, see `impersonator.env.example`.
 
 ### Config hot reload
 
-After editing config, run `systemctl reload impersonator` (sends SIGHUP): the new config applies to subsequent requests while in-flight streaming requests are untouched; invalid config keeps the old one and logs the error, leaving the service unaffected. See the header of `impersonator.env.example` for what is reloadable.
+After editing config, run `systemctl reload impersonator` (sends SIGHUP): the new config applies to subsequent requests while in-flight streaming requests are untouched; invalid config keeps the old one and logs the error, leaving the service unaffected. See the header of `impersonator.env.example` for what is reloadable. Peak config (`BACKENDS[*].peak`, endpoint/mapping `peak` inside `ENDPOINTS`, and `ENDPOINTS_FILE`'s `endpoints` + `backendPeaks`) hot-reloads together with the key that carries it; the exemption table is in-memory state, preserved across reloads and cleared on restart.
 
 One-time enablement: update `impersonator.service` (adds `Environment=ENV_FILE=...` and `ExecReload=/bin/kill -HUP $MAINPID`) → `systemctl daemon-reload` → `systemctl restart impersonator` once; from then on, config changes no longer need a restart.
 
 ⚠️ The pre-upgrade process has no SIGHUP handler — a bare `kill -HUP` will terminate it via the default signal disposition. Do not send HUP manually before the upgrade is deployed.
+
+⚠️ After upgrading to a version with peak-hours rejection, refresh the admin page before editing endpoints/mappings: a tab opened before the upgrade has no peak fields in memory, and saving from it silently drops that config (see "Peak-hours rejection").
 
 ### Multi-file split & permissions
 
@@ -89,6 +111,7 @@ Note: with `User=` set in the unit, the service user needs read access to **ever
 |---|---|
 | `impersonator.js` | Proxy main program (includes `/_admin` admin routes and capture wiring) |
 | `converter.js` | Anthropic↔OpenAI protocol conversion module |
+| `peak.js` | Peak-hours pure-function core (config validation/parsing / time-zone wall clock / window math / binding keys & gate hit) |
 | `admin.js` | Admin page pure-function module (token masking / JWT sessions / sudo sessions / mapping resolution) |
 | `admin.html` | Admin console page (config inspection / endpoint editing / logs / request stream; runtime-required, deploy with the main program) |
 | `config.js` | Config parsing & snapshot building (env file parsing / first-file-wins merge / validation) |
@@ -98,6 +121,8 @@ Note: with `User=` set in the unit, the service user needs read access to **ever
 | `impersonator.env.example` | Configuration example (annotated) |
 | `impersonator.service` | systemd service unit file |
 | `test-converter.js` | Protocol conversion unit tests |
+| `test-peak.js` | Peak module unit tests (validation / window math / gate hit) |
+| `test-peak-integration.js` | Peak gate & exemption route integration tests (spawns the real service) |
 | `test-admin.js` | Admin module unit tests (incl. admin.html static checks) |
 | `test-admin-integration.js` | Admin page integration tests (spawns the real service) |
 | `test-reload.js` | Config module unit tests |

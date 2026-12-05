@@ -37,6 +37,26 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 
 **`ENDPOINTS_FILE` 建议与 `ENV_FILE` 同用**：两种配置形态均支持热重载——`ENDPOINTS_FILE` 经 systemd `Environment=`（进程 env）配置而 `ENV_FILE` 未设时，SIGHUP 与网页保存同样正常重读配置；仍推荐同用，把全部配置统一纳入文件分层（第一文件敏感 key + 可写端点文件）管理。注意 `ENV_FILE` 有值但列表内文件全部不可读时，重载维持降级（仅刷新管理页面，不重读配置，对齐 nginx 防部分残缺语义）。
 
+### 高峰时段拒答
+
+高峰时段（peak）让网关在配置的时间窗口内对请求本地短路 429（不转发上游），用于在计费上游的高峰/限频时段主动停手。绑定三层，任一层在窗即拦（细到粗评估：映射 → 端点 → 后端）：
+
+- **后端**：`BACKENDS[id].peak`（env 配置）或 `ENDPOINTS_FILE` 的 `backendPeaks` 区段（文件配置）——该后端的消费请求在窗内拒答
+- **端点**：`endpoint.peak`——该入口的消费请求在窗内拒答
+- **映射**：`mapping.peak`——仅命中该映射的请求在窗内拒答
+
+配置形态 `{ "tz": "Asia/Shanghai", "windows": [{ "start": "08:30", "end": "00:30" }] }`：`tz` 可选（缺省服务器本地时区）；`HH:MM` 严格两位 24 小时制（拒 `8:30` / `24:00`）；窗口 1..16 个、两两不重叠（相邻不算）；`start` 不得等于 `end`，`start > end` 即跨午夜窗。全天拒答用双窗表达：`00:00–12:00` + `12:00–00:00`。
+
+闸门只拦非幂等方法：`GET /v1/models` 等列表类请求照常放行，`POST` 消费请求照拦（模型名写在路径里的也拦）。429 响应带 `Retry-After`（距当前窗结束的秒数）与 `{"error":"Rate limited: peak hours"}`。
+
+**赦免（需 sudo 提权）**：管理页「高峰时段」面板对单个绑定提供「赦免一次」（在窗内赦免至当前窗次结束，窗外则下一窗次）、「赦免至…」指定时刻（跨窗次放行）与「撤销」；对应 API：`POST /_admin/api/peak/exempt`（`{"level","key","mode":"once"}` 或 `{"mode":"until","until":<epoch 毫秒>}`）与 `POST /_admin/api/peak/revoke`。赦免是纯内存态：不回写配置，SIGHUP 重载保留，**进程重启即失效**；每次操作留审计日志（管理页日志视图「审计」类与 journald）。
+
+管理页其余入口：后端表格「高峰」按钮与端点/映射编辑器的 peak 字段负责配置；Playground 结果含高峰判定（按当前时刻模拟 POST 的三层判定）。env 配置的后端 peak 被 `ENDPOINTS_FILE` 顶替时，面板以「未生效」条目展示并禁用操作（计费安全默认：覆盖即不拦，有告警日志）——该场景下后端 peak 改在文件 `backendPeaks` 区段维护。
+
+注意：`BACKEND_PEAKS` 是保留键，仅由服务加载 `ENDPOINTS_FILE` 时注入，任何 env 文件或进程环境手写该键都属配置错误（重载拒绝 / 启动退出）。
+
+⚠️ 升级后先刷新管理页再编辑：升级前打开的旧标签页内存里没有 peak 字段，直接保存会静默丢弃端点/映射的 peak 配置（rev 乐观锁只挡「配置已被他人改过」，挡不住这种字段缺失）。
+
 ### 日志
 
 管理页面提供两个实时流视图：
@@ -67,11 +87,13 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 
 ### 配置热重载
 
-改配置后执行 `systemctl reload impersonator`(向进程发 SIGHUP):新配置对后续请求生效,在途流式请求不受影响;配置错误时保留旧配置并记日志,服务不受影响。可重载项见 `impersonator.env.example` 头部说明。
+改配置后执行 `systemctl reload impersonator`(向进程发 SIGHUP):新配置对后续请求生效,在途流式请求不受影响;配置错误时保留旧配置并记日志,服务不受影响。可重载项见 `impersonator.env.example` 头部说明。peak 配置(`BACKENDS[*].peak`、`ENDPOINTS` 内端点/映射的 `peak`、`ENDPOINTS_FILE` 的 `endpoints` + `backendPeaks`)随所属键一并热重载;高峰赦免表是内存态,重载保留、重启清零。
 
 启用 reload(一次性):更新 `impersonator.service`(含 `Environment=ENV_FILE=...` 与 `ExecReload=/bin/kill -HUP $MAINPID`)→ `systemctl daemon-reload` → `systemctl restart impersonator` 一次,此后改配置不再需要重启。
 
 ⚠️ 未升级的旧版本进程没有 SIGHUP handler,直接 `kill -HUP` 会按信号默认行为终止进程——升级部署完成前勿手动发 HUP。
+
+⚠️ 升级到带高峰拒答的版本后,先刷新管理页再编辑端点/映射:升级前打开的旧标签页内存里没有 peak 字段,保存会静默丢弃这些配置(详见「高峰时段拒答」)。
 
 ### 多文件拆分与权限
 
@@ -91,6 +113,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 |---|---|
 | `impersonator.js` | 代理主程序（含 `/_admin` 管理路由与抓包接线） |
 | `converter.js` | Anthropic↔OpenAI 协议转换模块 |
+| `peak.js` | 高峰时段纯函数核心（配置校验/解析 / 时区墙钟 / 窗口数学 / 绑定键与闸门命中） |
 | `admin.js` | 管理页面纯函数模块（token 脱敏 / JWT 会话 / sudo 会话 / 映射解析） |
 | `admin.html` | 管理控制台页面（配置查看 / 端点编辑 / 日志 / 请求流；运行期必须，随主程序部署） |
 | `config.js` | 配置解析与快照构建（env 文件解析 / 前者为准合并 / 配置校验） |
@@ -100,6 +123,8 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 | `impersonator.env.example` | 配置示例（含注释说明） |
 | `impersonator.service` | systemd 服务单元文件 |
 | `test-converter.js` | 协议转换单元测试 |
+| `test-peak.js` | 高峰模块单元测试（校验/窗口数学/闸门命中） |
+| `test-peak-integration.js` | 高峰闸门与赦免路由集成测试（spawn 真实服务） |
 | `test-admin.js` | 管理模块单元测试（含 admin.html 静态校验） |
 | `test-admin-integration.js` | 管理页面集成测试（spawn 真实服务） |
 | `test-reload.js` | 配置模块单元测试 |
