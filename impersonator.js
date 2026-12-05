@@ -302,6 +302,27 @@ async function verifyPasswordGate(req, res, password) {
     return true;
 }
 
+// peak 赦免路由的绑定查找：按 level 遍历对应层，用 peak.bindingKey 重算键匹配（客户端提交的
+// key 不被信任为查找索引），返回 parse 后的 _peak；无匹配 → null（once 赦免以此为 404 依据）。
+function findBindingPeak(cfg, level, key) {
+    if (level === 'backend') {
+        for (const [id, b] of Object.entries(cfg.backends)) {
+            if (b._peak && peak.bindingKey('backend', id) === key) return b._peak;
+        }
+        return null;
+    }
+    for (const ep of cfg.endpoints) {
+        if (level === 'endpoint') {
+            if (ep._peak && peak.bindingKey('endpoint', ep.path) === key) return ep._peak;
+        } else {
+            for (const m of ep.mappings || []) {
+                if (m._peak && peak.bindingKey('mapping', ep.path, m.pattern) === key) return m._peak;
+            }
+        }
+    }
+    return null;
+}
+
 async function handleAdminRequest(req, res, pathname, cfg) {
     try {
         // 页面本体：总是返回，401 由页面 JS 处理
@@ -353,8 +374,21 @@ async function handleAdminRequest(req, res, pathname, cfg) {
         if (pathname === '/_admin/api/config' && req.method === 'GET') {
             // sudo 状态从 cookie payload 取 exp 供 UI 倒计时；响应不含任何秘密（sudoPassword 永不出服务端）
             const sudo = admin.sudoPayload(parseCookies(req)[SUDO_COOKIE], cfg.admin.sudoPassword);
+            const sanitized = admin.buildSanitizedConfig(cfg.backends, cfg.endpoints);
+            // 生效原始值 map：仅收录生效（非 null）的后端 peak；被文件顶替的 env peak 不在此，
+            // 以 effective:false 条目出现在 peak.bindings（计费安全默认：覆盖即不拦）
+            const backendPeaks = Object.fromEntries(
+                Object.entries(sanitized.backends).filter(([, b]) => b.peak != null).map(([id, b]) => [id, b.peak])
+            );
             return adminJson(res, 200, {
-                ...admin.buildSanitizedConfig(cfg.backends, cfg.endpoints),
+                ...sanitized,
+                backendPeaks,
+                peak: {
+                    bindings: admin.buildPeakBindings(
+                        cfg.backends, cfg.endpoints, cfg.peakBackendSource, cfg.peakOverriddenEnv,
+                        k => peakExempts.get(k) || 0, endpointsFileAvailable,
+                    ),
+                },
                 rev: currentRev(),
                 admin: {
                     sudoEnabled: !!cfg.admin.sudoPassword,
@@ -474,7 +508,11 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             if (typeof body.endpointPath !== 'string' || typeof body.model !== 'string') {
                 return adminJson(res, 400, { error: 'endpointPath 与 model 为必填字符串' });
             }
-            const result = admin.resolvePlayground(cfg.backends, cfg.endpoints, body.endpointPath, body.model);
+            // peakCtx 注入实时赦免表与当前时刻：resolve 结果带 peak 判定（null = 无生效 peak 在窗）
+            const result = admin.resolvePlayground(cfg.backends, cfg.endpoints, body.endpointPath, body.model, {
+                exemptLookup: k => peakExempts.get(k) || 0,
+                nowMs: Date.now(),
+            });
             if (result.error === 'ENDPOINT_NOT_FOUND') return adminJson(res, 404, result);
             return adminJson(res, 200, result);
         }
@@ -503,6 +541,57 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             if (r.error) return adminJson(res, 400, { error: r.error });
             console.log(`[${new Date().toISOString()}] 抓包审计: 窗口${wasEnabled ? '续期' : '开启'} ${body.durationMin} 分钟`);
             return adminJson(res, 200, { ok: true, expiresAt: capState.expiresAt });
+        }
+        // 高峰赦免：admin 会话 + sudo（守卫链与 capture POST 逐行同构——赦免放行的请求同样打到
+        // 计费上游，暴露面对齐抓包）。once 按绑定 peak 算窗次截止；until 只验数值与未来性，
+        // 不查绑定（用户可预授任意未来时点）。两模式均写内存 peakExempts（重启即清零）。
+        if (pathname === '/_admin/api/peak/exempt' && req.method === 'POST') {
+            if (!cfg.admin.sudoPassword) return adminJson(res, 403, { error: 'sudo 模式未启用' });
+            const sudoToken = parseCookies(req)[SUDO_COOKIE];
+            if (!sudoToken) return adminJson(res, 403, { error: '需要 sudo 提权，请先完成提权' });
+            if (!admin.verifySudo(sudoToken, cfg.admin.sudoPassword)) {
+                return adminJson(res, 403, { error: 'sudo 会话已过期或无效，请重新提权' });
+            }
+            const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+            if ((body.level !== 'backend' && body.level !== 'endpoint' && body.level !== 'mapping')
+                || typeof body.key !== 'string' || body.key === '') {
+                return adminJson(res, 400, { error: 'level 须为 backend|endpoint|mapping，key 须为非空字符串' });
+            }
+            if (body.mode === 'once') {
+                const bindingPeak = findBindingPeak(cfg, body.level, body.key);
+                if (!bindingPeak) return adminJson(res, 404, { error: '未找到该绑定的高峰配置' });
+                const exemptUntil = peak.computeOnceUntilMs(bindingPeak, Date.now());
+                peakExempts.set(body.key, exemptUntil);
+                console.log(`[${new Date().toISOString()}] 高峰赦免审计: exempt level=${body.level} key=${body.key} mode=once until=${new Date(exemptUntil).toISOString()}`);
+                return adminJson(res, 200, { ok: true, exemptUntil });
+            }
+            if (body.mode === 'until') {
+                if (typeof body.until !== 'number' || !Number.isFinite(body.until) || body.until <= Date.now()) {
+                    return adminJson(res, 400, { error: 'until 须为大于当前时刻的数值（epoch ms）' });
+                }
+                peakExempts.set(body.key, body.until);
+                console.log(`[${new Date().toISOString()}] 高峰赦免审计: exempt level=${body.level} key=${body.key} mode=until until=${new Date(body.until).toISOString()}`);
+                return adminJson(res, 200, { ok: true, exemptUntil: body.until });
+            }
+            return adminJson(res, 400, { error: 'mode 须为 once|until' });
+        }
+        // 高峰撤销：同守卫；幂等删除（无赦免的键同样 200）。返回前取旧值仅供审计回显被撤销的截止时刻。
+        if (pathname === '/_admin/api/peak/revoke' && req.method === 'POST') {
+            if (!cfg.admin.sudoPassword) return adminJson(res, 403, { error: 'sudo 模式未启用' });
+            const sudoToken = parseCookies(req)[SUDO_COOKIE];
+            if (!sudoToken) return adminJson(res, 403, { error: '需要 sudo 提权，请先完成提权' });
+            if (!admin.verifySudo(sudoToken, cfg.admin.sudoPassword)) {
+                return adminJson(res, 403, { error: 'sudo 会话已过期或无效，请重新提权' });
+            }
+            const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+            if ((body.level !== 'backend' && body.level !== 'endpoint' && body.level !== 'mapping')
+                || typeof body.key !== 'string' || body.key === '') {
+                return adminJson(res, 400, { error: 'level 须为 backend|endpoint|mapping，key 须为非空字符串' });
+            }
+            const prev = peakExempts.get(body.key) || 0;
+            peakExempts.delete(body.key);
+            console.log(`[${new Date().toISOString()}] 高峰赦免审计: revoke level=${body.level} key=${body.key} mode=${body.mode || '-'} until=${prev ? new Date(prev).toISOString() : '-'}`);
+            return adminJson(res, 200, { ok: true });
         }
         // 抓包流：仅 admin 会话（元数据不含 headers/body，无需 sudo）；noteStreamPoll 维持
         // 内存缓冲的惰性填充窗口——没人轮询时新记录不入内存零常驻

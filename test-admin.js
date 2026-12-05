@@ -158,7 +158,7 @@ describe('buildSanitizedConfig', () => {
 
     it('后端字段白名单输出，内部字段（_hostname 等）不外泄', () => {
         const b = admin.buildSanitizedConfig(BACKENDS, ENDPOINTS).backends['fixed-key'];
-        assert.deepEqual(Object.keys(b).sort(), ['apiKey', 'maxRetryAfter', 'protocol', 'target']);
+        assert.deepEqual(Object.keys(b).sort(), ['apiKey', 'maxRetryAfter', 'peak', 'protocol', 'target']);
         assert.equal(b.apiKey, 'sk-b...9999');
         assert.equal(b.maxRetryAfter, 1);
         assert.equal(admin.buildSanitizedConfig(BACKENDS, ENDPOINTS).backends['pass'].apiKey, null); // 透传模式
@@ -184,7 +184,7 @@ describe('buildSanitizedConfig', () => {
         assert.equal(ep.inboundBearer, 'inbo...2345'); // 前4+后4（既有掩码规则）
         assert.equal(ep.inboundApiKey, '***'); // 短值（≤2 字符）：整体掩码，不回显原字符
         assert.equal(ep.maxRetryAfter, 5); // 端点级 maxRetryAfter 进白名单
-        assert.deepEqual(ep.mappings, [{ pattern: 'opus', target_backend: 'fixed-key', target_model: 'glm-5.3-flash' }]);
+        assert.deepEqual(ep.mappings, [{ pattern: 'opus', target_backend: 'fixed-key', target_model: 'glm-5.3-flash', peak: null }]);
     });
 });
 

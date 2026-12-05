@@ -337,3 +337,232 @@ describe('高峰闸门（实例 A）', () => {
         }
     });
 });
+
+// ---------- 赦免与状态（实例 C：ENV_FILE + ENDPOINTS_FILE 对象形态文件） ----------
+// 与实例 A 同款动态窗口手法：活动窗 [m-5, m+55) 覆盖当前 UTC 时刻、两侧留足余量避开边界竞态。
+describe('赦免与状态（实例 C）', () => {
+    const hm = (min) => `${String(Math.floor(min / 60)).padStart(2, '0')}:${String(min % 60).padStart(2, '0')}`;
+    const nowUtcMinute = () => { const d = new Date(); return d.getUTCHours() * 60 + d.getUTCMinutes(); };
+    const m = nowUtcMinute();
+    const start = hm((m - 5 + 1440) % 1440);
+    const end = hm((m + 55) % 1440);
+    const winPeak = { tz: 'UTC', windows: [{ start, end }] };
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'imp-peak-c-'));
+    const epJsonPath = path.join(tmp, 'endpoints.json');
+    const envCPath = path.join(tmp, 'imp-c.env'); // 实例 C 用
+    const envDPath = path.join(tmp, 'imp-d.env'); // 重启用例（实例 D）用，端口在用例运行期写入
+
+    let child = null;
+    let base = '';
+    let cookies = null; // { admin, sudo }
+
+    function writeEnvFile(file, p) {
+        // 敏感键全配 ENV_FILE 唯一第一文件；BACKENDS 含 ov（env peak，将被文件的空 backendPeaks 顶替）
+        fs.writeFileSync(file, [
+            'LISTEN_HOST=127.0.0.1',
+            `LISTEN_PORT=${p}`,
+            `ADMIN_PASSWORD=${PASSWORD}`,
+            `SUDO_PASSWORD=${SUDO_PASS}`,
+            `BACKENDS=${JSON.stringify({
+                up: { target: `http://127.0.0.1:${echoPort}` },
+                ov: { target: `http://127.0.0.1:${echoPort}`, peak: winPeak },
+            })}`,
+            `ENDPOINTS_FILE=${epJsonPath}`,
+        ].join('\n'));
+    }
+
+    function spawnInstance(envFile) {
+        // ENDPOINTS_FILE 显式置空防继承外部值；文件层定义经 mergeEnvFirstWins 优先于 baseEnv 兜底
+        const c = spawn('bun', ['impersonator.js'], {
+            env: { ...process.env, ENV_FILE: envFile, ENDPOINTS_FILE: '' },
+            cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        c.stdout.resume();
+        c.stderr.resume();
+        return c;
+    }
+
+    async function waitReady(url) {
+        await waitFor(async () => {
+            const r = await fetch(`${url}/_admin`);
+            if (r.status !== 200) throw new Error(`status ${r.status}`);
+        }, 15000, 'peak 实例启动');
+    }
+
+    async function login(url) {
+        const lr = await fetch(`${url}/_admin/api/login`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: PASSWORD }),
+        });
+        assert.equal(lr.status, 200, 'login 应成功');
+        const sr = await fetch(`${url}/_admin/api/sudo`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: SUDO_PASS }),
+        });
+        assert.equal(sr.status, 200, 'sudo 提权应成功');
+        return {
+            admin: lr.headers.get('set-cookie').split(';')[0],
+            sudo: sr.headers.get('set-cookie').split(';')[0],
+        };
+    }
+
+    async function killTree(c) {
+        c.kill('SIGTERM');
+        await new Promise(resolve => {
+            if (c.exitCode !== null) return resolve();
+            c.once('exit', resolve);
+            setTimeout(() => { try { c.kill('SIGKILL'); } catch {} resolve(); }, 2000); // 兜底强杀
+        });
+    }
+
+    const exemptReq = (body, cookie = cookies) => fetch(`${base}/_admin/api/peak/exempt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: `${cookie.admin}; ${cookie.sudo}` },
+        body: JSON.stringify(body),
+    });
+    const revokeReq = (body) => fetch(`${base}/_admin/api/peak/revoke`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: `${cookies.admin}; ${cookies.sudo}` },
+        body: JSON.stringify(body),
+    });
+    const postPe = (url = base) => fetch(`${url}/pe/c`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"model":"m"}' });
+
+    before(async () => {
+        // 初始 endpoints.json 为对象形态 {endpoints, backendPeaks}（Task 3 升级形态）：
+        // /pe 端点带 peak（endpoint 层拦截用例），/pov 指向 ov（env peak 被空 backendPeaks 顶替 → 放行）
+        fs.writeFileSync(epJsonPath, JSON.stringify({
+            endpoints: [
+                { path: '/pe', default_backend: 'up', peak: winPeak },
+                { path: '/pov', default_backend: 'ov' },
+            ],
+            backendPeaks: {},
+        }));
+        const p = await findFreePort(25099);
+        base = `http://127.0.0.1:${p}`;
+        writeEnvFile(envCPath, p);
+        child = spawnInstance(envCPath);
+        await waitReady(base);
+        cookies = await login(base);
+    });
+
+    after(async () => {
+        if (child) await killTree(child);
+        fs.rmSync(tmp, { recursive: true, force: true });
+    });
+
+    it('无 sudo → 403；sudo 赦免一次 → 放行；撤销 → 复拦', async () => {
+        assert.equal((await postPe()).status, 429);
+        const noSudo = await fetch(`${base}/_admin/api/peak/exempt`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: cookies.admin },
+            body: JSON.stringify({ level: 'endpoint', key: 'e:/pe', mode: 'once' }),
+        });
+        assert.equal(noSudo.status, 403);
+        const ok = await exemptReq({ level: 'endpoint', key: 'e:/pe', mode: 'once' });
+        assert.equal(ok.status, 200);
+        const okBody = await ok.json();
+        assert.equal(okBody.ok, true);
+        assert.ok(okBody.exemptUntil > Date.now(), 'exemptUntil 应为未来时刻');
+        assert.notEqual((await postPe()).status, 429, '赦免后应放行');
+        await revokeReq({ level: 'endpoint', key: 'e:/pe', mode: 'once' });
+        assert.equal((await postPe()).status, 429, '撤销后应复拦');
+    });
+
+    it('until 模式：过去时刻 400；未来时刻跨窗次放行', async () => {
+        assert.equal((await exemptReq({ level: 'endpoint', key: 'e:/pe', mode: 'until', until: Date.now() - 1000 })).status, 400);
+        const ok = await exemptReq({ level: 'endpoint', key: 'e:/pe', mode: 'until', until: Date.now() + 3600e3 });
+        assert.equal(ok.status, 200);
+        assert.notEqual((await postPe()).status, 429, 'until 赦免后应放行');
+        await revokeReq({ level: 'endpoint', key: 'e:/pe' });
+        assert.equal((await postPe()).status, 429, '撤销还原后应复拦');
+    });
+
+    it('GET config peak 段：三层绑定与 effective/source 标注；backendPeaks 键存在', async () => {
+        const r = await fetch(`${base}/_admin/api/config`, { headers: { Cookie: `${cookies.admin}; ${cookies.sudo}` } });
+        assert.equal(r.status, 200);
+        const cfg = await r.json();
+        assert.ok(cfg.backendPeaks !== null && typeof cfg.backendPeaks === 'object' && !Array.isArray(cfg.backendPeaks), 'backendPeaks 应为对象键');
+        const bindings = cfg.peak && cfg.peak.bindings;
+        assert.ok(Array.isArray(bindings), 'peak.bindings 应为数组');
+        const epEntry = bindings.find(b => b.level === 'endpoint' && b.key === 'e:/pe');
+        assert.ok(epEntry, '应含 endpoint /pe 条目');
+        assert.equal(epEntry.effective, true);
+        assert.equal(epEntry.source, 'file', 'ENDPOINTS_FILE 可用时端点 peak 来源标 file');
+        assert.equal(epEntry.tz, 'UTC');
+        assert.deepEqual(epEntry.windowsRaw, [{ start, end }]);
+        assert.equal(epEntry.exemptUntil, 0, '无赦免时 exemptUntil 为 0');
+        const ovEntry = bindings.find(b => b.level === 'backend' && b.key === 'b:ov');
+        assert.ok(ovEntry, '应含被文件覆盖的 env peak 条目');
+        assert.equal(ovEntry.effective, false, '被文件顶替的 env peak 标不生效');
+        assert.equal(ovEntry.source, 'env');
+        assert.deepEqual(ovEntry.windowsRaw, [{ start, end }]);
+        assert.ok(!bindings.some(b => b.key === 'b:up'), '无 peak 且无覆盖的后端不出现在 bindings');
+        assert.ok(!bindings.some(b => b.key === 'e:/pov'), '无 peak 的端点不出现在 bindings');
+    });
+
+    it('被覆盖 env peak 不拦：/pov POST 放行（计费安全默认的反向断言）', async () => {
+        const before = upstreamRecords.length;
+        const r = await fetch(`${base}/pov/c`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"model":"m"}' });
+        assert.notEqual(r.status, 429, '被覆盖的 env peak 不得拦请求');
+        await waitFor(() => assert.ok(upstreamRecords.length > before), 5000, 'pov 转发上游记录');
+    });
+
+    it('resolve 判定：blocked/until 随赦免变化', async () => {
+        const resolveReq = () => fetch(`${base}/_admin/api/resolve`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: cookies.admin },
+            body: JSON.stringify({ endpointPath: '/pe', model: 'x' }),
+        });
+        const j1 = await (await resolveReq()).json();
+        assert.equal(j1.peak.blocked, true, '无赦免时应判拦');
+        assert.equal(j1.peak.level, 'endpoint');
+        assert.equal(j1.peak.key, 'e:/pe');
+        await exemptReq({ level: 'endpoint', key: 'e:/pe', mode: 'once' });
+        const j2 = await (await resolveReq()).json();
+        assert.equal(j2.peak.blocked, false, '赦免后应判放行');
+        assert.ok(j2.peak.exemptUntil > Date.now(), '赦免后 exemptUntil 应为未来时刻');
+        const jPov = await (await fetch(`${base}/_admin/api/resolve`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: cookies.admin },
+            body: JSON.stringify({ endpointPath: '/pov', model: 'x' }),
+        })).json();
+        assert.equal(jPov.peak, null, '无生效 peak 的解析 peak 恒 null');
+        await revokeReq({ level: 'endpoint', key: 'e:/pe' });
+        const j3 = await (await resolveReq()).json();
+        assert.equal(j3.peak.blocked, true, '撤销还原后应复判拦');
+    });
+
+    it('SIGHUP 豁免保留；重启清零（独立实例 D）', async () => {
+        // 赦免 → SIGHUP 热重载 → 等 1s → 放行仍成立（peakExempts 是内存态，reload 不清）
+        await exemptReq({ level: 'endpoint', key: 'e:/pe', mode: 'once' });
+        child.kill('SIGHUP');
+        await new Promise(r => setTimeout(r, 1000));
+        assert.notEqual((await postPe()).status, 429, 'SIGHUP 重载后赦免应保留');
+        await revokeReq({ level: 'endpoint', key: 'e:/pe' });
+        assert.equal((await postPe()).status, 429, '撤销后复拦（窗口仍覆盖当前时刻）');
+
+        // 实例 D：spawn → 赦免 → SIGTERM 等退出 → 同 env 重 spawn → 429 复拦
+        const portD = await findFreePort(25099);
+        writeEnvFile(envDPath, portD);
+        const baseD = `http://127.0.0.1:${portD}`;
+        let d = spawnInstance(envDPath);
+        try {
+            await waitReady(baseD);
+            const ck = await login(baseD);
+            const ex = await fetch(`${baseD}/_admin/api/peak/exempt`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Cookie: `${ck.admin}; ${ck.sudo}` },
+                body: JSON.stringify({ level: 'endpoint', key: 'e:/pe', mode: 'once' }),
+            });
+            assert.equal(ex.status, 200);
+            assert.notEqual((await postPe(baseD)).status, 429, '实例 D 赦免后应放行');
+            await killTree(d);
+            d = spawnInstance(envDPath); // 同 env 重 spawn：peakExempts 随进程内存清零
+            await waitReady(baseD);
+            assert.equal((await postPe(baseD)).status, 429, '重启后赦免应清零复拦');
+        } finally {
+            await killTree(d);
+        }
+    });
+});

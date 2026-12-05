@@ -2,6 +2,7 @@
 // 管理页面纯函数模块：token 脱敏、JWT 会话、配置脱敏、playground 解析
 
 const crypto = require('crypto');
+const peak = require('./peak'); // bindingKey/pickGateHit：peak 绑定状态与 playground 判定共用闸门实现
 
 /**
  * 完全掩码：用 s 中不存在的字符重复填充，保证结果不含原值
@@ -162,6 +163,12 @@ function sanitizeTarget(t) {
     }
 }
 
+// _peak（parse 后 {tz, windows:[{startMin,endMin}], windowsRaw:[{start,end}]}）→ 生效原始值
+// {tz, windows:[{start,end}]}（与配置输入同形态，管理页可直接回显/回写）或 null
+function displayPeak(p) {
+    return p ? { tz: p.tz, windows: p.windowsRaw } : null;
+}
+
 /**
  * 生成脱敏后的配置视图（白名单字段，内部字段如 _hostname/regex 不外泄）
  */
@@ -172,6 +179,7 @@ function buildSanitizedConfig(BACKENDS, ENDPOINTS) {
             protocol: b.protocol || 'openai',
             maxRetryAfter: b.maxRetryAfter ?? null,
             apiKey: maskTokenForDisplay(b.apiKey), // null = 透传模式
+            peak: displayPeak(b._peak), // 生效原始值（文件顶替后或 env 直配）；被文件覆盖的 env peak 不在此
         }])),
         endpoints: ENDPOINTS.map(ep => ({
             path: ep.path,
@@ -182,19 +190,65 @@ function buildSanitizedConfig(BACKENDS, ENDPOINTS) {
             default_backend: ep.default_backend || null,
             inboundBearer: maskTokenForDisplay(ep.inboundBearer),
             inboundApiKey: maskTokenForDisplay(ep.inboundApiKey),
+            peak: displayPeak(ep._peak),
             mappings: (ep.mappings || []).map(m => ({
                 pattern: m.pattern,
                 target_backend: m.target_backend || null,
                 target_model: m.target_model || null,
+                peak: displayPeak(m._peak),
             })),
         })),
     };
 }
 
 /**
- * playground 映射解析结果（只读预览，不发真实请求）
+ * 高峰绑定状态列表（管理页 peak 段）：三层各「配置了 peak（生效或被覆盖）」的绑定一条，
+ * 条目 {level, key, label, source, effective, tz, windowsRaw, exemptUntil}。
+ * backend 层：_peak 生效 → source=peakBackendSource/effective=true；仅被文件覆盖的 env peak
+ * （peakOverriddenEnv[id]）→ source='env'/effective=false（不拦请求，仅展示）。
+ * endpoint/mapping 层：source 随 ENDPOINTS_FILE 可用性（file|env）、effective 随自身 _peak。
+ * exemptUntil 经注入的 exemptLookup 读取（0 = 无赦免），本模块不读全局状态。
  */
-function resolvePlayground(BACKENDS, ENDPOINTS, endpointPath, model) {
+function buildPeakBindings(BACKENDS, ENDPOINTS, peakBackendSource, peakOverriddenEnv, exemptLookup, endpointsFileAvailable) {
+    const epSrc = endpointsFileAvailable ? 'file' : 'env';
+    const entry = (level, key, label, source, effective, p) => ({
+        level,
+        key,
+        label,
+        source,
+        effective,
+        tz: p.tz,
+        windowsRaw: p.windowsRaw,
+        exemptUntil: exemptLookup(key) || 0,
+    });
+    const out = [];
+    for (const [id, b] of Object.entries(BACKENDS)) {
+        if (b._peak) {
+            out.push(entry('backend', peak.bindingKey('backend', id), id, peakBackendSource, true, b._peak));
+        } else if (peakOverriddenEnv && peakOverriddenEnv[id]) {
+            out.push(entry('backend', peak.bindingKey('backend', id), id, 'env', false, peakOverriddenEnv[id]));
+        }
+    }
+    for (const ep of ENDPOINTS) {
+        if (ep._peak) {
+            out.push(entry('endpoint', peak.bindingKey('endpoint', ep.path), ep.path, epSrc, true, ep._peak));
+        }
+        for (const m of ep.mappings || []) {
+            if (m._peak) {
+                out.push(entry('mapping', peak.bindingKey('mapping', ep.path, m.pattern), `${ep.path} :: ${m.pattern}`, epSrc, true, m._peak));
+            }
+        }
+    }
+    return out;
+}
+
+/**
+ * playground 映射解析结果（只读预览，不发真实请求）。
+ * peakCtx = {exemptLookup, nowMs} 缺省时结果.peak 恒 null（无判定）；有则按「当前时刻发起 POST」
+ * 模拟细到粗三链：peak = null（无生效 peak 在窗）| {blocked, level, key, label, exemptUntil}——
+ * blocked=true 即真实 POST 会被 429；blocked=false 即会被赦免放行，exemptUntil 为该层赦免截止。
+ */
+function resolvePlayground(BACKENDS, ENDPOINTS, endpointPath, model, peakCtx) {
     const ep = ENDPOINTS.find(e => e.path === endpointPath);
     if (!ep) return { error: 'ENDPOINT_NOT_FOUND' };
     const mapping = resolveMapping(ep, model);
@@ -203,6 +257,24 @@ function resolvePlayground(BACKENDS, ENDPOINTS, endpointPath, model) {
     // 等原型链属性名，直接下标会取到 Object.prototype 上的函数，导致"后端存在"误判
     const backend = Object.hasOwn(BACKENDS, targetBackendId) ? BACKENDS[targetBackendId] : undefined;
     const backendProtocol = backend ? (backend.protocol || 'openai') : null;
+    // 与热路径闸门同序同键构造 candidates（mapping→endpoint→backend 细到粗），label 与 bindings 同款
+    const candidates = [];
+    if (mapping && mapping._peak) candidates.push({ level: 'mapping', key: peak.bindingKey('mapping', ep.path, mapping.pattern), peak: mapping._peak, label: `${ep.path} :: ${mapping.pattern}` });
+    if (ep._peak) candidates.push({ level: 'endpoint', key: peak.bindingKey('endpoint', ep.path), peak: ep._peak, label: ep.path });
+    if (backend && backend._peak) candidates.push({ level: 'backend', key: peak.bindingKey('backend', targetBackendId), peak: backend._peak, label: targetBackendId });
+    let peakVerdict = null;
+    if (peakCtx && candidates.length) {
+        const hit = peak.pickGateHit(candidates, peakCtx.nowMs, peakCtx.exemptLookup);
+        if (hit) {
+            peakVerdict = { blocked: true, level: hit.level, key: hit.key, label: hit.label, exemptUntil: peakCtx.exemptLookup(hit.key) || 0 };
+        } else {
+            // 全链放行：用零豁免重查定位首个在窗层——被赦免时给出 blocked:false 与赦免截止
+            const target = peak.pickGateHit(candidates, peakCtx.nowMs, () => 0);
+            if (target) {
+                peakVerdict = { blocked: false, level: target.level, key: target.key, label: target.label, exemptUntil: peakCtx.exemptLookup(target.key) || 0 };
+            }
+        }
+    }
     return {
         endpoint: { path: ep.path, protocol: ep.protocol || 'openai' },
         model: model || '',
@@ -214,7 +286,8 @@ function resolvePlayground(BACKENDS, ENDPOINTS, endpointPath, model) {
         backendTarget: backend ? backend.target : null,
         finalModel: (mapping && mapping.target_model) ? mapping.target_model : (model || ''),
         protocolConversion: !!(ep.protocol === 'anthropic' && backendProtocol === 'openai'),
+        peak: peakVerdict,
     };
 }
 
-module.exports = { maskToken, maskTokenForDisplay, issueSession, verifySession, issueSudo, verifySudo, sudoPayload, resolveMapping, buildSanitizedConfig, resolvePlayground };
+module.exports = { maskToken, maskTokenForDisplay, issueSession, verifySession, issueSudo, verifySudo, sudoPayload, resolveMapping, buildSanitizedConfig, buildPeakBindings, resolvePlayground };
