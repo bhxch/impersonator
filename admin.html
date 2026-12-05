@@ -218,6 +218,25 @@ input[type="checkbox"], input[type="radio"] {
     background: var(--card-bg); border: 1px solid var(--border); border-radius: 6px;
     white-space: pre-wrap; word-break: break-all; font-size: 12px;
 }
+/* JSON 虚拟滚动查看器：行高恒定（20px）是 scrollTop↔行号映射的基准，与 JS JV_LINE_H 严格一致；
+   行绝对定位于 spacer 上，white-space:pre 禁换行（换行会破坏行高恒定），超长行横向滚动 */
+.jv-scroller {
+    max-height: 480px; overflow: auto; overscroll-behavior: contain;
+    background: var(--card-bg); border: 1px solid var(--border); border-radius: 6px;
+    font-size: 12px;
+}
+.jv-spacer { position: relative; }
+.jv-line {
+    position: absolute; left: 0; top: 0;
+    min-width: 100%; width: max-content;
+    height: 20px; line-height: 20px; margin: 0; padding: 0 10px;
+    white-space: pre;
+}
+.jv-key { color: var(--accent-fg); }
+.jv-str { color: var(--ok-fg); }
+.jv-num { color: var(--warn-fg); }
+.jv-lit { color: var(--danger-fg); }
+.jv-pun { color: var(--muted); }
 </style>
 </head>
 <body>
@@ -2269,6 +2288,185 @@ input[type="checkbox"], input[type="radio"] {
         return { added: added, trimmed: trimmed, removed: removed };
     }
 
+    // —— JSON 虚拟滚动查看器（spec §5.7/§18，零依赖）——
+    // 分级接入：body 为 JSON 且 ≤10MB（CAP_JSON_PRETTY_MAX）时"查看全文"路径以 pretty
+    // 行数组挂载本组件替换 <pre>；≤64KB 直渲、>64KB 预览切片、非 JSON 与下载路径维持现状。
+    // 要点：行高恒定（JV_LINE_H 与 .jv-line CSS 严格一致）→ scrollTop/行高即行号；
+    // spacer 总高=行数×行高撑出滚动条；scroll 经 rAF 节流只重填可视窗（±OVERSCAN）行；
+    // 行池复用不增删节点；pretty-print 保证单 token 永不跨行（字符串值内换行已转义为 \n
+    // 字面量），逐行 tokenize 成立；零 innerHTML（片段 span+textContent / 纯文本 textNode）。
+    var JV_LINE_H = 20;       // 行高 px：与 .jv-line { height/line-height: 20px } 严格一致
+    var JV_OVERSCAN = 20;     // 可视窗上下各多渲染的行数
+    var JV_POOL_MAX = 400;    // 行池上限（常规窗 ~64 行；防御极端 clientHeight 与病态行数）
+    var JV_MAX_SPACER = 30e6; // spacer 总高上限 px（浏览器元素高度极值约 3355 万，越界滚动映射
+                              // 失真）：病态短行形态（百万级行）超限拒绝挂载，调用方回退纯文本
+    var RE_JV_NUM = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y; // 粘性正则逐位扫描，免子串拷贝
+
+    // pretty 行数组：JSON.parse + stringify(,2) 拆行（字符串值内换行是转义字面量，不产生新行）；
+    // 超长或解析失败返回 null（调用方回退纯文本/下载路径）
+    function tryPrettyLines(text, maxLen) {
+        if (text.length > maxLen) return null;
+        try {
+            return JSON.stringify(JSON.parse(text), null, 2).split('\n');
+        } catch (e) {
+            return null;
+        }
+    }
+
+    // 逐行 tokenizer → 片段数组 [{cls, text}]，cls null = 纯文本片段（缩进/空白等）。
+    // 五类：key 字符串（"..."\s*: 前缀）/ 字符串值 / 数字 / true|false|null / 标点与其余。
+    // 未闭合字符串或任何异常返回 null → 整行降级单 textNode（行级容错，绝不崩页）
+    function tokenizeJsonLine(line) {
+        try {
+            var frags = [];
+            var n = line.length;
+            var i = 0;
+            var plainStart = 0;
+            var flushPlain = function (end) {
+                if (end > plainStart) frags.push({ cls: null, text: line.slice(plainStart, end) });
+            };
+            while (i < n) {
+                var ch = line.charAt(i);
+                if (ch === '"') {
+                    var j = i + 1;
+                    while (j < n) {
+                        var c = line.charAt(j);
+                        if (c === '\\') { j += 2; continue; } // 转义对（\" \\ \n 等）整体跳过，不打断字符串
+                        if (c === '"') break;
+                        j++;
+                    }
+                    if (j >= n) return null; // 未闭合字符串：整行降级
+                    var k = j + 1;
+                    while (k < n && line.charAt(k) === ' ') k++;
+                    flushPlain(i);
+                    frags.push({ cls: k < n && line.charAt(k) === ':' ? 'jv-key' : 'jv-str', text: line.slice(i, j + 1) });
+                    i = plainStart = j + 1;
+                    continue;
+                }
+                if (ch === '-' || (ch >= '0' && ch <= '9')) {
+                    RE_JV_NUM.lastIndex = i;
+                    var m = RE_JV_NUM.exec(line);
+                    if (m) { // 粘性正则只在 i 处命中；负号后无数字则不命中，'-' 归入纯文本
+                        flushPlain(i);
+                        frags.push({ cls: 'jv-num', text: m[0] });
+                        i = plainStart = i + m[0].length;
+                        continue;
+                    }
+                }
+                var lit = ch === 't' ? 'true' : ch === 'f' ? 'false' : ch === 'n' ? 'null' : null;
+                if (lit && line.startsWith(lit, i)) {
+                    flushPlain(i);
+                    frags.push({ cls: 'jv-lit', text: lit });
+                    i = plainStart = i + lit.length;
+                    continue;
+                }
+                if (ch === '{' || ch === '}' || ch === '[' || ch === ']' || ch === ',' || ch === ':') {
+                    flushPlain(i);
+                    frags.push({ cls: 'jv-pun', text: ch });
+                    i = plainStart = i + 1;
+                    continue;
+                }
+                i++; // 其余（缩进空白、意外字符）留在纯文本段
+            }
+            flushPlain(n);
+            return frags;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    // 单行 DOM 填充：着色片段 span+textContent、纯文本片段 textNode（零 innerHTML）；
+    // tokenizer 降级（null）→ 整行单 textNode
+    function fillJsonLine(row, text) {
+        row.textContent = '';
+        var frags = tokenizeJsonLine(text);
+        if (!frags) {
+            row.appendChild(document.createTextNode(text));
+            return;
+        }
+        for (var i = 0; i < frags.length; i++) {
+            var f = frags[i];
+            if (f.cls) {
+                var sp = document.createElement('span');
+                sp.className = f.cls;
+                sp.textContent = f.text;
+                row.appendChild(sp);
+            } else {
+                row.appendChild(document.createTextNode(f.text));
+            }
+        }
+    }
+
+    // 挂载虚拟滚动查看器：spacer 总高 = 行数×行高撑出滚动条，行池内行 div 绝对定位按
+    // 行号摆放，滚动经 rAF 节流只重填可视窗（±OVERSCAN）。返回 { render, destroy }；
+    // 行数非正或 spacer 超高（病态形态）返回 null，调用方回退纯文本 <pre>
+    function mountJsonViewer(container, lines) {
+        if (!Array.isArray(lines) || lines.length === 0
+            || lines.length * JV_LINE_H > JV_MAX_SPACER) return null;
+        container.textContent = '';
+        var scroller = el('div', 'jv-scroller');
+        var spacer = el('div', 'jv-spacer');
+        spacer.style.height = (lines.length * JV_LINE_H) + 'px';
+        scroller.appendChild(spacer);
+        container.appendChild(scroller);
+
+        var pool = [];
+        var rafPending = false;
+
+        function ensurePool(count) {
+            while (pool.length < count && pool.length < JV_POOL_MAX) {
+                var row = el('div', 'jv-line');
+                row._jvLine = -1;
+                spacer.appendChild(row);
+                pool.push(row);
+            }
+        }
+
+        function render() {
+            var vh = scroller.clientHeight;
+            if (!(vh > 0)) vh = 12 * JV_LINE_H; // 隐藏态挂载兜底：最小 12 行窗，可见后随滚动/重渲校正
+            var first = Math.floor(scroller.scrollTop / JV_LINE_H);
+            var start = Math.max(0, first - JV_OVERSCAN);
+            var count = Math.min(
+                Math.ceil(vh / JV_LINE_H) + 2 * JV_OVERSCAN,
+                lines.length - start,
+                JV_POOL_MAX);
+            if (count < 0) count = 0;
+            var end = start + count;
+            ensurePool(count);
+            for (var i = start; i < end; i++) {
+                var row = pool[i - start];
+                row.style.top = (i * JV_LINE_H) + 'px';
+                row.style.display = '';
+                if (row._jvLine !== i) { // 行内容按行号 memo：滚动重叠区不重复 tokenize/建 DOM
+                    fillJsonLine(row, lines[i]);
+                    row._jvLine = i;
+                }
+            }
+            for (var k = count; k < pool.length; k++) {
+                pool[k].style.display = 'none'; // 窗外行隐藏留池，不增删节点
+            }
+        }
+
+        function scheduleRender() {
+            if (rafPending) return;
+            rafPending = true;
+            requestAnimationFrame(function () {
+                rafPending = false;
+                render();
+            });
+        }
+
+        function destroy() {
+            scroller.removeEventListener('scroll', scheduleRender);
+            container.textContent = '';
+        }
+
+        scroller.addEventListener('scroll', scheduleRender, { passive: true });
+        render();
+        return { render: render, destroy: destroy };
+    }
+
     // JSON 简易格式化：解析成功且体量允许时缩进 pretty-print 纯文本展示
     // （高亮/虚拟滚动属 Task 16，本任务不做）；非 JSON 或超限按原文。全链路 try/catch
     function bodyDisplayText(text, allowPretty) {
@@ -2305,8 +2503,10 @@ input[type="checkbox"], input[type="radio"] {
         }
     }
 
-    // 单侧 body 段：默认折叠展示前 64KB 预览；>64KB 出"完整 N，点击查看全文"按钮；
-    // 全文 >2MB 时按钮改为下载出口（渲染前截断保护，避免大文本撑爆主线程/DOM）
+    // 单侧 body 段：默认折叠展示前 64KB 预览（切片不 parse，原文展示）；>64KB 出
+    // "完整 N，点击查看全文"按钮——JSON ≤10MB（CAP_JSON_PRETTY_MAX）点击接虚拟滚动
+    // 查看器（pretty 行数组，行数不受限，只渲染可视窗），非 JSON ≤2MB（CAP_FULL_HARD）
+    // 仍全文 <pre>（Task 15 现状），>2MB 非 JSON / >10MB 改下载出口（全文不进 DOM）
     function buildBodySection(label, text, e, side, truncated) {
         var sec = el('div', 'cap-sec');
         var empty = isNull(text) || text === '';
@@ -2320,22 +2520,41 @@ input[type="checkbox"], input[type="radio"] {
         }
         var area = el('div');
         if (total <= CAP_PREVIEW) {
-            area.appendChild(buildBodyPre(full, true)); // 全文直接渲染（≤64KB，JSON pretty 安全）
+            area.appendChild(buildBodyPre(full, true)); // 全文直接渲染（≤64KB，JSON pretty 安全）——维持现状
             sec.appendChild(area);
             return sec;
         }
         area.appendChild(buildBodyPre(full.slice(0, CAP_PREVIEW), false)); // 预览切片不 parse，原文展示
         sec.appendChild(area);
+        // JSON 判定惰性化 + memo：仅 >2MB 时需在构建期分辨"查看全文（JSON→查看器）/下载
+        // （非 JSON）"才 parse；64KB–2MB 维持 Task 15 时序（点击才 parse），避免展开详情即付解析成本
+        var jsonLines = null;
+        var jsonTried = false;
+        var ensureJsonLines = function () {
+            if (!jsonTried) {
+                jsonTried = true;
+                jsonLines = tryPrettyLines(full, CAP_JSON_PRETTY_MAX);
+            }
+            return jsonLines;
+        };
+        if (total > CAP_FULL_HARD) ensureJsonLines();
         var btn = el('button', 'btn-sm', '');
         btn.type = 'button';
-        if (total > CAP_FULL_HARD) {
+        if (!jsonLines && total > CAP_FULL_HARD) {
             btn.textContent = '全文 ' + fmtBytes(total) + '，点击下载';
             btn.addEventListener('click', function () { downloadBody(full, e, side); }); // 预览保留
         } else {
             btn.textContent = '完整 ' + fmtBytes(total) + '，点击查看全文';
             btn.addEventListener('click', function () {
                 area.textContent = '';
-                area.appendChild(buildBodyPre(full, true)); // 原文 ≤2MB；pretty 后仍受二次上限检查约束（超限回退原文）
+                var mounted = false;
+                if (ensureJsonLines()) {
+                    try { mounted = !!mountJsonViewer(area, jsonLines); } catch (errV) { mounted = false; }
+                }
+                if (!mounted) {
+                    area.textContent = ''; // 兜底前再清一次：查看器中途异常可能残留半挂节点
+                    area.appendChild(buildBodyPre(full, true)); // 非 JSON（现状纯文本）或查看器兜底回退
+                }
                 hide(btn);
             });
         }
