@@ -114,16 +114,52 @@ button:disabled { opacity: 0.6; cursor: default; }
 .pg-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; margin: 8px 0; }
 .pg-label { color: var(--muted); font-size: 12px; min-width: 72px; }
 .final-model { font-size: 20px; font-weight: 700; word-break: break-all; white-space: normal; }
+/* sudo 提权 / 抓包控制区 */
+.toolbar-card {
+    display: flex; flex-wrap: wrap; gap: 10px 28px;
+    align-items: flex-start; margin: 14px 0 0;
+}
+.sudo-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.sudo-form input[type="password"] { width: 190px; }
+.capture-ctrl { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.capture-ctrl.off { opacity: 0.55; }
+.capture-ctrl input[type="number"] { width: 84px; padding: 8px; }
+.ctrl-label { color: var(--muted); font-size: 12px; }
+.ctrl-note { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
+.sudo-wrap .error-line, .capture-wrap .error-line { margin: 6px 0 0; }
 </style>
 </head>
 <body>
 <div class="container">
     <header>
         <h1>Impersonator 配置查看</h1>
-        <span class="badge badge-accent">只读</span>
+        <span id="sudo-badge" class="badge badge-accent">只读</span>
     </header>
 
     <p id="global-error" class="error-line hidden"></p>
+
+    <!-- sudo 提权 + 抓包定时开关（登录后由 config 驱动显隐） -->
+    <div id="sudo-card" class="card toolbar-card hidden">
+        <div class="sudo-wrap">
+            <form id="sudo-form" class="sudo-form hidden">
+                <input type="password" id="sudo-password" placeholder="sudo 口令" autocomplete="current-password" aria-label="sudo 提权口令">
+                <button type="submit" id="sudo-submit">提权</button>
+            </form>
+            <p id="sudo-error" class="error-line hidden"></p>
+        </div>
+        <div class="capture-wrap">
+            <div id="capture-ctrl" class="capture-ctrl">
+                <span class="ctrl-label">抓包</span>
+                <span id="capture-status" class="mono">已停止</span>
+                <input type="number" id="capture-minutes" min="1" step="1" value="15" aria-label="抓包时长（分钟）">
+                <span class="ctrl-label">分钟</span>
+                <button type="button" id="capture-start">开启</button>
+                <button type="button" id="capture-stop">立即停止</button>
+            </div>
+            <p id="capture-note" class="ctrl-note"></p>
+            <p id="capture-error" class="error-line hidden"></p>
+        </div>
+    </div>
 
     <div id="auth-card" class="card auth-card hidden">
         <h2>需要访问口令</h2>
@@ -215,6 +251,13 @@ button:disabled { opacity: 0.6; cursor: default; }
         }
         var data = null;
         try { data = await resp.json(); } catch (e) { data = null; }
+        // 全局包装增强：写接口 403 且文案含 sudo（未提权/已过期）→ 自动弹出提权表单。
+        // 401 → 登录的处理保留在各调用方（loadConfig 等）原模式分派
+        var method = options && options.method ? String(options.method).toUpperCase() : 'GET';
+        if (resp.status === 403 && method !== 'GET' && method !== 'HEAD'
+            && data && typeof data.error === 'string' && data.error.indexOf('sudo') !== -1) {
+            showSudoForm();
+        }
         return { status: resp.status, data: data };
     }
 
@@ -243,6 +286,20 @@ button:disabled { opacity: 0.6; cursor: default; }
     var pgFinalModel = document.getElementById('pg-final-model');
     var pgBackend = document.getElementById('pg-backend');
     var pgBackendWarn = document.getElementById('pg-backend-warn');
+
+    var sudoBadge = document.getElementById('sudo-badge');
+    var sudoCard = document.getElementById('sudo-card');
+    var sudoForm = document.getElementById('sudo-form');
+    var sudoPassword = document.getElementById('sudo-password');
+    var sudoSubmit = document.getElementById('sudo-submit');
+    var sudoError = document.getElementById('sudo-error');
+    var captureCtrl = document.getElementById('capture-ctrl');
+    var captureStatus = document.getElementById('capture-status');
+    var captureMinutes = document.getElementById('capture-minutes');
+    var captureStart = document.getElementById('capture-start');
+    var captureStop = document.getElementById('capture-stop');
+    var captureNote = document.getElementById('capture-note');
+    var captureError = document.getElementById('capture-error');
 
     // --- 区块 1：后端表格 ---
     function renderBackends(backends) {
@@ -435,6 +492,198 @@ button:disabled { opacity: 0.6; cursor: default; }
         }
     }
 
+    // --- 区块 4：sudo 提权徽标 + 抓包定时开关 ---
+    // 提权/抓包运行状态（模块级）：由 config 响应驱动，倒计时本地推算
+    var state = {
+        sudoEnabled: false, sudoActive: false, sudoExpiresAtMs: 0,
+        captureAvailable: false, captureEnabled: false, captureExpiresAtMs: 0,
+    };
+    var tickTimer = null;    // 全局唯一 1s 倒计时器（ensureTicker 保证单例，不叠加）
+    var expireRefreshAt = 0; // 到期触发重拉 config 的去抖时间戳
+
+    // 单位归一：sudo exp 为秒（JWT payload），capture expiresAt 为毫秒（Date.now 基准）。
+    // 1e12ms ≈ 2001-09，秒级时间戳（~1.7e9）与毫秒级（~1.7e12）以此分界
+    function toMs(v) { return v > 1e12 ? v : v * 1000; }
+
+    function fmtMMSS(ms) {
+        var total = Math.max(0, Math.ceil(ms / 1000));
+        var mm = Math.floor(total / 60);
+        var ss = total % 60;
+        return mm + ':' + (ss < 10 ? '0' + ss : String(ss));
+    }
+
+    function applyAdminState(data) {
+        var a = data.admin || {};
+        var c = data.capture || {};
+        state.sudoExpiresAtMs = toMs(a.sudoExpiresAt || 0);
+        // 本地先行降级：服务端秒级取整可比客户端晚不到 1s，避免徽标回跳与刷新循环
+        state.sudoActive = !!a.sudoActive && state.sudoExpiresAtMs > Date.now();
+        state.sudoEnabled = !!a.sudoEnabled;
+        state.captureAvailable = !!c.available;
+        state.captureExpiresAtMs = toMs(c.expiresAt || 0);
+        state.captureEnabled = !!c.enabled && state.captureExpiresAtMs > Date.now();
+    }
+
+    function sudoLive() {
+        return state.sudoEnabled && state.sudoActive && state.sudoExpiresAtMs > Date.now();
+    }
+
+    function renderBadge() {
+        if (!state.sudoEnabled) {
+            sudoBadge.textContent = 'sudo 未启用';
+            sudoBadge.className = 'badge';
+        } else if (sudoLive()) {
+            sudoBadge.textContent = '已提权·剩余 ' + fmtMMSS(state.sudoExpiresAtMs - Date.now());
+            sudoBadge.className = 'badge badge-ok';
+        } else {
+            sudoBadge.textContent = '只读';
+            sudoBadge.className = 'badge badge-accent';
+        }
+    }
+
+    function renderSudo() {
+        // 卡片只在具备 sudo 或抓包能力其一时才有意义，最小部署保持原页面观感；
+        // 已提权时收起表单（徽标承担状态展示），降级后自动重新出现
+        if (state.sudoEnabled || state.captureAvailable) show(sudoCard); else hide(sudoCard);
+        if (sudoLive()) hide(sudoForm); else if (state.sudoEnabled) show(sudoForm);
+    }
+
+    function renderCapture() {
+        var canOperate = sudoLive();
+        var running = state.captureEnabled && state.captureExpiresAtMs > Date.now();
+        if (!state.captureAvailable) {
+            captureStatus.textContent = '未配置目录';
+            captureNote.textContent = '需在 env 配置 CAPTURE_DIR';
+            captureCtrl.classList.add('off');
+            captureMinutes.disabled = true;
+            captureStart.disabled = true;
+            captureStop.disabled = true;
+            captureStart.textContent = '开启';
+            return;
+        }
+        captureCtrl.classList.remove('off');
+        captureMinutes.disabled = !canOperate;
+        captureStart.disabled = !canOperate;
+        captureStop.disabled = !canOperate || !running;
+        captureStart.textContent = running ? '续期' : '开启'; // 同一按钮：停→开启，运行中→重置截止时刻
+        captureStatus.textContent = running ? '运行中·剩余 ' + fmtMMSS(state.captureExpiresAtMs - Date.now()) : '已停止';
+        if (!state.sudoEnabled) captureNote.textContent = '需配置 SUDO_PASSWORD 后方可开启';
+        else if (!canOperate) captureNote.textContent = '提权后可操作';
+        else captureNote.textContent = '';
+    }
+
+    function renderAdminState() {
+        renderBadge();
+        renderSudo();
+        renderCapture();
+    }
+
+    // 写接口 403 且文案含 sudo 时由 fetchJSON 全局挂钩调用：弹出提权表单并聚焦输入框
+    function showSudoForm() {
+        if (!state.sudoEnabled) return; // “sudo 模式未启用”时无表单可弹，错误文案由调用方自行展示
+        show(sudoCard);
+        show(sudoForm);
+        sudoPassword.focus();
+    }
+
+    async function doSudo() {
+        hide(sudoError);
+        sudoSubmit.disabled = true;
+        sudoSubmit.textContent = '提权中…';
+        try {
+            var res = await fetchJSON('/_admin/api/sudo', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ password: sudoPassword.value }),
+            });
+            if (res.status === 200 && res.data && res.data.ok) {
+                sudoPassword.value = '';
+                await loadConfig(); // 立即重拉 config：徽标倒计时 + 抓包区解除只读
+            } else if (res.status === 401) {
+                setError(sudoError, '口令错误');
+            } else if (res.status === 429) {
+                var retry = res.data && res.data.retryAfter ? res.data.retryAfter : '?';
+                setError(sudoError, '尝试过多，' + retry + 's 后重试');
+            } else if (res.status === 403) {
+                setError(sudoError, '无法提权', res.data);
+            } else {
+                setError(sudoError, '提权失败（HTTP ' + res.status + '）', res.data);
+            }
+        } catch (e) {
+            sudoError.textContent = e.message;
+            show(sudoError);
+        } finally {
+            sudoSubmit.disabled = false;
+            sudoSubmit.textContent = '提权';
+        }
+    }
+
+    async function doCapture(start) {
+        hide(captureError);
+        captureStart.disabled = true;
+        captureStop.disabled = true;
+        try {
+            var body;
+            if (start) {
+                var mins = parseInt(captureMinutes.value, 10);
+                if (!(mins >= 1)) { // 空串/0/负数/NaN 均拦截，服务端仍是权威
+                    captureError.textContent = '时长需为正整数分钟';
+                    show(captureError);
+                    return;
+                }
+                body = { durationMin: mins };
+            } else {
+                body = { enabled: false };
+            }
+            var res = await fetchJSON('/_admin/api/capture', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+            });
+            if (res.status === 200 && res.data && res.data.ok) {
+                if (start && res.data.expiresAt) state.captureExpiresAtMs = toMs(res.data.expiresAt);
+                await loadConfig();
+            } else if (res.status === 401) {
+                setError(captureError, '会话已过期，请刷新页面重新登录');
+            } else if (res.status === 400) {
+                setError(captureError, '参数错误', res.data);
+            } else if (res.status === 403) {
+                // 文案含 sudo 时 fetchJSON 已自动弹出提权表单
+                setError(captureError, '无法操作', res.data);
+            } else {
+                setError(captureError, '操作失败（HTTP ' + res.status + '）', res.data);
+            }
+        } catch (e) {
+            captureError.textContent = e.message;
+            show(captureError);
+        } finally {
+            captureStart.disabled = false;
+            captureStop.disabled = false;
+            renderCapture(); // 恢复真实 disabled 语义（未运行时停止键应保持禁用）
+        }
+    }
+
+    function onTick() {
+        var expired = false;
+        if (state.sudoActive && state.sudoExpiresAtMs <= Date.now()) {
+            state.sudoActive = false;
+            expired = true;
+        }
+        if (state.captureEnabled && state.captureExpiresAtMs <= Date.now()) {
+            state.captureEnabled = false;
+            expired = true;
+        }
+        renderAdminState();
+        if (!expired || Date.now() - expireRefreshAt < 2000) return; // 去抖：秒级偏差下不重复重拉
+        expireRefreshAt = Date.now();
+        loadConfig(); // 到期自动降级：重拉 config 同步服务端权威状态
+    }
+
+    function ensureTicker() {
+        if (tickTimer) return; // 单一 1s 定时器：已存在则复用，绝不叠加
+        tickTimer = setInterval(onTick, 1000);
+    }
+
     // --- 鉴权与加载 ---
     async function loadConfig() {
         hide(globalError);
@@ -450,19 +699,27 @@ button:disabled { opacity: 0.6; cursor: default; }
             hide(authCard);
             show(pageContent);
             hide(pgResult);
+            applyAdminState(res.data);
             try {
                 renderBackends(res.data.backends);
                 renderEndpoints(res.data.endpoints);
                 fillEndpointSelect(res.data.endpoints);
                 updatePlaygroundState(res.data.endpoints);
+                renderAdminState();
             } catch (e) {
                 globalError.textContent = '页面渲染出错：' + e.message;
                 show(globalError);
             }
+            ensureTicker();
             return;
         }
         if (res.status === 401) {
             hide(pageContent);
+            hide(sudoCard);
+            // 清掉提权/抓包残影：登录页徽标回到固定“只读”，倒计时同步停止展示
+            state.sudoActive = false;
+            state.captureEnabled = false;
+            renderBadge();
             show(authCard);
             passwordInput.focus();
             return;
@@ -508,6 +765,13 @@ button:disabled { opacity: 0.6; cursor: default; }
     pgModel.addEventListener('keydown', function (ev) {
         if (ev.key === 'Enter') doResolve();
     });
+
+    sudoForm.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        doSudo();
+    });
+    captureStart.addEventListener('click', function () { doCapture(true); });
+    captureStop.addEventListener('click', function () { doCapture(false); });
 
     loadConfig();
 })();
