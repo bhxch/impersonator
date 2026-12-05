@@ -107,23 +107,33 @@ function issueSudo(password, ttlSec = 900) {
 }
 
 /**
- * 校验 sudo JWT：验签（timingSafeEqual）+ 验 exp + 验 sudo 标记
+ * 校验 sudo JWT 并返回 payload（{iat, exp, sudo:true}）：验签（timingSafeEqual）+ 验 exp + 验 sudo 标记；
+ * 无效/过期/签名不符返回 null。verifySudo 为其布尔投影，config 的 sudoExpiresAt 取 payload.exp。
  */
-function verifySudo(token, password) {
-    if (typeof token !== 'string') return false;
+function sudoPayload(token, password) {
+    if (typeof token !== 'string') return null;
     const parts = token.split('.');
-    if (parts.length !== 3) return false;
+    if (parts.length !== 3) return null;
     const [h, p, s] = parts;
-    if (!h || !p || !s) return false;
+    if (!h || !p || !s) return null;
     const expected = sign(sudoKey(password), `${h}.${p}`);
     const a = Buffer.from(s), b = Buffer.from(expected);
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
     try {
         const payload = JSON.parse(Buffer.from(p, 'base64url').toString('utf8'));
-        return payload.sudo === true && typeof payload.exp === 'number' && payload.exp > Math.floor(Date.now() / 1000);
+        return (payload.sudo === true && typeof payload.exp === 'number' && payload.exp > Math.floor(Date.now() / 1000))
+            ? payload
+            : null;
     } catch {
-        return false;
+        return null;
     }
+}
+
+/**
+ * 校验 sudo JWT（布尔）：验签 + 验 exp + 验 sudo 标记
+ */
+function verifySudo(token, password) {
+    return sudoPayload(token, password) !== null;
 }
 
 /**
@@ -211,4 +221,4 @@ function resolvePlayground(BACKENDS, ENDPOINTS, endpointPath, model) {
     };
 }
 
-module.exports = { maskToken, maskTokenForDisplay, issueSession, verifySession, issueSudo, verifySudo, resolveMapping, buildSanitizedConfig, resolvePlayground };
+module.exports = { maskToken, maskTokenForDisplay, issueSession, verifySession, issueSudo, verifySudo, sudoPayload, resolveMapping, buildSanitizedConfig, resolvePlayground };

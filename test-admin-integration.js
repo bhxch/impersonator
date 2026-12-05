@@ -10,6 +10,7 @@ const net = require('net');
 const { spawn } = require('child_process');
 
 const PASSWORD = 'integ-pass-123';
+const SUDO_PASS = 'integ-sudo-pass-456';
 const BACKEND_API_KEY = 'sk-integ-secret-9876';
 const INBOUND_BEARER = 'inbound-bearer-integ-1234567890';
 
@@ -104,6 +105,7 @@ before(async () => {
         LISTEN_HOST: '127.0.0.1',
         LISTEN_PORT: String(port),
         ADMIN_PASSWORD: PASSWORD,
+        SUDO_PASSWORD: SUDO_PASS,
         BACKENDS: JSON.stringify({
             up: { target: `http://127.0.0.1:${echoPort}`, protocol: 'openai', apiKey: BACKEND_API_KEY },
         }),
@@ -429,5 +431,208 @@ describe('代理路径回归', () => {
         assert.equal(rec.path, '/v1/chat/completions', 'anthropic /messages 应转换为 /chat/completions 且前缀已剥离');
         const body = JSON.parse(rec.body);
         assert.equal(body.model, 'glm-5.3-flash', 'opus* 应映射为 glm-5.3-flash 后转发');
+    });
+});
+
+// ---------- config 扩展：rev / admin / capture（主实例，spawn env 已配 SUDO_PASSWORD） ----------
+describe('config 扩展与 sudo 状态', () => {
+    it('config 响应含 rev/admin/capture 且无任何秘密', async () => {
+        const cookie = await getAdminCookie();
+        const r = await fetch(`${baseUrl}/_admin/api/config`, { headers: { Cookie: cookie } });
+        assert.equal(r.status, 200);
+        const text = await r.text();
+        assert.ok(!text.includes(SUDO_PASS), 'config 不应泄漏 SUDO_PASSWORD 明文');
+        assert.ok(!text.includes(BACKEND_API_KEY), 'config 不应泄漏后端 apiKey 明文');
+        const cfg = JSON.parse(text);
+        assert.match(cfg.rev, /^\d+-\d+$/, 'rev 应为 <启动时刻>-<成功 reload 计数> 格式');
+        assert.equal(cfg.admin.sudoEnabled, true, '配置了 SUDO_PASSWORD → sudoEnabled true');
+        assert.equal(cfg.admin.sudoActive, false, '无 sudo cookie → sudoActive false');
+        assert.equal(cfg.admin.sudoExpiresAt, 0, '无 sudo cookie → sudoExpiresAt 0');
+        assert.equal(cfg.admin.endpointsFileAvailable, false, '未配 ENDPOINTS_FILE → endpointsFileAvailable false');
+        assert.deepEqual(cfg.capture, { available: false, enabled: false, expiresAt: 0 }, 'capture 占位形状应稳定（Task 11 接线前硬编码）');
+    });
+
+    it('sudo cookie 注入后 config 报 sudoActive true 与 exp（epoch 秒）', async () => {
+        const adminCookie = await getAdminCookie();
+        const sr = await fetch(`${baseUrl}/_admin/api/sudo`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: SUDO_PASS }),
+        });
+        assert.equal(sr.status, 200, '正确 sudo 口令应 200');
+        const sudoCookie = cookieOf(sr);
+        assert.ok(sudoCookie.startsWith('admin_sudo='), '应种 admin_sudo cookie');
+        const r = await fetch(`${baseUrl}/_admin/api/config`, { headers: { Cookie: `${adminCookie}; ${sudoCookie}` } });
+        assert.equal(r.status, 200);
+        const cfg = await r.json();
+        assert.equal(cfg.admin.sudoActive, true, '带有效 sudo cookie → sudoActive true');
+        assert.ok(cfg.admin.sudoExpiresAt > Math.floor(Date.now() / 1000), 'sudoExpiresAt 应为未来 epoch 秒');
+        assert.ok(cfg.admin.sudoExpiresAt <= Math.floor(Date.now() / 1000) + 900, 'sudoExpiresAt 不应超过 15 分钟 TTL');
+    });
+});
+
+// ---------- sudo 提权与日志 API（独立实例：隔离限流计数；SIGHUP 走降级路径但必产一条 warn 日志） ----------
+describe('sudo 提权与日志 API', () => {
+    let sudoChild = null;
+    let sudoUrl = '';
+    let sudoSessionCookie = ''; // describe 内顺序复用：logs 用例登录一次
+    let logsLastSeq = 0;        // 首次拉取的 lastSeq，供 SIGHUP 增量断言
+
+    before(async () => {
+        const port = await findFreePort(18499);
+        sudoUrl = `http://127.0.0.1:${port}`;
+        const env = {
+            ...process.env,
+            LISTEN_HOST: '127.0.0.1',
+            LISTEN_PORT: String(port),
+            ADMIN_PASSWORD: PASSWORD,
+            SUDO_PASSWORD: SUDO_PASS,
+            ENV_FILE: '', // 无 ENV_FILE：SIGHUP 走"均不可读降级"路径，必产一条 console.warn 日志
+            BACKENDS: JSON.stringify({}),
+            ENDPOINTS: JSON.stringify([]),
+        };
+        sudoChild = spawn('bun', ['impersonator.js'], { env, cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'] });
+        sudoChild.stdout.resume();
+        sudoChild.stderr.resume();
+        await waitFor(async () => {
+            const r = await fetch(`${sudoUrl}/_admin`);
+            if (r.status !== 200) throw new Error(`status ${r.status}`);
+        }, 15000, 'sudo/logs 测试服务启动');
+    });
+
+    after(async () => {
+        if (sudoChild) {
+            sudoChild.kill('SIGTERM');
+            await new Promise(resolve => {
+                if (sudoChild.exitCode !== null) return resolve();
+                sudoChild.once('exit', resolve);
+                setTimeout(() => { try { sudoChild.kill('SIGKILL'); } catch {} resolve(); }, 2000);
+            });
+        }
+    });
+
+    it('sudo 路由无需登录态（置于会话鉴权前）：错口令 → 401 Wrong password', async () => {
+        const r = await fetch(`${sudoUrl}/_admin/api/sudo`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: 'wrong-sudo-pass' }),
+        });
+        assert.equal(r.status, 401, '错口令应 401');
+        const body = await r.json();
+        assert.equal(body.error, 'Wrong password', '应到达口令比对（若被会话鉴权拦截则为 Unauthorized）');
+    });
+
+    it('正确口令（无会话）→ Set-Cookie admin_sudo 含 HttpOnly/Path=/_admin/SameSite=Lax/Max-Age=900，body {ok:true,expiresAt}', async () => {
+        const r = await fetch(`${sudoUrl}/_admin/api/sudo`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: SUDO_PASS }),
+        });
+        assert.equal(r.status, 200, '正确口令且无会话也应 200（无需登录态）');
+        const body = await r.json();
+        assert.equal(body.ok, true);
+        assert.ok(Number.isInteger(body.expiresAt) && body.expiresAt > Math.floor(Date.now() / 1000), 'expiresAt 应为未来 epoch 秒');
+        assert.ok(body.expiresAt <= Math.floor(Date.now() / 1000) + 900, 'expiresAt 不应超过 900 秒');
+        const sc = r.headers.get('set-cookie');
+        assert.ok(sc, '应包含 Set-Cookie 头');
+        assert.ok(sc.includes('admin_sudo='), '应种 admin_sudo cookie');
+        for (const flag of ['HttpOnly', 'Path=/_admin', 'SameSite=Lax', 'Max-Age=900']) {
+            assert.ok(sc.includes(flag), `cookie 应含 ${flag}`);
+        }
+        assert.ok(!sc.includes('Secure'), '未配 ADMIN_COOKIE_SECURE 不应带 Secure');
+    });
+
+    it('未配置 SUDO_PASSWORD（open 模式）→ 403 sudo 模式未启用且不种 cookie', async () => {
+        const port = await findFreePort(18549);
+        const openUrl = `http://127.0.0.1:${port}`;
+        const c = spawn('bun', ['impersonator.js'], {
+            env: { ...process.env, LISTEN_HOST: '127.0.0.1', LISTEN_PORT: String(port), BACKENDS: '{}', ENDPOINTS: '[]', ENV_FILE: '' },
+            cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        c.stdout.resume();
+        c.stderr.resume();
+        try {
+            await waitFor(async () => {
+                const r = await fetch(`${openUrl}/_admin`);
+                if (r.status !== 200) throw new Error(`status ${r.status}`);
+            }, 15000, 'open 模式实例启动');
+            const r = await fetch(`${openUrl}/_admin/api/sudo`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ password: 'x' }),
+            });
+            assert.equal(r.status, 403, '未配置 sudoPassword 应 403');
+            const body = await r.json();
+            assert.equal(body.error, 'sudo 模式未启用');
+            assert.equal(r.headers.get('set-cookie'), null, '403 不应种任何 cookie');
+        } finally {
+            c.kill('SIGKILL');
+        }
+    });
+
+    it('logs: 无会话 → 401', async () => {
+        const r = await fetch(`${sudoUrl}/_admin/api/logs`);
+        assert.equal(r.status, 401, 'logs 需 admin 会话');
+    });
+
+    it('logs: 有会话 → {entries,lastSeq}，seq 严格递增，增量 since 后为空', async () => {
+        const lr = await fetch(`${sudoUrl}/_admin/api/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: PASSWORD }),
+        });
+        assert.equal(lr.status, 200, 'login 应成功');
+        sudoSessionCookie = cookieOf(lr);
+
+        const r = await fetch(`${sudoUrl}/_admin/api/logs`, { headers: { Cookie: sudoSessionCookie } });
+        assert.equal(r.status, 200);
+        const out = await r.json();
+        assert.ok(Array.isArray(out.entries), 'entries 应为数组');
+        assert.ok(Number.isInteger(out.lastSeq), 'lastSeq 应为整数');
+        assert.ok(out.entries.length > 0, '启动日志应已在缓冲中（logbuf 已接线）');
+        let prev = 0;
+        for (const e of out.entries) {
+            assert.ok(e.seq > prev, 'entries 应按 seq 升序且不重复');
+            assert.ok(typeof e.t === 'string' && typeof e.level === 'string' && typeof e.msg === 'string', '条目应含 t/level/msg');
+            prev = e.seq;
+        }
+        assert.equal(out.entries[out.entries.length - 1].seq, out.lastSeq, 'lastSeq 应等于最新条目 seq');
+        logsLastSeq = out.lastSeq;
+
+        const r2 = await fetch(`${sudoUrl}/_admin/api/logs?since=${logsLastSeq}`, { headers: { Cookie: sudoSessionCookie } });
+        const out2 = await r2.json();
+        assert.deepEqual(out2.entries, [], 'since=lastSeq 增量拉取应为空');
+        assert.equal(out2.lastSeq, logsLastSeq, '空闲期 lastSeq 不变');
+    });
+
+    it('logs: SIGHUP 后增量拉取可见新条目（lastSeq 增长）', async () => {
+        const since = logsLastSeq;
+        sudoChild.kill('SIGHUP');
+        await waitFor(async () => {
+            const r = await fetch(`${sudoUrl}/_admin/api/logs?since=${since}`, { headers: { Cookie: sudoSessionCookie } });
+            assert.equal(r.status, 200);
+            const out = await r.json();
+            assert.ok(out.entries.length >= 1, 'SIGHUP 后应有新日志条目');
+            for (const e of out.entries) assert.ok(e.seq > since, '增量条目 seq 应大于 since');
+            assert.ok(out.lastSeq > since, 'lastSeq 应增长');
+        }, 5000, 'SIGHUP 日志出现');
+    });
+
+    it('连续 5 次错口令后第 6 次 429（与登录共享限流；置于最后避免锁定污染前序用例）', async () => {
+        for (let i = 0; i < 5; i++) {
+            const r = await fetch(`${sudoUrl}/_admin/api/sudo`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ password: 'wrong-sudo-pass' }),
+            });
+            assert.equal(r.status, 401, `第 ${i + 1} 次错误口令应 401`);
+        }
+        const locked = await fetch(`${sudoUrl}/_admin/api/sudo`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: SUDO_PASS }),
+        });
+        assert.equal(locked.status, 429, '锁定期间即便口令正确也应 429');
+        assert.ok(locked.headers.get('retry-after'), '429 应带 Retry-After 头');
     });
 });

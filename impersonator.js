@@ -8,10 +8,12 @@ const fs = require('fs');
 const path = require('path');
 const converter = require('./converter');
 const admin = require('./admin');
+const logbuf = require('./logbuf');
 
 // --- 1. 配置加载(快照) ---
 const configMod = require('./config');
 const ADMIN_COOKIE = 'admin_session';
+const SUDO_COOKIE = 'admin_sudo';
 const MAX_BODY_SIZE = 100 * 1024 * 1024; // 100MB:全量缓冲+JSON.parse 内存峰值同步升高,属有意取舍
 
 // 配置代数(rev):启动秒级时间戳 + 成功重载计数;reload 失败保旧配置时代数不变,
@@ -77,6 +79,10 @@ try {
     process.exit(1);
 }
 
+// --- 1.1 日志环形缓冲:config 快照可用后安装(seq 纪元从 0 开始);
+// 运行期只 reset 不 install——install 会清缓冲并归零 seq,错乱增量拉取的客户端 ---
+logbuf.install(config.log.bufferSize);
+
 // --- 1.5 配置热重载(SIGHUP,全部同步) ---
 function refreshAdminHtml() {
     try {
@@ -129,6 +135,7 @@ function reloadConfig() {
     if (authChanged.length) console.log(`[${new Date().toISOString()}] 鉴权变更: ${authChanged.join(' ')}`);
     config = next; // 单次赋值原子替换;在途请求持旧快照跑完,新请求用新配置
     revCounter++; // 新配置代数生效;上面的失败路径不经过此处,rev 保持不变
+    logbuf.reset(next.log.bufferSize); // 清缓冲并随新配置调容量;seq 单调不归零,增量客户端无感
     refreshAdminHtml();
     console.log(`[${new Date().toISOString()}] 配置已重载: ${next.endpoints.length} 个端点, ${Object.keys(next.backends).length} 个后端`);
 }
@@ -221,6 +228,34 @@ function adminJson(res, code, obj) {
     res.end(JSON.stringify(obj));
 }
 
+// 登录与提权共用的口令校验链：先查 IP 锁定（读 body 之前），再 sha256 + timingSafeEqual 比对；
+// 失败计共享限流计数并写 401，成功清零计数。返回 false 表示响应已写完，调用方直接返回。
+async function verifyPasswordGate(req, res, password) {
+    const ip = loginClientKey(req);
+    const now = Date.now();
+    if (isLoginLocked(ip, now)) {
+        const rec = loginFailures.get(ip);
+        const retryAfter = Math.max(1, Math.ceil((rec.lockedUntil - now) / 1000));
+        res.writeHead(429, {
+            'Content-Type': 'application/json',
+            'Cache-Control': 'no-store',
+            'Retry-After': String(retryAfter),
+        });
+        res.end(JSON.stringify({ error: 'Too many failed attempts, try again later', retryAfter }));
+        return false;
+    }
+    const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+    const a = crypto.createHash('sha256').update(typeof body.password === 'string' ? body.password : '').digest();
+    const b = crypto.createHash('sha256').update(password).digest();
+    if (!crypto.timingSafeEqual(a, b)) {
+        recordLoginFailure(ip, now);
+        adminJson(res, 401, { error: 'Wrong password' });
+        return false;
+    }
+    clearLoginFailures(ip);
+    return true;
+}
+
 async function handleAdminRequest(req, res, pathname, cfg) {
     try {
         // 页面本体：总是返回，401 由页面 JS 处理
@@ -240,27 +275,7 @@ async function handleAdminRequest(req, res, pathname, cfg) {
 
         if (pathname === '/_admin/api/login' && req.method === 'POST') {
             if (!cfg.admin.password) return adminJson(res, 200, { ok: true, openMode: true });
-            const ip = loginClientKey(req);
-            const now = Date.now();
-            if (isLoginLocked(ip, now)) {
-                const rec = loginFailures.get(ip);
-                const retryAfter = Math.max(1, Math.ceil((rec.lockedUntil - now) / 1000));
-                res.writeHead(429, {
-                    'Content-Type': 'application/json',
-                    'Cache-Control': 'no-store',
-                    'Retry-After': String(retryAfter),
-                });
-                res.end(JSON.stringify({ error: 'Too many failed attempts, try again later', retryAfter }));
-                return;
-            }
-            const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
-            const a = crypto.createHash('sha256').update(typeof body.password === 'string' ? body.password : '').digest();
-            const b = crypto.createHash('sha256').update(cfg.admin.password).digest();
-            if (!crypto.timingSafeEqual(a, b)) {
-                recordLoginFailure(ip, now);
-                return adminJson(res, 401, { error: 'Wrong password' });
-            }
-            clearLoginFailures(ip);
+            if (!(await verifyPasswordGate(req, res, cfg.admin.password))) return;
             const token = admin.issueSession(cfg.admin.password, 7 * 24 * 3600);
             res.writeHead(200, {
                 'Content-Type': 'application/json',
@@ -271,10 +286,43 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             return;
         }
 
+        // 提权路由：无需登录态（置于 checkAdminAuth 之前——写权限永远有且只有一把钥匙，
+        // open 模式下写接口也被 sudo 口令挡住），失败与登录共享同一套 IP 限流
+        if (pathname === '/_admin/api/sudo' && req.method === 'POST') {
+            if (!cfg.admin.sudoPassword) return adminJson(res, 403, { error: 'sudo 模式未启用' });
+            if (!(await verifyPasswordGate(req, res, cfg.admin.sudoPassword))) return;
+            const token = admin.issueSudo(cfg.admin.sudoPassword, 900);
+            res.writeHead(200, {
+                'Content-Type': 'application/json',
+                'Cache-Control': 'no-store',
+                'Set-Cookie': `${SUDO_COOKIE}=${token}; HttpOnly; Path=/_admin; SameSite=Lax; Max-Age=900${cfg.admin.cookieSecure ? '; Secure' : ''}`,
+            });
+            res.end(JSON.stringify({ ok: true, expiresAt: Math.floor(Date.now() / 1000) + 900 }));
+            return;
+        }
+
         if (!checkAdminAuth(req, cfg)) return adminJson(res, 401, { error: 'Unauthorized' });
 
         if (pathname === '/_admin/api/config' && req.method === 'GET') {
-            return adminJson(res, 200, admin.buildSanitizedConfig(cfg.backends, cfg.endpoints));
+            // sudo 状态从 cookie payload 取 exp 供 UI 倒计时；响应不含任何秘密（sudoPassword 永不出服务端）
+            const sudo = admin.sudoPayload(parseCookies(req)[SUDO_COOKIE], cfg.admin.sudoPassword);
+            return adminJson(res, 200, {
+                ...admin.buildSanitizedConfig(cfg.backends, cfg.endpoints),
+                rev: currentRev(),
+                admin: {
+                    sudoEnabled: !!cfg.admin.sudoPassword,
+                    sudoActive: !!sudo,
+                    sudoExpiresAt: sudo ? sudo.exp : 0,
+                    // spec §5.3："ENDPOINTS_FILE 已配置"即可用，独立于 sudo 是否启用
+                    endpointsFileAvailable: !!process.env.ENDPOINTS_FILE,
+                },
+                // Task 11 接线后由 capture 状态机驱动
+                capture: { available: !!cfg.capture.dir, enabled: false, expiresAt: 0 },
+            });
+        }
+        if (pathname === '/_admin/api/logs' && req.method === 'GET') {
+            const since = parseInt(new URL(req.url, 'http://localhost').searchParams.get('since'), 10) || 0;
+            return adminJson(res, 200, logbuf.entries(since));
         }
         if (pathname === '/_admin/api/resolve' && req.method === 'POST') {
             const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
