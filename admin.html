@@ -2869,8 +2869,8 @@ input[type="checkbox"], input[type="radio"] {
                 return;
             }
             var ingested = ingestCapEntries(res.data.entries);
-            if (lastSeq !== null) capSince = Math.max(capSince || 0, lastSeq);
-            else if (ingested.added.length) capSince = Math.max(capSince || 0, ingested.added[ingested.added.length - 1].seq);
+            if (lastSeq !== null) capSince = Math.max(capSince, lastSeq);
+            else if (ingested.added.length) capSince = Math.max(capSince, ingested.added[ingested.added.length - 1].seq);
             if (ingested.trimmed) pruneCapDomStart(ingested.removed); // 裁剪走增量裁首，不全量重建
             appendCapRows(ingested.added);
         } catch (e) {
