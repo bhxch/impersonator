@@ -428,6 +428,17 @@ input[type="checkbox"], input[type="radio"] {
     function hide(node) { node.classList.add('hidden'); }
     function isNull(v) { return v === null || v === undefined; }
 
+    // 值脏检查写：ticker 每秒全量走 renderAdminState，倒计时文案多数时刻不变，
+    // textContent/className 同值赋值在浏览器里仍走节点失效/属性变更路径，秒表场景
+    // 纯属浪费——先比对节点现值，未变即跳过 DOM 写（仅限纯文本叶子节点）
+    function setText(node, text) {
+        var s = String(text);
+        if (node.textContent !== s) node.textContent = s;
+    }
+    function setClass(node, cls) {
+        if (node.className !== cls) node.className = cls;
+    }
+
     function setError(node, prefix, data) {
         node.textContent = data && data.error ? prefix + '：' + data.error : prefix;
         show(node);
@@ -631,6 +642,12 @@ input[type="checkbox"], input[type="radio"] {
         item.appendChild(el('span', 'inbound-label', label));
         var base = serverBaseCred(i, f);
         var cur = working[i][f];
+        if (!isNull(base) && !credBaseResolvable(i)) {
+            // 基线掩码存在但保存时继承不可达（复制未保存复制体/复制已改名端点）：
+            // 不展示掩码（避免虚假继承承诺），改显待定态
+            item.appendChild(el('span', 'muted', '凭据待保存'));
+            return item;
+        }
         if (isNull(base)) item.appendChild(el('span', 'muted', '未配置'));
         else item.appendChild(el('code', 'mono', base));
         if (typeof cur === 'string' && cur !== base) item.appendChild(badge('新值待保存', 'badge-accent'));
@@ -876,7 +893,10 @@ input[type="checkbox"], input[type="radio"] {
         var a = data.admin || {};
         var c = data.capture || {};
         state.sudoExpiresAtMs = toMs(a.sudoExpiresAt || 0);
-        // 本地先行降级：服务端秒级取整可比客户端晚不到 1s，避免徽标回跳与刷新循环
+        // 本地先行降级：服务端秒级取整可比客户端晚不到 1s，避免徽标回跳与刷新循环。
+        // 有意取舍：客户端时钟超前时本地会提前降级（按钮提前禁用、可编辑提示消失），
+        // 但服务端凭 JWT exp 权威判定写操作仍被接受，且到期重拉 config 即自愈对齐——
+        // 前端只求显示不撒谎（宁可早降级不可假提权），不与服务器做时钟同步
         state.sudoActive = !!a.sudoActive && state.sudoExpiresAtMs > Date.now();
         state.sudoEnabled = !!a.sudoEnabled;
         state.endpointsFileAvailable = !!a.endpointsFileAvailable;
@@ -891,14 +911,14 @@ input[type="checkbox"], input[type="radio"] {
 
     function renderBadge() {
         if (!state.sudoEnabled) {
-            sudoBadge.textContent = 'sudo 未启用';
-            sudoBadge.className = 'badge';
+            setText(sudoBadge, 'sudo 未启用');
+            setClass(sudoBadge, 'badge');
         } else if (sudoLive()) {
-            sudoBadge.textContent = '已提权·剩余 ' + fmtMMSS(state.sudoExpiresAtMs - Date.now());
-            sudoBadge.className = 'badge badge-ok';
+            setText(sudoBadge, '已提权·剩余 ' + fmtMMSS(state.sudoExpiresAtMs - Date.now()));
+            setClass(sudoBadge, 'badge badge-ok');
         } else {
-            sudoBadge.textContent = '只读';
-            sudoBadge.className = 'badge badge-accent';
+            setText(sudoBadge, '只读');
+            setClass(sudoBadge, 'badge badge-accent');
         }
     }
 
@@ -913,24 +933,24 @@ input[type="checkbox"], input[type="radio"] {
         var canOperate = sudoLive();
         var running = state.captureEnabled && state.captureExpiresAtMs > Date.now();
         if (!state.captureAvailable) {
-            captureStatus.textContent = '未配置目录';
-            captureNote.textContent = '需在 env 配置 CAPTURE_DIR';
+            setText(captureStatus, '未配置目录');
+            setText(captureNote, '需在 env 配置 CAPTURE_DIR');
             captureCtrl.classList.add('off');
             captureMinutes.disabled = true;
             captureStart.disabled = true;
             captureStop.disabled = true;
-            captureStart.textContent = '开启';
+            setText(captureStart, '开启');
             return;
         }
         captureCtrl.classList.remove('off');
         captureMinutes.disabled = !canOperate;
         captureStart.disabled = !canOperate;
         captureStop.disabled = !canOperate || !running;
-        captureStart.textContent = running ? '续期' : '开启'; // 同一按钮：停→开启，运行中→重置截止时刻
-        captureStatus.textContent = running ? '运行中·剩余 ' + fmtMMSS(state.captureExpiresAtMs - Date.now()) : '已停止';
-        if (!state.sudoEnabled) captureNote.textContent = '需配置 SUDO_PASSWORD 后方可开启';
-        else if (!canOperate) captureNote.textContent = '提权后可操作';
-        else captureNote.textContent = '';
+        setText(captureStart, running ? '续期' : '开启'); // 同一按钮：停→开启，运行中→重置截止时刻
+        setText(captureStatus, running ? '运行中·剩余 ' + fmtMMSS(state.captureExpiresAtMs - Date.now()) : '已停止');
+        if (!state.sudoEnabled) setText(captureNote, '需配置 SUDO_PASSWORD 后方可开启');
+        else if (!canOperate) setText(captureNote, '提权后可操作');
+        else setText(captureNote, '');
     }
 
     function renderAdminState() {
@@ -969,6 +989,9 @@ input[type="checkbox"], input[type="radio"] {
                 setError(sudoError, '尝试过多，' + retry + 's 后重试');
             } else if (res.status === 403) {
                 setError(sudoError, '无法提权', res.data);
+            } else if (res.status === 200) {
+                // 200 但响应体缺 ok 标记：协议形态异常而非提权被拒（“提权失败（HTTP 200）”自相矛盾）
+                setError(sudoError, '提权响应异常，请重试', res.data);
             } else {
                 setError(sudoError, '提权失败（HTTP ' + res.status + '）', res.data);
             }
@@ -1148,6 +1171,16 @@ input[type="checkbox"], input[type="radio"] {
         return bi >= 0 && lastSaved && lastSaved[bi] ? lastSaved[bi][f] : null;
     }
 
+    // 凭据基线在保存时是否真实可达：matchPath（originalPaths[i]）须命中基线身份的现 path
+    // （服务端 mergeCredentials 按旧配置按 path 查找继承来源）。复制“未保存复制体”
+    // （matchPath 指向同批新增 path）或复制已改名端点（matchPath 指向新 path）时不可达，
+    // 卡片若照常展示源掩码即承诺了不会发生的凭据继承
+    function credBaseResolvable(i) {
+        var bi = baseIdx[i];
+        if (bi < 0 || !lastSaved || !lastSaved[bi]) return false;
+        return lastSaved[bi].path === originalPaths[i];
+    }
+
     // 从服务端数据重建工作副本，并清空筛选/选中/横幅等派生状态
     function resetEditState() {
         working = serverEndpoints.map(normalizeEp);
@@ -1177,24 +1210,24 @@ input[type="checkbox"], input[type="radio"] {
             renderBulkBar();
         }
         if (!state.endpointsFileAvailable) {
-            epEditNote.textContent = '需在 env 配置 ENDPOINTS_FILE 后方可网页编辑';
+            setText(epEditNote, '需在 env 配置 ENDPOINTS_FILE 后方可网页编辑');
             show(epEditNote);
             hide(epToolbar);
             return;
         }
         if (!state.sudoEnabled) {
-            epEditNote.textContent = '需提权后方可网页编辑（未配置 SUDO_PASSWORD）';
+            setText(epEditNote, '需提权后方可网页编辑（未配置 SUDO_PASSWORD）');
             show(epEditNote);
             hide(epToolbar);
             return;
         }
         show(epToolbar);
         if (sudoLive()) {
-            epEditNote.textContent = '';
+            setText(epEditNote, '');
             hide(epEditNote);
         } else {
             // 可编辑（仅内存），保存时才需要提权会话；PUT 403 会自动弹出提权表单
-            epEditNote.textContent = '未提权：可编辑、排序与批量操作，保存时需先提权';
+            setText(epEditNote, '未提权：可编辑、排序与批量操作，保存时需先提权');
             show(epEditNote);
         }
         var dirty = isDirty();
@@ -1202,7 +1235,7 @@ input[type="checkbox"], input[type="radio"] {
         setHidden(epSave, !dirty); // 保存中保持可见（disabled + “保存中…”文案），仅无脏时隐藏
         setHidden(epDiscard, !dirty);
         if (saveBannerText) {
-            epSaveBanner.textContent = saveBannerText;
+            setText(epSaveBanner, saveBannerText);
             show(epSaveBanner);
         } else {
             hide(epSaveBanner);
@@ -1386,9 +1419,21 @@ input[type="checkbox"], input[type="radio"] {
             return 'keep';
         };
         var sync = function () { setHidden(valInput, currentMode() !== 'set'); };
-        rKeep.addEventListener('change', sync);
-        if (rClear) rClear.addEventListener('change', sync);
-        rSet.addEventListener('change', sync);
+        // 从“输入新值”切走且输入框尚有未提交明文：confirm 确认丢弃，不静默清空
+        //（此前直接切回 keep/clear 后 applyEndpointForm 会无声丢弃已输入明文）
+        var onModeChange = function () {
+            if (currentMode() !== 'set' && valInput.value !== '') {
+                if (!confirm('输入框中尚未保存的凭据明文将被丢弃，确认切换？')) {
+                    rSet.checked = true; // 撤销切换；程序化赋值不触发 change，不会递归
+                } else {
+                    valInput.value = '';
+                }
+            }
+            sync();
+        };
+        rKeep.addEventListener('change', onModeChange);
+        if (rClear) rClear.addEventListener('change', onModeChange);
+        rSet.addEventListener('change', onModeChange);
         sync();
         editForm.appendChild(wrap);
         return { mode: currentMode, value: function () { return valInput.value; } };
@@ -1434,6 +1479,7 @@ input[type="checkbox"], input[type="radio"] {
 
         var mraInput = document.createElement('input');
         mraInput.type = 'number';
+        mraInput.min = '0'; // 客户端拦负数（原生约束校验），服务端校验仍权威
         mraInput.value = (isNew || isNull(src.maxRetryAfter)) ? '' : String(src.maxRetryAfter);
         mraInput.placeholder = '可空';
         editForm.appendChild(formRow('maxRetryAfter', mraInput));
@@ -1875,6 +1921,7 @@ input[type="checkbox"], input[type="radio"] {
     var logEntries = [];    // 全量缓存（seq 升序）；级别/类型过滤是视图层行为
     var logSince = null;    // 增量游标（最近一条 seq）；null=尚未拉过（首发 since=0）
     var logPaused = false;  // 暂停 = 跳过增量拉取，保留本地视图
+    var logCleared = false; // 用户清屏标记：区分“视图已清空但服务端仍有（游标保留）”与服务端本就无日志
     var logAutoScroll = true;
     var logFailing = false; // 连续失败只提示一次，恢复成功即清除
     var logFetching = false; // 轮询防重入：上一次请求未返回时跳过本轮
@@ -1940,7 +1987,7 @@ input[type="checkbox"], input[type="radio"] {
 
     // 行内强调区间收集（只读正则扫描，命中区间合并后统一构建节点）：
     // [IP] 段（IPv4/IPv6 可带端口；ISO 时间戳含 -/T/Z 不会误中）、`后端返回 \d+` 状态码、
-    // Retry-After 值（\d+s）、映射行的 `X -> Y` 两段模型名。
+    // Retry-After 值（\d+s，仅限流行）、映射行的 `X -> Y` 两段模型名。
     // 任何正则异常由 buildLogLine 的 try/catch 兜底整行纯文本，绝不崩页
     function collectRanges(msg, re, out) {
         var m;
@@ -1960,7 +2007,9 @@ input[type="checkbox"], input[type="radio"] {
         var ranges = [];
         collectRanges(msg, RE_LOG_IP, ranges);
         collectRanges(msg, RE_LOG_STATUS, ranges);
-        collectRanges(msg, RE_LOG_RETRY, ranges);
+        // Retry-After 值强调仅限流行：RE_LOG_RETRY 是宽匹配（任意 \d+s），任意行套用会把
+        // “已重试 128s”之类时长数字误加粗（限流判定与 classifyType 同源：msg 含‘限流’）
+        if (typeof msg === 'string' && msg.indexOf('限流') !== -1) collectRanges(msg, RE_LOG_RETRY, ranges);
         if (type === 'mapping') collectRanges(msg, RE_LOG_MODEL, ranges); // 模型名两段仅映射行强调
         ranges.sort(function (a, b) { return a[0] - b[0] || a[1] - b[1]; });
         var merged = [];
@@ -2011,7 +2060,9 @@ input[type="checkbox"], input[type="radio"] {
     function updateLogMeta() {
         var shown = shownCount();
         if (logEntries.length === 0) {
-            logEmpty.textContent = '暂无日志（等待服务端产生）';
+            // 两种空态分开说：用户清屏后服务端缓冲未动、游标保留（新条目将继续出现），
+            // 与服务端本就没有日志不是一回事
+            logEmpty.textContent = logCleared ? '视图已清空（新条目将继续出现）' : '暂无日志（等待服务端产生）';
             show(logEmpty);
         } else if (shown === 0) {
             logEmpty.textContent = '无匹配当前筛选的日志';
@@ -2121,16 +2172,20 @@ input[type="checkbox"], input[type="radio"] {
             if (logSince !== null && lastSeq !== null && lastSeq < logSince) {
                 logEntries = [];
                 logSince = 0;
+                logCleared = false; // 纪元重置是另一种空态（服务端重启、即将全量重拉），不复用清屏文案
                 rerenderLog();
                 return;
             }
             var ingested = ingestEntries(res.data.entries);
+            if (ingested.added.length) logCleared = false; // 有新条目即回到常规态
             // 游标推进到本页末条而非全局 lastSeq：服务端单次响应截 500 条（spec §5.5），
             // 直接跳全局值会越过本页未含的中段条目；非截断时末条 seq 恒等于全局 lastSeq，
             // 空页无末条才回落到全局值（此时二者相等）
             var page = res.data.entries;
-            if (page.length) logSince = Math.max(logSince || 0, page[page.length - 1].seq);
-            else if (lastSeq !== null) logSince = Math.max(logSince || 0, lastSeq);
+            // logSince 只有两态：null（首发）或 number；Math.max 的 ToNumber(null)=0 已兜底
+            // 首发分支，不再写 `|| 0`（0 是合法游标值，那样写读起来像缺失、属歧义）
+            if (page.length) logSince = Math.max(logSince, page[page.length - 1].seq);
+            else if (lastSeq !== null) logSince = Math.max(logSince, lastSeq);
             if (ingested.trimmed) rerenderLog(); // 裁剪发生即全量重绘：DOM 行数与缓存同步收敛到上限内
             else appendLogLines(ingested.added);
         } catch (e) {
@@ -2155,6 +2210,7 @@ input[type="checkbox"], input[type="radio"] {
     });
     logClearBtn.addEventListener('click', function () {
         logEntries = []; // 仅本地清空视图与缓存；since 游标保留，服务端缓冲不动
+        logCleared = true;
         logStream.textContent = '';
         updateLogMeta();
     });
@@ -2211,6 +2267,18 @@ input[type="checkbox"], input[type="radio"] {
         return (n / 1048576).toFixed(1) + ' MB';
     }
 
+    // UTF-8 实测字节数（前端无 Buffer）：TextEncoder 编码小字符串开销可忽略（服务端
+    // CAPTURE_MAX_BODY 默认 1MB 截断单侧报文）；超 CAP_FULL_HARD 的大串整串编码代价高
+    //（数十 ms 级），且只走下载路径不渲染，退回字符长度近似即可
+    function byteLen(s) {
+        if (s.length > CAP_FULL_HARD) return s.length;
+        try {
+            return new TextEncoder().encode(s).length;
+        } catch (e) {
+            return s.length; // 极老环境无 TextEncoder：退回字符长度近似
+        }
+    }
+
     function fmtDur(ms) {
         if (typeof ms !== 'number' || !isFinite(ms) || ms < 0) return '-';
         if (ms < 1000) return Math.round(ms) + 'ms';
@@ -2238,7 +2306,8 @@ input[type="checkbox"], input[type="radio"] {
     }
 
     function clearCapError() {
-        if (!capFailing) return;
+        // 轮询成功即无条件清横幅：setCapError 直写的一次性错误（如下载失败）也随下一轮
+        // 成功消失，不再常驻（原实现 !capFailing 早退会让直写错误永不清除）
         capFailing = false;
         hide(capErrorLine);
     }
@@ -2252,7 +2321,9 @@ input[type="checkbox"], input[type="radio"] {
     function ingestCapEntries(rawList) {
         var added = [];
         (Array.isArray(rawList) ? rawList : []).forEach(function (raw) {
-            if (!raw || typeof raw.seq !== 'number' || typeof raw.id !== 'number') return;
+            // seq/id 还须 isFinite：NaN 的 typeof 也是 number，放进来会污染游标推进与去重
+            if (!raw || typeof raw.seq !== 'number' || !isFinite(raw.seq)
+                || typeof raw.id !== 'number' || !isFinite(raw.id)) return;
             var e = {
                 seq: raw.seq,
                 id: raw.id,
@@ -2303,9 +2374,12 @@ input[type="checkbox"], input[type="radio"] {
     var RE_JV_NUM = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y; // 粘性正则逐位扫描，免子串拷贝
 
     // pretty 行数组：JSON.parse + stringify(,2) 拆行（字符串值内换行是转义字面量，不产生新行）；
-    // 超长或解析失败返回 null（调用方回退纯文本/下载路径）
+    // 首字符启发式先筛：合法 JSON 文档首字符必为 { 或 [（容忍前导空白），非 JSON（纯文本/
+    // HTML/二进制嗅探）直接跳过——>2MB 非 JSON 不再在构建期白付一次注定失败的 parse
+    //（数十 ms）；超长或解析失败返回 null（调用方回退纯文本/下载路径）
     function tryPrettyLines(text, maxLen) {
         if (text.length > maxLen) return null;
+        if (!/^\s*[{\[]/.test(text)) return null;
         try {
             return JSON.stringify(JSON.parse(text), null, 2).split('\n');
         } catch (e) {
@@ -2412,6 +2486,7 @@ input[type="checkbox"], input[type="radio"] {
 
         var pool = [];
         var rafPending = false;
+        var destroyed = false;
 
         function ensurePool(count) {
             while (pool.length < count && pool.length < JV_POOL_MAX) {
@@ -2449,15 +2524,17 @@ input[type="checkbox"], input[type="radio"] {
         }
 
         function scheduleRender() {
-            if (rafPending) return;
+            if (rafPending || destroyed) return;
             rafPending = true;
             requestAnimationFrame(function () {
                 rafPending = false;
+                if (destroyed) return; // destroy 后在途帧：脱挂节点上空跑 render 无意义，直接跳过
                 render();
             });
         }
 
         function destroy() {
+            destroyed = true; // 守卫在途 rAF（scroll 监听已摘除，但已排队帧仍会兑现）
             scroller.removeEventListener('scroll', scheduleRender);
             container.textContent = '';
         }
@@ -2511,8 +2588,9 @@ input[type="checkbox"], input[type="radio"] {
         var sec = el('div', 'cap-sec');
         var empty = isNull(text) || text === '';
         var full = empty ? '' : String(text);
-        var total = full.length;
-        var title = label + ' · ' + (empty ? '空' : fmtBytes(total)) + (truncated ? ' · 已截断' : '');
+        var total = full.length;      // 字符数：阈值判定（预览/硬上限/解析上限）沿用字符口径
+        var totalBytes = byteLen(full); // 字节数：仅用于标题/按钮的体量展示（字符数≠UTF-8 字节数）
+        var title = label + ' · ' + (empty ? '空' : fmtBytes(totalBytes)) + (truncated ? ' · 已截断' : '');
         sec.appendChild(el('p', 'cap-sec-title', title));
         if (empty) {
             sec.appendChild(el('p', 'empty-note', '（空）'));
@@ -2520,7 +2598,9 @@ input[type="checkbox"], input[type="radio"] {
         }
         var area = el('div');
         if (total <= CAP_PREVIEW) {
-            area.appendChild(buildBodyPre(full, true)); // 全文直接渲染（≤64KB，JSON pretty 安全）——维持现状
+            // 全文直渲：安全边界不再依赖“≤64KB pretty 天然不膨胀”的旧假设，而是
+            // bodyDisplayText 内的二次上限复检（pretty 结果超 CAP_FULL_HARD 即回退原文）
+            area.appendChild(buildBodyPre(full, true));
             sec.appendChild(area);
             return sec;
         }
@@ -2541,10 +2621,10 @@ input[type="checkbox"], input[type="radio"] {
         var btn = el('button', 'btn-sm', '');
         btn.type = 'button';
         if (!jsonLines && total > CAP_FULL_HARD) {
-            btn.textContent = '全文 ' + fmtBytes(total) + '，点击下载';
+            btn.textContent = '全文 ' + fmtBytes(totalBytes) + '，点击下载';
             btn.addEventListener('click', function () { downloadBody(full, e, side); }); // 预览保留
         } else {
-            btn.textContent = '完整 ' + fmtBytes(total) + '，点击查看全文';
+            btn.textContent = '完整 ' + fmtBytes(totalBytes) + '，点击查看全文';
             btn.addEventListener('click', function () {
                 area.textContent = '';
                 var mounted = false;
@@ -2559,7 +2639,7 @@ input[type="checkbox"], input[type="radio"] {
             });
         }
         sec.appendChild(btn);
-        sec.appendChild(el('span', 'ctrl-note', '　前 64KB 预览，共 ' + fmtBytes(total)));
+        sec.appendChild(el('span', 'ctrl-note', '　前 64KB 预览，共 ' + fmtBytes(totalBytes)));
         return sec;
     }
 
@@ -2730,14 +2810,17 @@ input[type="checkbox"], input[type="radio"] {
     // textContent 清空重建会打回展开卡片的预览态（全文态是 DOM 态）并把 scrollTop
     // 钳 0 跳顶；移除高度从 scrollTop 中补偿，视口内容不动。sudo 翻转/纪元重置仍走
     // 全量重绘（低频，本就要求收起全部展开）。
+    // 补偿量取移除前后 capList.scrollHeight 差值：.cap-item 带 6px 外边距，逐卡累加
+    // offsetHeight（不含 margin）会每卡少补 ~6px 产生累积漂移；scrollHeight 差值是
+    // 内容布局的真实位移（含 margin 与相邻折叠），补偿精确。仅裁剪轮读两次布局，开销可忽略
     function pruneCapDomStart(count) {
-        var removedH = 0;
+        var before = capList.scrollHeight;
         for (var i = 0; i < count; i++) {
             var node = capList.firstChild;
             if (!node) break; // DOM 与缓存不一致时静默自愈（理论不可达：append 路径同源）
-            removedH += node.offsetHeight;
             capList.removeChild(node);
         }
+        var removedH = before - capList.scrollHeight;
         if (removedH > 0) capList.scrollTop = Math.max(0, capList.scrollTop - removedH);
     }
 
@@ -2814,7 +2897,7 @@ input[type="checkbox"], input[type="radio"] {
             capLastSudoLive = null;
             return;
         }
-        capStatus.textContent = '运行中·剩余 ' + fmtMMSS(state.captureExpiresAtMs - Date.now());
+        setText(capStatus, '运行中·剩余 ' + fmtMMSS(state.captureExpiresAtMs - Date.now()));
         var live = sudoLive();
         if (capLastSudoLive !== null && capLastSudoLive !== live) {
             capExpanded.clear();
