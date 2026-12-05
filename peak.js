@@ -4,8 +4,11 @@
 //       绑定键与闸门命中(bindingKey/pickGateHit)。
 // 零依赖:不 require 任何模块,时区运算只用 Intl.DateTimeFormat(tz 别名如 'utc' 一并交给 Intl 处理);
 //       config 接线(Task 2)与请求热路径闸门、管理路由(后续任务)消费。
-// 近似取舍:tz 墙钟分钟 ↔ epoch 的互算均取 anchor 时刻的 UTC 偏移——若窗口起止时刻与 anchor 恰跨
-//       DST 切换边界,求得的结束/开始时刻可有 ±60min 偏差(高峰拒答场景可接受,不做逐时刻 offset 迭代)。
+// 近似取舍(DST):tz 墙钟分钟 ↔ epoch 的互算采用「首估 + ±1h 三点采样 offset + 回读合法性校验」的
+//       候选枚举——fall-back 重复墙钟小时的两次现身均可命中(min>now 取正确者);spring-forward
+//       不存在的墙钟分钟当日不产生合法候选,语义 = 下一次该墙钟分钟出现(仍可能整体落到次日)。
+//       残余近似:假设任一日至多一次幅度 ≤60min 的时制切换(现行真实时区均满足);历史政策性偏移
+//       跳变、切换时刻偏离常规 01:00–04:00 窗的极端时区不在保证范围。
 
 const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/; // 严格两位 HH:MM(拒 '8:30'、'24:00')
 const MAX_WINDOWS = 16; // 窗口数上限(下限 1):封顶配置复杂度
@@ -58,21 +61,30 @@ function parseWindowMinutes(windows, label) {
         if (!w || typeof w !== 'object' || !HHMM_RE.test(w.start) || !HHMM_RE.test(w.end)) {
             throw new Error(`${label}: 窗口须为 'HH:MM' 形态的 {start,end}(严格两位),收到 [${JSON.stringify(w)}]`);
         }
+        for (const k of Object.keys(w)) { // 每窗对象白名单:只允许 start/end,未知键拒绝(T1-1)
+            if (k !== 'start' && k !== 'end') {
+                throw new Error(`${label}: 窗口含未知字段 [${k}](仅允许 start/end)`);
+            }
+        }
         const startMin = Number(w.start.slice(0, 2)) * 60 + Number(w.start.slice(3));
         const endMin = Number(w.end.slice(0, 2)) * 60 + Number(w.end.slice(3));
         if (startMin === endMin) throw new Error(`${label}: 窗口 start 不得等于 end [${w.start}]`);
         return { startMin, endMin };
     });
-    // 归一化为线段后两两判交;跨午夜窗的两段来自同窗,因 startMin>endMin 恒不相交,混入无碍
-    const segs = [];
-    for (const { startMin, endMin } of mins) {
-        if (startMin < endMin) segs.push([startMin, endMin]);
-        else { segs.push([startMin, 1440]); segs.push([0, endMin]); }
+    // 归一化为线段后两两判交(线段记录来源窗口下标,重叠报错回显两窗原始 HH:MM);
+    // 跨午夜窗的两段来自同窗,因 startMin>endMin 恒不相交,混入无碍
+    const segs = []; // [startMin, endMin, 源窗口下标]
+    for (let wi = 0; wi < mins.length; wi++) {
+        const { startMin, endMin } = mins[wi];
+        if (startMin < endMin) segs.push([startMin, endMin, wi]);
+        else { segs.push([startMin, 1440, wi]); segs.push([0, endMin, wi]); }
     }
     for (let i = 0; i < segs.length; i++) {
         for (let j = i + 1; j < segs.length; j++) {
             if (segs[i][0] < segs[j][1] && segs[j][0] < segs[i][1]) {
-                throw new Error(`${label}: peak 窗口时间重叠(配置错误,拒绝启动)`);
+                const a = windows[segs[i][2]];
+                const b = windows[segs[j][2]];
+                throw new Error(`${label}: 窗口重叠: ${a.start}–${a.end} 与 ${b.start}–${b.end}(配置错误,拒绝启动)`);
             }
         }
     }
@@ -117,10 +129,25 @@ function tzOffsetMs(tz, ms) {
     return Date.UTC(Number(map.year), Number(map.month) - 1, Number(map.day), Number(map.hour) % 24, Number(map.minute), Number(map.second)) - ms;
 }
 
-// tz 当地「anchor 日期 ±dayOffset 天」那日的 minute 分钟对应的 epoch ms(offset 取 anchor 时刻,见头部近似取舍)
-function epochForTzMinute(tz, anchorMs, minute, dayOffset) {
+// tz 当地「anchor 日期 ±dayOffset 天」那日 minute 分钟的所有合法 epoch 候选(去重):
+// 先取首估 E1 = guess − offset(guess),再在 E1±1h 三点采样 offset 各产出一个候选,
+// 以「候选回读墙钟须恰为 minute」过滤非法值。正常时刻三值合一;fall-back 重复小时两个
+// offset 各命中一次现身;spring-forward 不存在的分钟当日候选全部非法 → 上层自然落到次日
+// (见头部近似取舍)。
+function epochCandidatesForTzMinute(tz, anchorMs, minute, dayOffset) {
     const { y, mo, d } = ymdInTz(tz, anchorMs);
-    return Date.UTC(y, mo - 1, d + dayOffset, Math.floor(minute / 60), minute % 60) - tzOffsetMs(tz, anchorMs);
+    const guess = Date.UTC(y, mo - 1, d + dayOffset, Math.floor(minute / 60), minute % 60);
+    const e1 = guess - tzOffsetMs(tz, guess);
+    const seen = new Set();
+    const out = [];
+    for (const base of [e1 - 3600e3, e1, e1 + 3600e3]) {
+        const t = guess - tzOffsetMs(tz, base);
+        if (!seen.has(t) && minuteOfDayInTz(tz, t) === minute) {
+            seen.add(t);
+            out.push(t);
+        }
+    }
+    return out;
 }
 
 /**
@@ -141,28 +168,36 @@ function activeWindow(parsedPeak, nowMs) {
 }
 
 /**
- * 当前窗次结束时刻的 epoch ms:枚举 endMin 落在当日/次日的候选(跨午夜窗同式),取大于 now 的最小者。
+ * 当前窗次结束时刻的 epoch ms:枚举 endMin 落在当日/次日的合法候选(DST 重复小时的两次现身
+ * 各为候选,不存在的分钟当日无候选),取大于 now 的最小者。
  * 直窗/跨午夜统一处理——直窗的次日候选必晚于当日候选,取最小后语义不变。
  */
 function windowEndMs(parsedPeak, win, nowMs) {
     let best = Infinity;
     for (const dayOffset of [0, 1]) {
-        const t = epochForTzMinute(parsedPeak.tz, nowMs, win.endMin, dayOffset);
-        if (t > nowMs && t < best) best = t;
+        for (const t of epochCandidatesForTzMinute(parsedPeak.tz, nowMs, win.endMin, dayOffset)) {
+            if (t > nowMs && t < best) best = t;
+        }
     }
     return best;
 }
 
-// 下一将开始的窗次:对每窗 startMin 枚举当日/次日,取大于 now 的最小开始时刻;
-// 其结束 = 直窗同日 endMin、跨午夜窗次日凌晨(endMin 的 dayOffset + 1)。无窗恒在未来不成立,不设兜底。
+// 下一将开始的窗次:对每窗 startMin 枚举当日/次日的合法开始候选,取大于 now 的最小开始时刻;
+// 其结束 = 直窗同日 endMin、跨午夜窗次日凌晨(endMin 的 dayOffset + 1),在该日的结束候选中取
+// 大于该次开始的最小者。无窗恒在未来不成立,不设兜底;结束候选全部不可用为防御分支(现实配置不可达)。
 function nextWindowOccurrence(parsedPeak, nowMs) {
     let best = null;
     for (const win of parsedPeak.windows) {
         for (const dayOffset of [0, 1]) {
-            const startMs = epochForTzMinute(parsedPeak.tz, nowMs, win.startMin, dayOffset);
-            if (startMs <= nowMs) continue;
-            const endMs = epochForTzMinute(parsedPeak.tz, nowMs, win.endMin, win.startMin < win.endMin ? dayOffset : dayOffset + 1);
-            if (!best || startMs < best.startMs) best = { win, startMs, endMs };
+            for (const startMs of epochCandidatesForTzMinute(parsedPeak.tz, nowMs, win.startMin, dayOffset)) {
+                if (startMs <= nowMs) continue;
+                const endDayOffset = win.startMin < win.endMin ? dayOffset : dayOffset + 1;
+                const ends = epochCandidatesForTzMinute(parsedPeak.tz, nowMs, win.endMin, endDayOffset)
+                    .filter(t => t > startMs);
+                if (!ends.length) continue;
+                const endMs = Math.min(...ends);
+                if (!best || startMs < best.startMs) best = { win, startMs, endMs };
+            }
         }
     }
     return best;
@@ -189,11 +224,13 @@ function retryAfterSec(parsedPeak, nowMs) {
 
 /**
  * peak 绑定键:backend → 'b:<id>';endpoint → 'e:<path>';mapping → 'm:<epPath>::<pattern>'。
+ * 未知 level 抛错(调用点全部为字面量合法值,静默落 mapping 分支只会掩盖调用方 bug)。
  */
 function bindingKey(level, a, b) {
     if (level === 'backend') return 'b:' + a;
     if (level === 'endpoint') return 'e:' + a;
-    return 'm:' + a + '::' + b;
+    if (level === 'mapping') return 'm:' + a + '::' + b;
+    throw new Error(`bindingKey: 未知 level [${String(level)}](仅允许 backend|endpoint|mapping)`);
 }
 
 /**

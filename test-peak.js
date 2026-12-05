@@ -39,6 +39,38 @@ describe('validatePeakConfig/parsePeakConfig', () => {
         const adj = { windows: [{ start: '08:00', end: '09:00' }, { start: '09:00', end: '10:00' }] };
         assert.doesNotThrow(() => peak.parsePeakConfig(adj, 'x'));
     });
+    it('S1: 窗口对象未知键拒绝（白名单仅 start/end）', () => {
+        assert.throws(
+            () => peak.parsePeakConfig({ tz: 'UTC', windows: [{ start: '09:00', end: '10:00', evil: 1 }] }, 'x'),
+            /evil/,
+            '窗口对象出现白名单外的键应抛错且消息含键名',
+        );
+        assert.doesNotThrow(() => peak.parsePeakConfig({ tz: 'UTC', windows: [{ start: '09:00', end: '10:00' }] }, 'x'));
+    });
+    it('S2: 重叠报错含冲突两窗的原始 HH:MM', () => {
+        let msg = '';
+        try {
+            peak.parsePeakConfig({ windows: [{ start: '08:00', end: '10:00' }, { start: '09:00', end: '12:00' }] }, 'x');
+            assert.fail('重叠应抛错');
+        } catch (e) {
+            msg = e.message;
+        }
+        assert.match(msg, /窗口重叠/);
+        assert.ok(msg.includes('08:00–10:00'), `报错应含第一窗原始时段: ${msg}`);
+        assert.ok(msg.includes('09:00–12:00'), `报错应含第二窗原始时段: ${msg}`);
+        // 跨午夜冲突同样回显原始串（而非归一化后的线段）
+        try {
+            peak.parsePeakConfig({ windows: [{ start: '22:00', end: '02:00' }, { start: '01:00', end: '03:00' }] }, 'x');
+            assert.fail('跨午夜重叠应抛错');
+        } catch (e) {
+            assert.ok(e.message.includes('22:00–02:00') && e.message.includes('01:00–03:00'), `报错应含两窗原始时段: ${e.message}`);
+        }
+    });
+    it('S3: bindingKey 未知 level 抛错', () => {
+        assert.throws(() => peak.bindingKey('Backend', 'up'), /未知 level/);
+        assert.throws(() => peak.bindingKey('', 'up'), /未知 level/);
+        assert.throws(() => peak.bindingKey(undefined, 'up'), /未知 level/);
+    });
 });
 
 describe('窗口数学', () => {
@@ -83,5 +115,65 @@ describe('窗口数学', () => {
         assert.equal(peak.pickGateHit(cand, now, k => (k === 'm:/a::p' ? now + 1e6 : 0)).level, 'endpoint');
         assert.equal(peak.pickGateHit(cand, now, k => (k === 'm:/a::p' ? now - 1e6 : 0)).level, 'mapping'); // 过期豁免失效
         assert.equal(peak.pickGateHit(cand, now, () => now + 1e6), null);
+    });
+});
+
+// S4: DST fall-back / spring-forward 结束时刻歧义。
+// 期望值推导（America/New_York，2026-11-01 回拨 / 2027-03-14 快拨）：
+//   回拨：02:00 EDT(=06:00Z) → 01:00 EST，墙钟 01:00–01:59 出现两次（EDT 05:00–06:00Z，EST 06:00–07:00Z）。
+//   快拨：02:00 EST(=07:00Z) → 03:00 EDT，墙钟 02:00–02:59 当日不存在。
+// 算法：对每个日界候选（当日/次日）先求首估 E1 = guess − offset(guess)，再在 E1±1h 三点采样
+// offset 各产出一个 epoch 候选，去重后以「候选回读墙钟须恰为目标分钟」做合法性校验，取 > now 的最小者。
+describe('DST 结束时刻歧义（真实时区 America/New_York）', () => {
+    const winPeak = (startMin, endMin) => ({ tz: 'America/New_York', windows: [{ startMin, endMin }] });
+    const MIN = 60e3;
+
+    it('fall-back 重复小时：今日结束命中第二次现身（15 分钟后）而非次日', () => {
+        // now = 2026-11-01T06:15Z = 第二次 01:15 EST（窗 00:00–01:30 内）。
+        // 墙钟 01:30 当日两次出现：05:30Z(EDT，已过去) 与 06:30Z(EST，15 分钟后)。
+        // 候选枚举：day0 → E1=05:30Z，在 E1+1h=06:30Z 采到 EST offset(-5h) 得 06:30Z 候选；
+        // 合法性校验两者均恰为 01:30 → {05:30Z, 06:30Z}，min>now = 06:30Z。
+        const p = winPeak(0, 90);
+        const now = Date.UTC(2026, 10, 1, 6, 15);
+        const end = peak.windowEndMs(p, p.windows[0], now);
+        assert.equal(end, Date.UTC(2026, 10, 1, 6, 30), '应取当日第二次 01:30（EST）');
+        const diffMin = (end - now) / MIN;
+        assert.ok(diffMin > 14.9 && diffMin < 15.1, `差值应 ~15 分钟，收到 ${diffMin}`);
+        const ras = peak.retryAfterSec(p, now);
+        assert.ok(ras > 880 && ras < 920, `retryAfterSec 应 ~900 而非 ~85000，收到 ${ras}`);
+        // bug 原型（本用例修复前真实失败）：now = 01:45 EDT（第一次现身，05:45Z），第一次 01:30 已过——
+        // 旧实现以 anchor 处单一 offset(-4h) 换算，只能得 05:30Z（过去）与次日候选（放大 ~24h45m）；
+        // 正确答案为第二次 01:30 EST = 06:30Z（45 分钟后）。
+        const now2 = Date.UTC(2026, 10, 1, 5, 45);
+        assert.equal(peak.windowEndMs(p, p.windows[0], now2), Date.UTC(2026, 10, 1, 6, 30), 'EDT 侧第一次 01:30 已过应取第二次现身');
+        // 注:此刻墙钟分钟 105 已在窗外(首个 01:30 过),闸门不会调用 retryAfterSec;
+        // 窗口在重复小时的第二次现身(01:00–01:29 EST,分钟数回落 <90)由日循环模型自然重开,
+        // 上面 now=06:15Z(01:15 EST) 的 ~900 断言即覆盖该路径。
+    });
+
+    it('spring-forward 存在的结束时刻（end 01:30 不跨跳变）：当日已过则次日承接', () => {
+        // now = 2027-03-14T06:45Z = 01:45 EST，当日 01:30（=06:30Z，跳变前唯一一次）已过。
+        // 次日 03-15 全日 EDT：01:30 EDT = 05:30Z。
+        const p = winPeak(0, 90);
+        const now = Date.UTC(2027, 2, 14, 6, 45);
+        assert.equal(peak.windowEndMs(p, p.windows[0], now), Date.UTC(2027, 2, 15, 5, 30));
+    });
+
+    it('spring-forward 不存在的墙钟分钟（end 02:30 被跳过）：落到次日该分钟出现', () => {
+        // 02:30 在 2027-03-14 不存在（02:00→03:00）。语义 = 下一次该墙钟分钟出现：
+        // 次日 2027-03-15 02:30 EDT = 06:30Z，距 now（06:45Z）23h45m。
+        // 注：墙钟跨度口径为 24h45m，绝对差因跳过 1 小时为 23h45m。
+        const p = winPeak(0, 150);
+        const now = Date.UTC(2027, 2, 14, 6, 45);
+        assert.equal(peak.windowEndMs(p, p.windows[0], now), Date.UTC(2027, 2, 15, 6, 30));
+    });
+
+    it('非 DST 日对照（2026-06-15 全日 EDT，同窗行为不变）', () => {
+        const p = winPeak(0, 90);
+        const now = Date.UTC(2026, 5, 15, 5, 15); // 01:15 EDT
+        assert.equal(peak.windowEndMs(p, p.windows[0], now), Date.UTC(2026, 5, 15, 5, 30), '01:30 EDT = 05:30Z');
+        // 跨午夜窗（22:00–05:00 EDT）：晚间 21:40 → 次日 05:00 EDT = 09:00Z
+        const wrap = winPeak(1320, 300);
+        assert.equal(peak.windowEndMs(wrap, wrap.windows[0], Date.UTC(2026, 5, 15, 1, 40)), Date.UTC(2026, 5, 15, 9, 0));
     });
 });
