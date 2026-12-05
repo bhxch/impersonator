@@ -245,6 +245,13 @@ function openFile(state, day, startSeq) {
 function closeFileNow(file) {
     if (!file || file.closed) return Promise.resolve();
     file.closed = true;
+    // 已销毁的流（fault destroy）：fd 早已释放，且 'close' 事件可能已在无人监听时
+    // 发完——补挂 finish/close 监听只会永不触发、悬挂整条写队列。立即放行不等待
+    if (file.stream.destroyed || file.zstd.destroyed) {
+        if (!file.stream.destroyed) file.stream.destroy();
+        if (!file.zstd.destroyed) file.zstd.destroy();
+        return Promise.resolve();
+    }
     return new Promise((resolve) => {
         file.stream.once('finish', resolve);
         file.stream.once('close', resolve);

@@ -368,6 +368,32 @@ describe('写盘链', () => {
         } finally { capture.disable(s); }
     });
 
+    it('回归: 流销毁且 fd close 发完后再收尾, 写队列不悬挂仍推进', async () => {
+        const s = capture.createState();
+        const cfg = { capture: { dir: path.join(tmp, 'hangreg'), maxFileSize: 1e9 } };
+        capture.enable(s, 1);
+        try {
+            capture.ingest(s, cfg, mkRecord('a', 'FAULTED'));
+            s.files.stream.emit('error', Object.assign(new Error('boom'), { code: 'EIO' }));
+            // 事件循环空转至 fd close 完成、'close' 事件无人监听发完(原缺陷:此后
+            // closeFileNow 补挂 finish/close 监听永不触发,写队列永久悬挂)
+            for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r));
+            await new Promise(r => setTimeout(r, 20));
+            assert.ok(s.files.stream.destroyed);
+            capture.ingest(s, cfg, mkRecord('b', 'AFTER-FAULT'));     // 滚动: 收尾死文件
+            capture.ingest(s, cfg, mkRecord('c', 'AFTER-FAULT-2'));   // 新文件继续写入
+            let to;                                                   // 悬挂哨兵: 修复前此处超时
+            const guard = new Promise((_, rej) => {
+                to = setTimeout(() => rej(new Error('closeCurrent 悬挂')), 1000);
+            });
+            try { await Promise.race([capture.closeCurrent(s), guard]); }
+            finally { clearTimeout(to); }
+            const text = await readZst(path.join(s.dirResolved, `capture-${today}-002.zst`));
+            assert.ok(text.includes('AFTER-FAULT'));                  // 队列已推进,记录落盘
+            assert.ok(text.includes('AFTER-FAULT-2'));
+        } finally { capture.disable(s); }
+    });
+
     it('跨天滚动: files.day 落后时关旧开新, 序号顺延', async () => {
         const s = capture.createState();
         const cfg = { capture: { dir: path.join(tmp, 'day'), maxFileSize: 1e9 } };
