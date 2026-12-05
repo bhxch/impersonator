@@ -17,9 +17,13 @@ fs.mkdirSync(captureDir, { recursive: true });
 
 const endpointsFile = path.join(tmp, 'endpoints.json');
 // 初始端点: /mock/v1 通配转发到 mock 上游(含大响应端点与聊天端点)
+// /mock/peak: 全天双窗形态示范(UTC 00:00-12:00 + 12:00-00:00,含头不含尾恰铺满全天恒段内),
+// peak-gating.spec.js 依赖「任意时刻 POST 均过闸 429」这一确定性
 fs.writeFileSync(endpointsFile, JSON.stringify([
     { path: '/mock/v1', protocol: 'openai', default_backend: 'mock',
       mappings: [{ pattern: '^claude-', target_backend: 'mock', target_model: 'mock-model' }] },
+    { path: '/mock/peak', protocol: 'openai', default_backend: 'mock',
+      peak: { tz: 'UTC', windows: [{ start: '00:00', end: '12:00' }, { start: '12:00', end: '00:00' }] } },
 ], null, 2));
 
 const envFile = path.join(tmp, 'imp.env');

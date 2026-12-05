@@ -2,5 +2,7 @@
   { "method": "POST", "pathPrefix": "/mock/e2e/chat", "status": 200,
     "body": { "id": "mock-chat-1", "model": "mock-model", "answer": "mock-预置响应" } },
   { "method": "POST", "pathPrefix": "/mock/v1/sse", "status": 200,
-    "sse": { "count": 3, "intervalMs": 60, "data": { "chunk": "预置" } } }
+    "sse": { "count": 3, "intervalMs": 60, "data": { "chunk": "预置" } } },
+  { "method": "POST", "pathPrefix": "/mock/peak/chat", "status": 200,
+    "body": { "ok": "mock-peak-hit" } }
 ]
