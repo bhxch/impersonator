@@ -43,12 +43,15 @@ The admin console provides two live stream views:
 - **Logs**: incremental fetch from the in-process log ring buffer (`LOG_BUFFER_SIZE`, 1000 entries by default), filterable by level (info / warn / error) and type (model mapping / protocol conversion / rate limit / endpoint changes / auth changes / config reload / capture / audit / other); the page keeps the most recent 5000 entries locally, with auto-scroll / pause / clear. The full log of record remains `journalctl -u impersonator`
 - **Request stream**: a live stream of request metadata while capture is on (method / path / endpoint / backend / model names / status / duration — no headers or bodies; login suffices, no sudo), starting from when the page is opened, keeping at most 200 entries locally; click an entry to lazily load its detail (sudo required), with virtual scrolling for large JSON and a download path beyond limits
 
+Note: a successful config reload (`systemctl reload` / an admin-page save) also clears the ring buffer, so the web log view starts over (sequence numbers stay monotonic, so incremental polling is unaffected); the full history of record remains journald.
+
 ### Capture
 
 Capture is for live troubleshooting: within a timed window it records request/response traffic passing through the proxy. It requires `CAPTURE_DIR` and is toggled from the admin console after sudo escalation:
 
 - **Timed window**: 15 minutes by default (any positive integer of minutes allowed); it stops automatically on expiry and can be renewed or stopped immediately; the toggle takes effect immediately without reload, and the service starts with capture off after a restart
 - **On disk**: records are zstd-compressed into rolling files `<CAPTURE_DIR>/capture-YYYYMMDD-NNN.zst` (per-file rotation at 100MB by default, plus day rollover); `CAPTURE_KEEP_DAYS` (7 by default) prunes expired files; `CAPTURE_MAX_BODY` (1MB by default) truncates each side of a record
+- **Memory bound**: the disk write queue holds at most 64 pending records (once full, new records are dropped with a one-time warning); each record's request and response sides are each truncated to `CAPTURE_MAX_BODY`, so worst-case memory ≈ 64 × 2 × `CAPTURE_MAX_BODY` (~128MB with the 1MB default; ~12.8GB if raised to 100MB — budget memory before raising it)
 - **Directory**: `CAPTURE_DIR` should default to `/var/tmp/impersonator`; if the path's last segment is exactly `impersonator` it is used as the dedicated directory, otherwise it is treated as a shared parent and an `impersonator/` subdirectory inside it is used; missing directories are created automatically (mode 0700)
 - ⚠️ **Privacy warning**: captures contain full conversation payloads and headers (credential-type values such as `authorization` / `cookie` are masked; message bodies land on disk verbatim) in a directory with mode 700 owned by root — readable by root only; stop the window and clean up the files when done investigating
 

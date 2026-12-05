@@ -637,6 +637,47 @@ describe('sudo 提权与日志 API', () => {
         }, 5000, 'SIGHUP 日志出现');
     });
 
+    it('logs: 单次响应截断至 500 条（spec §5.5），lastSeq 仍为全局值，按本页末条续拉无遗漏', async () => {
+        // 灌入 >500 条：ENV_FILE='' 时每次 SIGHUP 走"均不可读降级"路径产一条 warn。
+        // 标准信号不排队可能合并，故小间隔分批发送，按全局 lastSeq 核对入账数、不足补发
+        const baseline = (await (await fetch(`${sudoUrl}/_admin/api/logs`, { headers: { Cookie: sudoSessionCookie } })).json()).lastSeq;
+        const need = 520; // > 500 留余量
+        const deadline = Date.now() + 30000;
+        let last = baseline;
+        while (last - baseline < need && Date.now() < deadline) {
+            for (let i = 0; i < 20 && last - baseline < need; i++) {
+                sudoChild.kill('SIGHUP');
+                await new Promise(r => setTimeout(r, 2));
+            }
+            last = (await (await fetch(`${sudoUrl}/_admin/api/logs`, { headers: { Cookie: sudoSessionCookie } })).json()).lastSeq;
+        }
+        assert.ok(last - baseline >= need, `SIGHUP 灌入应超 500 条（实际新增 ${last - baseline}）`);
+
+        const r = await fetch(`${sudoUrl}/_admin/api/logs`, { headers: { Cookie: sudoSessionCookie } });
+        assert.equal(r.status, 200);
+        const out = await r.json();
+        assert.equal(out.entries.length, 500, '缓冲超 500 条时单次响应应恰为 500 条上限');
+        assert.ok(out.lastSeq >= out.entries[out.entries.length - 1].seq, 'lastSeq 应为全局值（≥本页末条）');
+
+        // 游标推进到本页末条后续拉：应紧接末条拿剩余条目（同样受 500 上限约束）
+        const cursor = out.entries[out.entries.length - 1].seq;
+        const r2 = await fetch(`${sudoUrl}/_admin/api/logs?since=${cursor}`, { headers: { Cookie: sudoSessionCookie } });
+        const out2 = await r2.json();
+        assert.ok(out2.entries.length >= 1 && out2.entries.length <= 500, '续拉应拿到剩余条目且不超过 500');
+        assert.equal(out2.entries[0].seq, cursor + 1, '续拉首页应紧接本页末条（无遗漏）');
+        assert.equal(out2.lastSeq, last, 'lastSeq 保持全局值');
+    });
+
+    it('capture/stream: 未配 CAPTURE_DIR 时计数零钩子（activeConnections 恒 0）', async () => {
+        // 先制造请求流量（logs 轮询）再查流端点；若计数钩子未按 CAPTURE_DIR gate，
+        // 本请求自身在途就会报 ≥1
+        await fetch(`${sudoUrl}/_admin/api/logs`, { headers: { Cookie: sudoSessionCookie } });
+        const r = await fetch(`${sudoUrl}/_admin/api/capture/stream?since=0`, { headers: { Cookie: sudoSessionCookie } });
+        assert.equal(r.status, 200, '流端点无需 CAPTURE_DIR 也可访问（仅元数据空集）');
+        const out = await r.json();
+        assert.equal(out.activeConnections, 0, '未配 CAPTURE_DIR 时不应有任何在途计数');
+    });
+
     it('连续 5 次错口令后第 6 次 429（与登录共享限流；置于最后避免锁定污染前序用例）', async () => {
         for (let i = 0; i < 5; i++) {
             const r = await fetch(`${sudoUrl}/_admin/api/sudo`, {
@@ -818,6 +859,20 @@ describe('PUT /_admin/api/endpoints 保存全链', () => {
         const body = await r.json();
         assert.match(body.error, /完全重复/);
         assert.equal(fs.readFileSync(epJsonPath, 'utf8'), fileBefore, '重复 path 不得写盘');
+        assert.equal((await epConfig(cookie)).rev, before.rev, 'rev 不应推进');
+    });
+
+    it('PUT: endpoints 含非对象元素（null/原始值/嵌套数组）400 且不写盘（防 TypeError 落 500）', async () => {
+        const cookie = await epLogin();
+        const before = await epConfig(cookie);
+        const fileBefore = fs.readFileSync(epJsonPath, 'utf8');
+        for (const bad of [[null], ['x'], [[]], [42], [undefined]]) {
+            const r = await epPut(cookie, { rev: before.rev, endpoints: bad });
+            assert.equal(r.status, 400, `非对象元素 ${JSON.stringify(bad)} 应 400 而非 500`);
+            const body = await r.json();
+            assert.equal(body.error, 'endpoints 必须为端点对象数组');
+        }
+        assert.equal(fs.readFileSync(epJsonPath, 'utf8'), fileBefore, '元素校验失败不得写盘');
         assert.equal((await epConfig(cookie)).rev, before.rev, 'rev 不应推进');
     });
 

@@ -1754,11 +1754,7 @@ input[type="checkbox"], input[type="radio"] {
             passwordInput.focus();
             return;
         }
-        if (res.status === 200) {
-            globalError.textContent = '配置响应格式错误';
-            show(globalError);
-            return;
-        }
+        // 其余状态（含 200 但 data 异常的畸形响应）：统一按加载失败展示
         setError(globalError, '加载配置失败（HTTP ' + res.status + '）', res.data);
     }
 
@@ -2129,8 +2125,12 @@ input[type="checkbox"], input[type="radio"] {
                 return;
             }
             var ingested = ingestEntries(res.data.entries);
-            if (lastSeq !== null) logSince = Math.max(logSince || 0, lastSeq);
-            else if (ingested.added.length) logSince = Math.max(logSince || 0, ingested.added[ingested.added.length - 1].seq);
+            // 游标推进到本页末条而非全局 lastSeq：服务端单次响应截 500 条（spec §5.5），
+            // 直接跳全局值会越过本页未含的中段条目；非截断时末条 seq 恒等于全局 lastSeq，
+            // 空页无末条才回落到全局值（此时二者相等）
+            var page = res.data.entries;
+            if (page.length) logSince = Math.max(logSince || 0, page[page.length - 1].seq);
+            else if (lastSeq !== null) logSince = Math.max(logSince || 0, lastSeq);
             if (ingested.trimmed) rerenderLog(); // 裁剪发生即全量重绘：DOM 行数与缓存同步收敛到上限内
             else appendLogLines(ingested.added);
         } catch (e) {

@@ -146,7 +146,9 @@ function reloadConfig() {
     if (authChanged.length) console.log(`[${new Date().toISOString()}] 鉴权变更: ${authChanged.join(' ')}`);
     config = next; // 单次赋值原子替换;在途请求持旧快照跑完,新请求用新配置
     revCounter++; // 新配置代数生效;上面的失败路径不经过此处,rev 保持不变
-    logbuf.reset(next.log.bufferSize); // 清缓冲并随新配置调容量;seq 单调不归零,增量客户端无感
+    // reload 亦清空网页日志环形缓冲（spec §5.5 字面仅明定进程重启清空，此处为有意偏离，
+    // 已在 README 挑明）：seq 单调不归零，增量客户端按 since 续拉无感，仅旧条目不再可见
+    logbuf.reset(next.log.bufferSize); // 容量随新配置调整
     refreshAdminHtml();
     console.log(`[${new Date().toISOString()}] 配置已重载: ${next.endpoints.length} 个端点, ${Object.keys(next.backends).length} 个后端`);
 }
@@ -354,7 +356,12 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             if (typeof body.rev !== 'string' || body.rev !== currentRev()) {
                 return adminJson(res, 409, { error: REV_STALE_ERROR, rev: currentRev() });
             }
-            if (!Array.isArray(body.endpoints)) return adminJson(res, 400, { error: 'endpoints 必须为数组' });
+            // 元素级预校验（saveChain 之前）：null/原始值/数组等非端点对象元素会让
+            // mergeCredentials/reshapeWhitelist 抛 TypeError 落进外层 catch 变 500
+            if (!Array.isArray(body.endpoints)
+                || body.endpoints.some(ep => !ep || typeof ep !== 'object' || Array.isArray(ep))) {
+                return adminJson(res, 400, { error: 'endpoints 必须为端点对象数组' });
+            }
 
             let warnings;
             try {
@@ -415,7 +422,11 @@ async function handleAdminRequest(req, res, pathname, cfg) {
         }
         if (pathname === '/_admin/api/logs' && req.method === 'GET') {
             const since = parseInt(new URL(req.url, 'http://localhost').searchParams.get('since'), 10) || 0;
-            return adminJson(res, 200, logbuf.entries(since));
+            const data = logbuf.entries(since);
+            // spec §5.5 单次响应上限 500 条：LOG_BUFFER_SIZE 钳制上界 10 万，不截断时一次
+            // stringify 数十万条会阻塞事件循环；lastSeq 仍返回全局值，前端游标按本页末条
+            // 推进自然续拉（admin.html pollLogs）
+            return adminJson(res, 200, { entries: data.entries.slice(0, 500), lastSeq: data.lastSeq });
         }
         if (pathname === '/_admin/api/resolve' && req.method === 'POST') {
             const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
@@ -1007,8 +1018,11 @@ const server = http.createServer(async (req, res) => {
 
 // 抓包在途请求计数（activeConnections 口径 = 在途请求数，非 TCP socket 数——keep-alive
 // 空闲连接会让 socket 指标常驻非零）：server 'request' +1、响应 close -1。
-// 挂 server 级别而非每请求 handler 内，含 /_admin 流量（仅计数，不产生抓包记录）
+// 挂 server 级别而非每请求 handler 内，含 /_admin 流量（仅计数，不产生抓包记录）。
+// 回调首行查模块级最新 config：未配 CAPTURE_DIR 时零钩子（reload 配上/摘掉即时生效）；
+// 已配置但网页开关关闭仍计数——请求流页头 activeConnections 依赖它
 server.on('request', (rq, rs) => {
+    if (!config.capture.dir) return;
     capture.reqInc(capState);
     rs.on('close', () => capture.reqDec(capState));
 });
