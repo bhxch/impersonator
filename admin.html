@@ -196,6 +196,28 @@ input[type="checkbox"], input[type="radio"] {
 .log-lv-warn .log-level { color: var(--warn-fg); }
 .log-lv-error .log-level { color: var(--danger-fg); }
 .log-line strong { font-weight: 700; }
+/* 请求流视图 */
+.cap-head { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; margin-bottom: 8px; }
+.cap-list { max-height: 480px; overflow-y: auto; }
+.cap-item { border: 1px solid var(--border); border-radius: 8px; margin: 6px 0; background: var(--bg); }
+.cap-row { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; padding: 6px 10px; font-size: 12px; word-break: break-all; }
+.cap-time { color: var(--muted); }
+.cap-method { font-weight: 700; }
+.cap-arrow { color: var(--muted); }
+.cap-dur { color: var(--muted); }
+.cap-trunc { color: var(--warn-fg); font-weight: 700; cursor: help; }
+.cap-st-ok { color: var(--ok-fg); font-weight: 700; }
+.cap-st-bad { color: var(--danger-fg); font-weight: 700; }
+.cap-st-mid { color: var(--muted); font-weight: 700; }
+.cap-detail { border-top: 1px dashed var(--border); padding: 4px 12px 8px; font-size: 12px; }
+.cap-sec-title { margin: 8px 0 4px; font-size: 12px; color: var(--muted); }
+.cap-hv { display: flex; gap: 10px; word-break: break-all; padding: 1px 0; }
+.cap-hk { color: var(--muted); flex: 0 0 auto; min-width: 150px; }
+.cap-pre {
+    margin: 4px 0; padding: 8px; max-height: 320px; overflow: auto;
+    background: var(--card-bg); border: 1px solid var(--border); border-radius: 6px;
+    white-space: pre-wrap; word-break: break-all; font-size: 12px;
+}
 </style>
 </head>
 <body>
@@ -324,6 +346,20 @@ input[type="checkbox"], input[type="radio"] {
             <div id="log-stream" class="log-stream mono"></div>
             <p id="log-empty" class="empty-note hidden"></p>
             <p id="log-count" class="ctrl-note"></p>
+        </div>
+
+        <div id="cap-block" class="hidden">
+            <h2>请求流</h2>
+            <div class="card">
+                <div class="cap-head">
+                    <span id="cap-active" class="badge">活跃连接 -</span>
+                    <span id="cap-status" class="ctrl-note"></span>
+                </div>
+                <p class="ctrl-note">实时流从打开本页开始（服务端内存缓冲仅在有页面轮询时填充，此前的记录只写入落盘文件）；本地最多保留 200 条，超出丢最旧</p>
+                <p id="cap-error" class="error-line hidden"></p>
+                <div id="cap-list" class="cap-list mono"></div>
+                <p id="cap-empty" class="empty-note">暂无抓包记录（实时流从打开页面开始）</p>
+            </div>
         </div>
     </div>
 </div>
@@ -883,6 +919,7 @@ input[type="checkbox"], input[type="radio"] {
         renderSudo();
         renderCapture();
         renderEditGate();
+        renderCaptureStreamGate();
     }
 
     // 写接口 403 且文案含 sudo 时由 fetchJSON 全局挂钩调用：弹出提权表单并聚焦输入框
@@ -1688,6 +1725,7 @@ input[type="checkbox"], input[type="radio"] {
             hide(sudoCard);
             hide(bulkBar);
             stopLogPoller(); // 回到登录页即停日志轮询，避免 401 空转
+            stopCapPoller(); // 请求流轮询同理停表
             closeEditor();
             // 清掉提权/抓包残影：登录页徽标回到固定“只读”，倒计时同步停止展示
             state.sudoActive = false;
@@ -2118,6 +2156,434 @@ input[type="checkbox"], input[type="radio"] {
     Object.keys(logTypeBoxes).forEach(function (k) {
         logTypeBoxes[k].addEventListener('change', rerenderLog);
     });
+
+    // --- 区块 12：请求流视图（GET capture/stream 元数据增量 + 懒加载 capture/detail） ---
+    // 与日志轮询同模式：单例 2s 定时器、401 停表、连续失败只提示一次、纪元倒退清空重拉。
+    // 区块显隐由 state.captureEnabled 驱动（renderCaptureStreamGate，随 renderAdminState
+    // 每 tick 走）：抓包关闭即隐藏区块并停轮询——页面轮询本身是服务端内存缓冲的惰性开关。
+    var CAP_CAP = 200;                      // 本地缓存上限：超出丢最旧（UI 注明）
+    var CAP_POLL_MS = 2000;
+    var CAP_PREVIEW = 64 * 1024;            // 单侧 body 预览长度（字符）
+    var CAP_FULL_HARD = 2 * 1024 * 1024;    // 全文渲染硬上限：超出提示下载，不进主线程
+    var CAP_JSON_PRETTY_MAX = 10 * 1024 * 1024; // JSON.parse 主线程保护（先于渲染硬上限生效）
+    var CAP_DETAIL_CAP = 20;                // 详情缓存上限（LRU，越界丢最旧）
+
+    var capEntries = [];     // 元数据缓存（seq 升序）
+    var capSince = null;     // 增量游标；null=尚未拉过（首发 since=0）
+    var capFailing = false;  // 轮询连续失败闩：只提示一次，恢复成功即清除
+    var capFetching = false; // 轮询防重入
+    var capTimer = null;     // 单例 2s 定时器
+    var capExpanded = new Set();    // 当前展开的 id 集合（重绘时恢复详情区）
+    var capDetailCache = new Map(); // id → 详情记录（插入序即近期序，命中重插刷新）
+    var capLastSudoLive = null;     // sudo 翻转检测（翻转即收起全部已展开详情并重绘）
+    var capEpoch = 0;               // 纪元代：lastSeq 倒退清空重拉时自增，丢弃跨越重置的在途详情响应
+
+    var capBlock = document.getElementById('cap-block');
+    var capActive = document.getElementById('cap-active');
+    var capStatus = document.getElementById('cap-status');
+    var capErrorLine = document.getElementById('cap-error');
+    var capList = document.getElementById('cap-list');
+    var capEmpty = document.getElementById('cap-empty');
+
+    function fmtBytes(n) {
+        if (typeof n !== 'number' || !isFinite(n) || n < 0) return '?';
+        if (n < 1024) return n + ' B';
+        if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+        return (n / 1048576).toFixed(1) + ' MB';
+    }
+
+    function fmtDur(ms) {
+        if (typeof ms !== 'number' || !isFinite(ms) || ms < 0) return '-';
+        if (ms < 1000) return Math.round(ms) + 'ms';
+        return (ms / 1000).toFixed(2) + 's';
+    }
+
+    // 状态码着色：≥400 红、2xx 绿、其余（含 0=后端错误/非数值）灰
+    function capStatusCls(st) {
+        if (typeof st !== 'number' || !isFinite(st)) return 'cap-st-mid';
+        if (st >= 400) return 'cap-st-bad';
+        if (st >= 200 && st < 300) return 'cap-st-ok';
+        return 'cap-st-mid';
+    }
+
+    function setCapError(msg) { // 直写版（详情加载等一次性错误，无闩）
+        capErrorLine.textContent = msg;
+        show(capErrorLine);
+    }
+
+    function capFailMsg(msg) { // 轮询失败闩版：连续失败不堆叠提示
+        if (capFailing) return;
+        capFailing = true;
+        capErrorLine.textContent = msg;
+        show(capErrorLine);
+    }
+
+    function clearCapError() {
+        if (!capFailing) return;
+        capFailing = false;
+        hide(capErrorLine);
+    }
+
+    function updateCapMeta() {
+        if (capEntries.length === 0) show(capEmpty); else hide(capEmpty);
+    }
+
+    // 服务端元数据行白名单整形入库（异常结构静默丢弃）；返回 {added, trimmed}——
+    // trimmed=本轮发生丢最旧，调用方须走 rerenderCapList 全量重绘（append 只增不删）
+    function ingestCapEntries(rawList) {
+        var added = [];
+        (Array.isArray(rawList) ? rawList : []).forEach(function (raw) {
+            if (!raw || typeof raw.seq !== 'number' || typeof raw.id !== 'number') return;
+            var e = {
+                seq: raw.seq,
+                id: raw.id,
+                t: typeof raw.t === 'string' ? raw.t : '',
+                method: typeof raw.method === 'string' ? raw.method : '?',
+                path: typeof raw.path === 'string' ? raw.path : '',
+                endpoint: isNull(raw.endpoint) ? null : raw.endpoint,
+                backend: isNull(raw.backend) ? null : raw.backend,
+                modelRequested: isNull(raw.modelRequested) ? null : raw.modelRequested,
+                modelFinal: isNull(raw.modelFinal) ? null : raw.modelFinal,
+                status: typeof raw.status === 'number' && isFinite(raw.status) ? raw.status : null,
+                protocolConverted: !!raw.protocolConverted,
+                stream: !!raw.stream,
+                durationMs: typeof raw.durationMs === 'number' && isFinite(raw.durationMs) ? raw.durationMs : null,
+                requestBodyTruncated: !!raw.requestBodyTruncated,
+                responseBodyTruncated: !!raw.responseBodyTruncated,
+            };
+            capEntries.push(e);
+            added.push(e);
+        });
+        var trimmed = false;
+        if (capEntries.length > CAP_CAP) {
+            capEntries.splice(0, capEntries.length - CAP_CAP); // 超上限丢最旧
+            trimmed = true;
+            var live = {}; // 展开集与缓存裁剪同步：丢掉的行不再保留展开态
+            capEntries.forEach(function (e) { live[e.id] = true; });
+            var next = new Set();
+            capExpanded.forEach(function (id) { if (live[id]) next.add(id); });
+            capExpanded = next;
+        }
+        return { added: added, trimmed: trimmed };
+    }
+
+    // JSON 简易格式化：解析成功且体量允许时缩进 pretty-print 纯文本展示
+    // （高亮/虚拟滚动属 Task 16，本任务不做）；非 JSON 或超限按原文。全链路 try/catch
+    function bodyDisplayText(text, allowPretty) {
+        var out = String(text);
+        if (allowPretty && out.length <= CAP_JSON_PRETTY_MAX) {
+            try {
+                out = JSON.stringify(JSON.parse(out), null, 2);
+            } catch (e) { /* 非 JSON：按纯文本 */ }
+        }
+        return out;
+    }
+
+    function buildBodyPre(text, allowPretty) {
+        return el('pre', 'cap-pre', bodyDisplayText(text, allowPretty));
+    }
+
+    // 全文下载（>2MB 时的替代出口）：Blob URL + a[download]，不渲染进 DOM
+    function downloadBody(text, e, side) {
+        try {
+            var blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+            var url = URL.createObjectURL(blob);
+            var a = document.createElement('a');
+            a.href = url;
+            a.download = 'capture-' + (e && typeof e.id === 'number' ? e.id : 'unknown') + '-' + side + '.txt';
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+        } catch (err) {
+            setCapError('下载失败：' + err.message);
+        }
+    }
+
+    // 单侧 body 段：默认折叠展示前 64KB 预览；>64KB 出"完整 N，点击查看全文"按钮；
+    // 全文 >2MB 时按钮改为下载出口（渲染前截断保护，避免大文本撑爆主线程/DOM）
+    function buildBodySection(label, text, e, side, truncated) {
+        var sec = el('div', 'cap-sec');
+        var empty = isNull(text) || text === '';
+        var full = empty ? '' : String(text);
+        var total = full.length;
+        var title = label + ' · ' + (empty ? '空' : fmtBytes(total)) + (truncated ? ' · 已截断' : '');
+        sec.appendChild(el('p', 'cap-sec-title', title));
+        if (empty) {
+            sec.appendChild(el('p', 'empty-note', '（空）'));
+            return sec;
+        }
+        var area = el('div');
+        if (total <= CAP_PREVIEW) {
+            area.appendChild(buildBodyPre(full, true)); // 全文直接渲染（≤64KB，JSON pretty 安全）
+            sec.appendChild(area);
+            return sec;
+        }
+        area.appendChild(buildBodyPre(full.slice(0, CAP_PREVIEW), false)); // 预览切片不 parse，原文展示
+        sec.appendChild(area);
+        var btn = el('button', 'btn-sm', '');
+        btn.type = 'button';
+        if (total > CAP_FULL_HARD) {
+            btn.textContent = '全文 ' + fmtBytes(total) + '，点击下载';
+            btn.addEventListener('click', function () { downloadBody(full, e, side); }); // 预览保留
+        } else {
+            btn.textContent = '完整 ' + fmtBytes(total) + '，点击查看全文';
+            btn.addEventListener('click', function () {
+                area.textContent = '';
+                area.appendChild(buildBodyPre(full, true)); // ≤2MB 才可达：pretty 安全
+                hide(btn);
+            });
+        }
+        sec.appendChild(btn);
+        sec.appendChild(el('span', 'ctrl-note', '　前 64KB 预览，共 ' + fmtBytes(total)));
+        return sec;
+    }
+
+    // headers 扁平数组（[k,v,k,v,...]，凭据类值服务端已掩码）→ 每两元素一行的键值列表
+    function buildHeaderSection(title, arr) {
+        var sec = el('div', 'cap-sec');
+        var count = Array.isArray(arr) ? Math.ceil(arr.length / 2) : 0;
+        sec.appendChild(el('p', 'cap-sec-title', title + '（' + count + ' 项）'));
+        if (!Array.isArray(arr) || arr.length === 0) {
+            sec.appendChild(el('p', 'empty-note', '（无）'));
+            return sec;
+        }
+        for (var i = 0; i < arr.length; i += 2) {
+            var line = el('div', 'cap-hv');
+            line.appendChild(el('span', 'cap-hk', String(arr[i])));
+            line.appendChild(el('span', 'cap-hv-val', arr[i + 1] === undefined ? '' : String(arr[i + 1])));
+            sec.appendChild(line);
+        }
+        return sec;
+    }
+
+    function renderCapDetail(detail, rec, e) {
+        detail.textContent = '';
+        if (typeof rec.error === 'string' && rec.error) {
+            detail.appendChild(el('p', 'error-line', '请求错误：' + rec.error));
+        }
+        detail.appendChild(buildHeaderSection('请求头（inbound）', rec.requestHeaders));
+        detail.appendChild(buildHeaderSection(
+            rec.protocolConverted ? '上游请求头（协议转换后）' : '上游请求头', rec.upstreamRequestHeaders));
+        detail.appendChild(buildHeaderSection('响应头', rec.responseHeaders));
+        detail.appendChild(buildBodySection('请求体 requestBody', rec.requestBody, e, 'requestBody', !!rec.requestBodyTruncated));
+        if (!isNull(rec.upstreamRequestBody)) {
+            detail.appendChild(buildBodySection('上游请求体 upstreamRequestBody（转换后）', rec.upstreamRequestBody, e, 'upstreamRequestBody', false));
+        }
+        detail.appendChild(buildBodySection('响应体 responseBody', rec.responseBody, e, 'responseBody', !!rec.responseBodyTruncated));
+    }
+
+    function trimCapDetailCache() {
+        while (capDetailCache.size > CAP_DETAIL_CAP) {
+            var oldest = capDetailCache.keys().next().value;
+            capDetailCache.delete(oldest);
+        }
+    }
+
+    // 展开才拉详情；缓存 ≤20 条 LRU（命中重插刷新近期序，越界丢最旧）；
+    // detail 是 GET——fetchJSON 的 403-sudo 自动弹窗只挂非 GET，此处 403 需手动弹提权表单
+    async function loadCapDetail(e, detail) {
+        var cached = capDetailCache.get(e.id);
+        if (cached) {
+            capDetailCache.delete(e.id);
+            capDetailCache.set(e.id, cached);
+            renderCapDetail(detail, cached, e);
+            return;
+        }
+        var epoch = capEpoch; // 起拉时刻的纪元：服务端缓冲重置后 id 语义改变，跨纪元响应一律丢弃
+        detail.textContent = '';
+        detail.appendChild(el('p', 'muted', '详情加载中…'));
+        try {
+            var res = await fetchJSON('/_admin/api/capture/detail?id=' + e.id);
+            if (res.status === 401) { // 会话过期：停轮询（loadConfig 401 分支亦兜底）
+                stopCapPoller();
+                setCapError('会话已过期，请刷新页面重新登录');
+                if (detail.isConnected) {
+                    detail.textContent = '';
+                    detail.appendChild(el('p', 'muted', '会话已过期'));
+                }
+                return;
+            }
+            if (res.status === 403) { // 未提权/已过期：弹表单 + 明示受限
+                showSudoForm();
+                if (detail.isConnected) {
+                    detail.textContent = '';
+                    detail.appendChild(el('p', 'muted', '需要 sudo 提权后查看完整报文'));
+                }
+                return;
+            }
+            if (res.status === 404) { // 服务端内存缓冲仅 64 条，本地 200 条视图可能超前
+                if (detail.isConnected) {
+                    detail.textContent = '';
+                    detail.appendChild(el('p', 'muted', '记录已不在服务端内存缓冲（淘汰或缓冲重置），完整内容见落盘文件'));
+                }
+                return;
+            }
+            if (res.status !== 200 || !res.data) {
+                if (detail.isConnected) {
+                    detail.textContent = '';
+                    detail.appendChild(el('p', 'muted', '详情加载失败（HTTP ' + res.status + '）'));
+                }
+                return;
+            }
+            // 竞态防护：纪元重置（id 归零复用）或等待期间卡片被重绘/收起则丢弃，
+            // 且先守卫再入缓存，避免陈旧记录借缓存逃过本次丢弃
+            if (epoch !== capEpoch || !capExpanded.has(e.id) || !detail.isConnected) return;
+            capDetailCache.set(e.id, res.data);
+            trimCapDetailCache();
+            renderCapDetail(detail, res.data, e);
+        } catch (err) {
+            if (detail.isConnected) {
+                detail.textContent = '';
+                detail.appendChild(el('p', 'muted', '详情加载失败（' + err.message + '）'));
+            }
+        }
+    }
+
+    // 单条元数据卡片行：[时间][状态码]METHOD path → endpoint/backend + 模型变迁 +
+    // stream 标记 + 耗时 + 截断标记 + [展开]；详情区常驻 DOM（hidden），展开即填
+    function buildCapCard(e) {
+        var card = el('div', 'cap-item');
+        var row = el('div', 'cap-row');
+        row.appendChild(el('span', 'cap-time', '[' + logTimeText(e.t) + ']'));
+        row.appendChild(el('span', capStatusCls(e.status), e.status === null ? '-' : String(e.status)));
+        row.appendChild(el('span', 'cap-method', e.method));
+        row.appendChild(el('span', '', e.path || '-'));
+        row.appendChild(el('span', 'cap-arrow', '→'));
+        row.appendChild(el('span', 'muted', (isNull(e.endpoint) ? '-' : e.endpoint)
+            + ' @ ' + (isNull(e.backend) ? '-' : e.backend)));
+        if (typeof e.modelRequested === 'string' && typeof e.modelFinal === 'string'
+            && e.modelRequested && e.modelFinal && e.modelRequested !== e.modelFinal) {
+            row.appendChild(el('span', '', e.modelRequested + ' → ' + e.modelFinal));
+        }
+        if (e.stream) row.appendChild(badge('stream', 'badge-accent'));
+        if (e.protocolConverted) row.appendChild(badge('转换', 'badge-accent'));
+        row.appendChild(el('span', 'cap-dur', fmtDur(e.durationMs)));
+        if (e.requestBodyTruncated) {
+            var rq = el('span', 'cap-trunc', 'req*');
+            rq.title = '请求体已截断（超出捕获上限，仅含前段）';
+            row.appendChild(rq);
+        }
+        if (e.responseBodyTruncated) {
+            var rs = el('span', 'cap-trunc', 'res*');
+            rs.title = '响应体已截断（超出捕获上限，仅含前段）';
+            row.appendChild(rs);
+        }
+        var expanded = capExpanded.has(e.id);
+        var btn = el('button', 'btn-sm cap-expand', expanded ? '收起' : '展开');
+        btn.type = 'button';
+        btn.disabled = !sudoLive(); // detail 属 sudo 门禁：过期即禁用，仅剩元数据行
+        var detail = el('div', 'cap-detail hidden');
+        btn.addEventListener('click', function () {
+            if (capExpanded.has(e.id)) {
+                capExpanded.delete(e.id);
+                detail.textContent = '';
+                hide(detail);
+                btn.textContent = '展开';
+            } else {
+                capExpanded.add(e.id);
+                show(detail);
+                btn.textContent = '收起';
+                loadCapDetail(e, detail);
+            }
+        });
+        row.appendChild(btn);
+        card.appendChild(row);
+        card.appendChild(detail);
+        if (expanded) { show(detail); loadCapDetail(e, detail); } // 重绘恢复展开态（缓存命中即直渲）
+        return card;
+    }
+
+    function rerenderCapList() {
+        capList.textContent = '';
+        var frag = document.createDocumentFragment();
+        capEntries.forEach(function (e) { frag.appendChild(buildCapCard(e)); });
+        capList.appendChild(frag);
+        updateCapMeta();
+    }
+
+    function appendCapRows(added) {
+        if (!added.length) { updateCapMeta(); return; }
+        var frag = document.createDocumentFragment();
+        added.forEach(function (e) { frag.appendChild(buildCapCard(e)); });
+        capList.appendChild(frag);
+        updateCapMeta();
+    }
+
+    function stopCapPoller() {
+        if (capTimer) { clearInterval(capTimer); capTimer = null; }
+    }
+
+    async function pollCapture() {
+        if (capFetching) return;
+        capFetching = true;
+        try {
+            var res = await fetchJSON('/_admin/api/capture/stream?since=' + (capSince === null ? 0 : capSince));
+            if (res.status === 401) { // 会话过期：停表提示一次（loadConfig 401 分支亦兜底停表）
+                stopCapPoller();
+                setCapError('会话已过期，请刷新页面重新登录');
+                return;
+            }
+            if (res.status !== 200 || !res.data || !Array.isArray(res.data.entries)) {
+                capFailMsg('抓包流拉取失败（HTTP ' + res.status + '），将持续重试');
+                return;
+            }
+            clearCapError();
+            if (capActive) {
+                capActive.textContent = '活跃连接 ' + (typeof res.data.activeConnections === 'number'
+                    && isFinite(res.data.activeConnections) ? res.data.activeConnections : '-');
+            }
+            var lastSeq = typeof res.data.lastSeq === 'number' && isFinite(res.data.lastSeq)
+                ? res.data.lastSeq : null;
+            // seq 纪元倒退（服务端进程重启缓冲清空）：本地视图与详情缓存（id 同样归零，
+            // 跨纪元复用会错配）一并清空，本次响应丢弃返程，下个 tick 以 since=0 真正全量拉取
+            if (capSince !== null && lastSeq !== null && lastSeq < capSince) {
+                capEntries = [];
+                capSince = 0;
+                capEpoch += 1; // 在途详情响应借纪元代识别丢弃，防止陈旧记录回填缓存
+                capDetailCache.clear();
+                capExpanded.clear();
+                rerenderCapList();
+                return;
+            }
+            var ingested = ingestCapEntries(res.data.entries);
+            if (lastSeq !== null) capSince = Math.max(capSince || 0, lastSeq);
+            else if (ingested.added.length) capSince = Math.max(capSince || 0, ingested.added[ingested.added.length - 1].seq);
+            if (ingested.trimmed) rerenderCapList(); // 裁剪发生即全量重绘：DOM 与缓存同步收敛
+            else appendCapRows(ingested.added);
+        } catch (e) {
+            capFailMsg('抓包流拉取失败（' + e.message + '），将持续重试');
+        } finally {
+            capFetching = false;
+        }
+    }
+
+    function ensureCapPoller() {
+        if (capTimer) return; // 单一 2s 定时器：已存在则复用，绝不叠加
+        capTimer = setInterval(pollCapture, CAP_POLL_MS);
+        pollCapture(); // 起表即拉一次
+    }
+
+    // 区块显隐 + 状态行 + sudo 翻转处理（renderAdminState 每 tick 走）：
+    // capture.enabled===true 显示区块并起轮询；关闭即隐藏停表（已加载数据保留在内存，
+    // 重开后随缓冲续显）；sudo 翻转即收起全部展开（新状态下重开按钮可用性已重建）
+    function renderCaptureStreamGate() {
+        var on = !!state.captureEnabled;
+        setHidden(capBlock, !on);
+        if (!on) {
+            stopCapPoller();
+            capLastSudoLive = null;
+            return;
+        }
+        capStatus.textContent = '运行中·剩余 ' + fmtMMSS(state.captureExpiresAtMs - Date.now());
+        var live = sudoLive();
+        if (capLastSudoLive !== null && capLastSudoLive !== live) {
+            capExpanded.clear();
+            rerenderCapList();
+        }
+        capLastSudoLive = live;
+        ensureCapPoller();
+    }
 
     loadConfig();
 })();
