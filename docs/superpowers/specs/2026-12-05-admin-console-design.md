@@ -11,7 +11,7 @@
 
 1. **sudo 模式**：网页上直接增/改/删端点与映射，支持按当前映射名搜索多选后批量调整
    （典型场景：上游模型换代改名，如 `glm-5.3-flash` → `glm-5.4-flash`，需要把散布在
-   多个端点里的旧名一次性替换），保存后自动 reload，失败自动回滚。
+   多个端点里的旧名一次性替换），保存后自动 reload，任一步失败旧配置原样保留。
 2. **滚动日志页**：网页上实时滚动查看服务日志（当前只进 journald，远程看不到）。
 3. **可选抓包**：开启后成对落盘"收到的请求报文 + 后端返回的报文"，用于排查映射/
    协议转换问题。默认关闭。
@@ -101,12 +101,15 @@
 - 读取点：与 `readEnvFiles` 并列新增 `readEndpointsFile()`（impersonator.js），启动与
   每次 reload 都重读。语义：
   - `ENDPOINTS_FILE` 未设置 → 行为与现状完全一致（env `ENDPOINTS` 生效）。
-  - 设置且文件存在 → 文件内容作为 `ENDPOINTS` 的值参与 buildConfig（覆盖 env 层）；
-    若 env 里同时还有 `ENDPOINTS` → 启动/reload 时 console.warn 提示被文件覆盖。
-  - 设置但文件不存在（ENOENT）→ console.warn 后回退 env `ENDPOINTS`（零迁移兼容：
-    先配 ENDPOINTS_FILE 再建文件的过程中服务不空转）。
-  - 文件存在但不可读/JSON 非法 → 视为配置失败：启动即退出，reload 保留旧配置
-    （与 env 文件失败语义对齐）。
+  - 设置（文件必须存在、可读、JSON 合法，任一不满足即配置失败：启动即退出，
+    reload 保留旧配置并报错，与 env 文件失败语义完全对齐）→ 文件内容作为
+    `ENDPOINTS` 的值参与 buildConfig（覆盖 env 层）。不做"文件缺失回退 env
+    ENDPOINTS"的降级：静默回退到可能过时的 env 值比显式失败更危险；误删/移走
+    文件时 reload 失败保旧，代理不中断，但错误立刻可见。
+  - 若 env 里同时还有 `ENDPOINTS` → 启动/reload 时 console.warn 提示被文件覆盖，
+    并提示迁移完成后应从 env 删除 ENDPOINTS 行，消除双处维护与长期 warn。
+  - 迁移顺序固定：先建 endpoints.json（内容 = 现 env ENDPOINTS 数组）→ 配
+    ENDPOINTS_FILE → reload；"先配键后建文件"不再可用（文件缺失即失败）。
 - 实现上不改 `buildConfig` 签名：impersonator.js 在合并后的 env 对象上直接赋值
   `mergedEnv.ENDPOINTS = 文件内容字符串` 再进 buildConfig。
 - 手工编辑 endpoints.json + `systemctl reload` 依然有效（reload 每次重读文件）；
@@ -132,31 +135,41 @@
 - 写接口（5.3 端点保存、5.6 抓包开关）的鉴权链：先 `checkAdminAuth`（现状，401）→ 再验 sudo cookie
   （无/过期/未启用分别 403，error 区分文案）。open 模式（无 ADMIN_PASSWORD）下
   写接口依然被 sudo 口令挡住——写权限永远有且只有一把钥匙。
-- `GET /_admin/api/config` 响应新增 `admin: {sudoEnabled, sudoActive}`（布尔，
-  不含任何秘密），前端据此显隐编辑入口与提权表单。
 
 ### 5.3 写接口与保存流程
 
 单一写接口，整体状态替换（客户端在内存里改完整个 endpoints 数组后一次提交）：
 
 - `PUT /_admin/api/endpoints`，body `{rev, endpoints: [...]}`（数组结构与 `ENDPOINTS`
-  一致，另加秘密字段语义与乐观锁，见下）。
+  一致；端点对象可带 `matchPath` = 该端点对应的原 path，仅服务端合并凭据现值用，
+  见下；另加秘密字段语义与乐观锁）。
 - 前置条件：`ENDPOINTS_FILE` 未配置 → 直接 403（文案指明"需先在 env 配置
   ENDPOINTS_FILE"），绝不自动选路径写盘；UI 编辑入口按
   `sudoEnabled && endpointsFileAvailable` 显隐，避免"已提权但保存必失败"的界面态。
-- **乐观锁**：`GET /_admin/api/config` 返回 `rev`（配置代数，每次成功 reload 自增）；
-  PUT 带 `rev`，与服务端当前值不符 → 409 `{error, rev}`，前端提示刷新后重试——
-  防止两个标签页/两次编辑互相静默覆盖。
+  `endpointsFileAvailable` 即"ENDPOINTS_FILE 已配置"（文件必须存在的语义下，运行中
+  的服务文件必曾读取成功；两次 reload 之间文件被删属边缘，由保存流程读文件失败
+  报错兜底）。
+- **乐观锁**：`GET /_admin/api/config` 返回 `rev`（不透明字符串，格式
+  `<启动时刻 epoch>-<成功 reload 计数>`，每次成功 reload 计数自增）；PUT 带 `rev`，
+  与服务端当前值不符 → 409 `{error, rev}`，前端提示刷新后重试——防止两个标签页/
+  两次编辑互相静默覆盖。rev 携带启动时刻，进程重启后必变：旧标签页提交得到 409
+  并刷新，不会误匹配新进程。
 - **秘密字段语义（inboundBearer / inboundApiKey）**：
   - 字段**缺席** = 保持现值不变；
   - 字段为 `null` = 清除；
   - 字段为字符串 = 设置新值。
   脱敏值（`****abcd` 形态）绝不从客户端回传——编辑表单对已配置的凭据只显示
   "已配置（尾 4 位）"，提供 [保持不变 | 清除 | 输入新值] 三态。服务端合并逻辑：
-  从当前配置取现值，按上述语义覆盖后一起校验、写盘。
+  每个提交端点按 `matchPath`（缺省 = 自身 path）在当前配置中定位现端点，取其凭据
+  现值，按上述语义覆盖后一起校验、写盘——有了 matchPath，"改端点 path"不再误触
+  "按新 path 找不到现端点 → 凭据静默清空"；匹配不到现端点的提交端点视为新增，
+  凭据为空。追加防线：提交值若匹配掩码形态（前端的脱敏展示值被原样回传），
+  400 拒绝。
 - 保存流程（顺序固定）：
   1. 读当前 env 层 + 现有映射文件 → 构造候选 merged env，`ENDPOINTS` = 提交数组
-     JSON.stringify 的结果。
+     JSON.stringify 的结果。env 层读取失败（文件不可读/解析失败）→ 直接 500 拒绝
+     保存、不写盘：此状态下随后的 reload 亦必中止，提前拒绝避免"文件已写盘但
+     配置未生效"的磁盘/内存不一致。
   2. `buildConfig(候选)` 全量校验（坏正则、坏后端引用在此被拒）。buildConfig 会
      改写入参（预编译 regex、填默认值），因此校验对象是"将要写盘的那个字符串"
      现场重新 parse 出的副本，写盘的是提交原文，不受变异污染。
@@ -190,7 +203,8 @@
 - 新模块（建议 `logbuf.js`）：启动时 monkey-patch `console.log/warn/error`，
   原行为不变（透传 util.format 后调用原函数），同时 push
   `{seq, t(ISO), level(info/warn/error), msg}` 进环形数组。
-  容量 env `LOG_BUFFER_SIZE`，默认 1000，钳制到 [100, 100000]。
+  容量 env `LOG_BUFFER_SIZE`，默认 1000，钳制到 [100, 100000]（钳制在 buildConfig
+  内执行，配置快照为权威，logbuf 只读 cfg）。
 - `GET /_admin/api/logs?since=<seq>`（仅需 admin 会话）：返回
   `{entries: [...seq > since 的条目, 单次最多 500], lastSeq}`；不传 since 返回缓冲
   尾部。缓冲满后序号不回绕（单调递增），客户端发现条目不连续即全量重拉。
@@ -202,7 +216,8 @@
 
 - `CAPTURE_DIR`（**加入 SENSITIVE_KEYS**，限第一文件）：抓包落盘目录；只有配置了它，
   网页开关才可用；未设置时代价为零（不进任何热路径分支）。`CAPTURE_MAX_BODY`：
-  单侧报文捕获上限字节数，默认 1MB，超出截断并标记。
+  单侧报文捕获上限字节数，默认 1MB，非法/越界值回退默认并 warn，钳制
+  [1024, 10485760]（上限对齐代理 MAX_BODY_SIZE），超出截断并标记。
 - **运行时开关（放网页 sudo 区，随时开/关）**：抓包启停是进程内独立布尔状态——不进
   配置快照、不等 reload，切换即时生效；重启后默认关闭（宁可少抓，不经操作不自动
   落盘）。开/关动作打审计日志。
@@ -219,10 +234,17 @@
 
   发生协议转换时，`requestBody` 仍记**收到的**原始报文，另加
   `upstreamRequestBody`（发给上游的转换后报文）字段——排查转换 bug 的核心诉求。
+- 轮转：每日文件本身即按天滚动；另设 `CAPTURE_KEEP_DAYS`（非敏感，默认 7，钳制
+  [1, 365]），保留最近 N 天的 capture-*.jsonl。清理时机：跨天写入首个请求对之前，
+  以及抓包开关每次开启时；按文件名前 8 位日期比较判定过期，异步 unlink、失败仅
+  console.warn，绝不影响代理。抓包因此可长期开着不积压（单日体量仍无上限，担心
+  时调低 CAPTURE_MAX_BODY；不做写入熔断——熔断停写会让排障现场缺数据，轮转足够）。
 - 挂点（均为"capture 开启时才生效"的旁路）：
   - 请求体：POST JSON 路径已有全量缓冲（impersonator.js:342-358，`rawBody`）；
     非 JSON/GET 的 pipe 路径（impersonator.js:599-604）在 capture 开启时加 capped tee
-    （PassThrough 分流，只收前 CAPTURE_MAX_BODY 字节），不改变转发行为与流式语义。
+    （PassThrough 分流，只收前 CAPTURE_MAX_BODY 字节），不改变转发行为与流式语义；
+    tee 收满上限后必须继续 drain（丢弃后续数据）而非停读/反压，响应侧各出口路径
+    的 tee 同理——SSE 长流可远超上限，tee 停读会卡死转发。
   - 响应体：proxyRes 四条出口路径（直连 pipe :539-540、改写 SSE :510-514、改写 JSON
     缓冲 :517-536、转换 SSE :550-560 / 转换 JSON 缓冲 :562-587）同样经 capped tee；
     SSE 场景捕获的是上游返回的原始 SSE 文本（截断于上限）。
@@ -261,7 +283,8 @@
 | `SUDO_PASSWORD` | 是 | 未设 | sudo 提权口令；未设则写功能整体关闭 |
 | `LOG_BUFFER_SIZE` | 否 | 1000 | 日志环形缓冲条数，钳制 [100,100000] |
 | `CAPTURE_DIR` | 是 | 未设 | 抓包落盘目录；未设则网页开关不可用（抓包整体不可用） |
-| `CAPTURE_MAX_BODY` | 否 | 1048576 | 单侧报文捕获上限（字节），超出截断 |
+| `CAPTURE_MAX_BODY` | 否 | 1048576 | 单侧报文捕获上限（字节），非法/越界回退默认并 warn，钳 [1024,10485760]，超出截断 |
+| `CAPTURE_KEEP_DAYS` | 否 | 7 | 抓包文件保留天数，钳 [1,365]；跨天与开关开启时按文件名日期清理过期文件 |
 
 SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
 （行为塑形键统一限第一文件，与 LISTEN_* 同理）。
@@ -271,7 +294,7 @@ SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
 | 方法/路径 | 鉴权 | 说明 |
 |---|---|---|
 | `POST /_admin/api/sudo` | 无需登录态 | 提权，失败计入登录限流；未配置 SUDO_PASSWORD → 403 |
-| `PUT /_admin/api/endpoints` | admin 会话 + sudo，且 ENDPOINTS_FILE 已配 | `{rev, endpoints}` 整体替换；rev 不符 409；校验→写盘→reload |
+| `PUT /_admin/api/endpoints` | admin 会话 + sudo，且 ENDPOINTS_FILE 已配 | `{rev, endpoints}` 整体替换（端点可带 matchPath 供凭据合并）；rev 不符 409；校验→写盘→reload |
 | `POST /_admin/api/capture` | admin 会话 + sudo | `{enabled:bool}` 抓包运行时开关，即时生效，不 reload |
 | `GET /_admin/api/logs` | admin 会话 | `?since=<seq>` 增量日志 |
 | `GET /_admin/api/config`（改） | admin 会话 | 响应增加 `admin:{sudoEnabled,sudoActive,sudoExpiresAt,endpointsFileAvailable}`、`capture:{available,enabled}` 与 `rev` |
@@ -280,17 +303,25 @@ SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
 
 - 单元（node --test，延续现有风格）：
   - sudo 会话：签发/验签/过期/换口令失效（admin.js）。
-  - endpoints 提交校验：坏正则/坏后端引用 → 拒绝；秘密字段三态合并语义。
+  - endpoints 提交校验：坏正则/坏后端引用 → 拒绝；秘密字段三态合并语义；
+    matchPath 合并（改 path 凭据保留、新增端点凭据为空）、掩码形态回传 400。
   - 日志缓冲：容量钳制、seq 单调、since 增量。
   - 替换/筛选等纯函数。
 - 集成（spawn 真实服务，bun）：
-  - ENDPOINTS_FILE 分层：优先级、缺失回退、坏 JSON 拒绝 reload、手工编辑 + SIGHUP。
+  - ENDPOINTS_FILE 分层：优先级、文件缺失/不可读/坏 JSON 均拒绝 reload（保旧）、
+    手工编辑 + SIGHUP；新敏感键（ENDPOINTS_FILE/SUDO_PASSWORD/CAPTURE_DIR）
+    出现在第二文件即拒。
   - PUT endpoints：成功路径（写盘 + reload 生效 + 审计日志）、校验失败路径
     （400 + 旧配置仍在 + 文件未被改动）、未提权 403、sudo 过期 403、未配
-    ENDPOINTS_FILE 403、rev 不匹配 409、path 完全重复 400、前缀重叠带 warnings。
+    ENDPOINTS_FILE 403、rev 不匹配 409、path 完全重复 400、前缀重叠带 warnings、
+    env 读取失败时 500 且不写盘、并发保存串行化（交错提交基于最新状态先后生效）、
+    跨进程重启后旧 rev 提交 409。
+  - sudo/登录共享限流：sudo 连续失败计入侵入登录锁定（同 IP），反之亦然。
   - 日志 API：轮询增量、级别字段。
   - 抓包：经开关 API 开启后发一次请求，断言 JSONL 成对记录、截断标记；
-    未提权调用开关 403，服务重启后默认关闭，关闭状态目录零写入；/​_admin 请求不入抓包。
+    未提权调用开关 403，服务重启后默认关闭，关闭状态目录零写入，/_admin 请求不入抓包；
+    轮转：预置过期日期的 capture 文件后跨天写入/重开开关，断言过期文件被删、
+    保留期内文件不动。
 - 手工验证：浏览器走通 提权 → 新增端点 → 批量换名 → 保存自动生效（resolve
   playground 验证）→ 日志页滚动 → 抓包文件落盘。
 
@@ -323,3 +354,19 @@ SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
    不动 buildConfig（手工 env 行为不变）。
 4. sudo 会话带 expiresAt/sudoExpiresAt（epoch 秒），供 UI 倒计时。
 5. 并发保存加 rev 乐观锁（409），防双标签页静默覆盖。
+
+## 12. 二轮修订拍板记录（设计者拍板，2026-12-05）
+
+针对落盘位置、保存流程、日志与抓包三块重议，结论已并入上文（5.1、5.2、5.3、5.5、5.6、6、7、8）：
+
+1. ENDPOINTS_FILE 文件缺失语义由"ENOENT 回退 env"改为"文件必须存在"（启动退出/
+   reload 保旧），消除双事实源静默回退；迁移顺序固定为先建文件再配键；
+   `endpointsFileAvailable` 随之定义为"ENDPOINTS_FILE 已配置"。
+2. 秘密三态"保持现值"的匹配键定为提交携带的 matchPath（缺省 = 自身 path），修复
+   "改端点 path → 凭据静默清空"的洞；掩码形态回传一律 400 拒绝。
+3. 抓包不做写入熔断，改为保留期轮转：`CAPTURE_KEEP_DAYS` 默认 7、钳 [1,365]，
+   跨天与开关开启时按文件名日期清理过期文件。
+4. 顺带一致化：rev 加启动时刻前缀（重启必 409）；保存流程 env 读取失败提前 500
+   不写盘；LOG_BUFFER_SIZE/CAPTURE_MAX_BODY 钳制点与规则落定；capped tee 收满后
+   继续 drain（防反压卡死转发）；5.2 重复的 admin 对象定义删并；测试计划补敏感键
+   限位、sudo/登录共享限流、并发保存串行化、轮转清理用例。
