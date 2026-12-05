@@ -279,10 +279,10 @@
   发生协议转换时，`requestBody` 仍记**收到的**原始报文，另加
   `upstreamRequestBody`（发给上游的转换后报文）字段——排查转换 bug 的核心诉求。
 - 轮转：每日文件本身即按天滚动；另设 `CAPTURE_KEEP_DAYS`（非敏感，默认 7，钳制
-  [1, 365]），保留最近 N 天的 capture-*.jsonl。清理时机：跨天写入首个请求对之前，
-  以及抓包开关每次开启时；按文件名前 8 位日期比较判定过期，异步 unlink、失败仅
-  console.warn，绝不影响代理。抓包因此可长期开着不积压（单日体量仍无上限，担心
-  时调低 CAPTURE_MAX_BODY；不做写入熔断——熔断停写会让排障现场缺数据，轮转足够）。
+   [1, 365]），保留最近 N 天的 capture-* 文件。清理时机：跨天写入首个请求对之前，
+   以及抓包开关每次开启时；按文件名前 8 位日期比较判定过期，异步 unlink、失败仅
+   console.warn，绝不影响代理。单日体量由 `CAPTURE_MAX_FILE_SIZE` 滚动控制；不做
+   写入熔断——熔断停写会让排障现场缺数据，窗口+滚动+保留期三层已足够。
 - 挂点（均为"capture 开启时才生效"的旁路）：
   - 请求体：POST JSON 路径已有全量缓冲（impersonator.js:342-358，`rawBody`）；
     非 JSON/GET 的 pipe 路径（impersonator.js:599-604）在 capture 开启时加 capped tee
