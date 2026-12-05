@@ -247,3 +247,23 @@ test('beforeunload 双条件:模态有输入拦、干净态不拦', async ({ pag
     await page.reload();
     expect(fired2, '干净态刷新不应弹 beforeunload').toBeFalsy();
 });
+
+test('模态按钮叫「应用」且注记未落盘;保存后出成功反馈', async ({ page }) => {
+    await loginAndSudo(page);
+    await page.locator('#ep-add').click();
+    await expect(page.locator('#edit-form button[type=submit]')).toHaveText('应用');
+    await expect(page.locator('.edit-card .ctrl-note')).toContainText('需点工具栏「保存」');
+    // 空表单是干净态 Esc 直关(无确认层);按 Task 4 舞步先制造脏快照再 Esc → confirm-ok 放弃
+    await page.locator('#edit-form input[placeholder="/api/v1"]').fill('/dirty/e2e');
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#confirm-modal')).toBeVisible();
+    await page.locator('#confirm-ok').click();
+    await expect(page.locator('#edit-overlay')).not.toBeVisible();
+    // 触发一次真保存:改既有映射 target_model
+    const card = page.locator('#endpoints-list .endpoint-card', { hasText: '/mock/e2e' });
+    await card.locator('tbody tr button', { hasText: '编辑' }).click();
+    await page.locator('#edit-form input[placeholder*="保留原模型名"]').fill('tmp-model');
+    await page.locator('#edit-form button[type=submit]').click();
+    await page.locator('#ep-save').click();
+    await expect(page.locator('#save-ok')).toContainText('已保存', { timeout: 15_000 });
+});
