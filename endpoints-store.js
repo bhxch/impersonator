@@ -20,7 +20,8 @@ function looksMasked(v) {
  * 字符串若呈掩码形态 → {error}（防前端把脱敏回显当新值写盘）。
  */
 function mergeCredentials(submitted, currentEndpoints) {
-    const arr = (submitted || []).map((sub) => {
+    const arr = [];
+    for (const sub of submitted || []) {
         const matchPath = sub.matchPath || sub.path;
         const cur = (currentEndpoints || []).find((e) => e.path === matchPath);
         const out = { ...sub };
@@ -37,10 +38,9 @@ function mergeCredentials(submitted, currentEndpoints) {
                 out[f] = cur ? cur[f] : undefined; // 缺席=保持；新端点无继承值
             }
         }
-        return out;
-    });
-    const bad = arr.find((e) => e && e.error);
-    return bad ? { error: bad.error } : { arr };
+        arr.push(out);
+    }
+    return { arr };
 }
 
 /**
