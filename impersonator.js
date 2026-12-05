@@ -12,7 +12,13 @@ const admin = require('./admin');
 // --- 1. 配置加载(快照) ---
 const configMod = require('./config');
 const ADMIN_COOKIE = 'admin_session';
-const MAX_BODY_SIZE = 10 * 1024 * 1024; // 10MB
+const MAX_BODY_SIZE = 100 * 1024 * 1024; // 100MB:全量缓冲+JSON.parse 内存峰值同步升高,属有意取舍
+
+// 配置代数(rev):启动秒级时间戳 + 成功重载计数;reload 失败保旧配置时代数不变,
+// 管理接口以 currentRev() 做乐观并发校验(陈旧 rev 的写入会被拒绝)
+const bootTs = Math.floor(Date.now() / 1000);
+let revCounter = 0;
+function currentRev() { return `${bootTs}-${revCounter}`; }
 
 // 按 ENV_FILE 列表(冒号分隔,前者为准)读取全部 env 文件;
 // ENV_FILE 未设置时不读任何文件(= spec 现状:直接用进程 env,手动运行不受影响;
@@ -29,11 +35,43 @@ function readEnvFiles() {
     return { parsed, failures };
 }
 
+// 读 ENDPOINTS_FILE 指向的端点文件(裸 JSON 数组)。
+// 返回 {content} 成功 / {missing} 文件不存在 / {error} 存在但不可读;
+// 不做 ENOENT 回退——显式配置了文件路径而文件缺失即配置错误(先配键后建文件不再可用);
+// JSON 合法性交由 buildConfig 校验(文件内容直接顶替 ENDPOINTS)。
+function readEndpointsFile(file) {
+    let content;
+    try {
+        content = fs.readFileSync(file, 'utf8');
+    } catch (e) {
+        if (e.code === 'ENOENT') return { missing: file };
+        return { error: `${file}: ${e.message}` };
+    }
+    return { content };
+}
+
+// 把 ENDPOINTS_FILE 内容套用到合并 env 上(覆盖任何来源的 ENDPOINTS)。
+// ENDPOINTS_FILE 属第一文件敏感键:直接读 merged env(进程 env/第一文件值已并入),不走文件层覆盖。
+// 文件缺失/不可读抛错,由调用方决定语义:启动退出,reload 保旧;env 层同有 ENDPOINTS 时告警被覆盖。
+function applyEndpointsFile(mergedEnv) {
+    const file = mergedEnv.ENDPOINTS_FILE;
+    if (!file) return; // 未配置 → 行为与现状完全一致(ENDPOINTS 按原有层序生效)
+    if (mergedEnv.ENDPOINTS !== undefined) {
+        console.warn(`[${new Date().toISOString()}] ENDPOINTS_FILE=${file} 已配置,覆盖 env 层的 ENDPOINTS`);
+    }
+    const r = readEndpointsFile(file);
+    if (r.missing) throw new Error(`ENDPOINTS_FILE 不存在: ${r.missing}`);
+    if (r.error) throw new Error(`ENDPOINTS_FILE 读取失败: ${r.error}`);
+    mergedEnv.ENDPOINTS = r.content;
+}
+
 let config; // 配置快照;SIGHUP 热重载时整体替换
 try {
     const { parsed, failures } = readEnvFiles();
     if (failures.length) throw new Error(failures.join('; ')); // 启动时任一文件失败即退出
-    config = configMod.buildConfig(configMod.mergeEnvFirstWins(process.env, parsed.map(p => p.env)));
+    const mergedEnv = configMod.mergeEnvFirstWins(process.env, parsed.map(p => p.env));
+    applyEndpointsFile(mergedEnv);
+    config = configMod.buildConfig(mergedEnv);
 } catch (e) {
     console.error(`[${new Date().toISOString()}] 配置解析失败: ${e.message}`);
     process.exit(1);
@@ -64,9 +102,10 @@ function reloadConfig() {
     let next;
     try {
         const merged = configMod.mergeEnvFirstWins(process.env, parsed.map(p => p.env));
+        applyEndpointsFile(merged); // ENDPOINTS_FILE 缺失/不可读/坏 JSON 在此被拒,保旧
         next = configMod.buildConfig(merged);
     } catch (e) {
-        // 坏 JSON/坏 URL/坏正则/坏引用/敏感 key 违规放置都在此被拒
+        // 坏 JSON/坏 URL/坏正则/坏引用/敏感 key 违规放置/ENDPOINTS_FILE 失败都在此被拒
         console.error(`[${new Date().toISOString()}] 配置重载失败,保留旧配置: ${e.message}`);
         return;
     }
@@ -89,6 +128,7 @@ function reloadConfig() {
         .map(ep => ep.path);
     if (authChanged.length) console.log(`[${new Date().toISOString()}] 鉴权变更: ${authChanged.join(' ')}`);
     config = next; // 单次赋值原子替换;在途请求持旧快照跑完,新请求用新配置
+    revCounter++; // 新配置代数生效;上面的失败路径不经过此处,rev 保持不变
     refreshAdminHtml();
     console.log(`[${new Date().toISOString()}] 配置已重载: ${next.endpoints.length} 个端点, ${Object.keys(next.backends).length} 个后端`);
 }

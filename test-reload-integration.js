@@ -417,6 +417,124 @@ describe('多文件分层与失败语义', () => {
     });
 });
 
+// ---------- ENDPOINTS_FILE 分层与 100MB 请求体(独立服务实例,ENDPOINTS_FILE 走进程 env) ----------
+describe('ENDPOINTS_FILE 分层与 100MB 请求体', () => {
+    const tmp4 = fs.mkdtempSync(path.join(os.tmpdir(), 'imp-reload-epfile-'));
+    const epJsonPath = path.join(tmp4, 'ep.json');
+    // ENV_FILE 需至少一个可读文件:否则 reload 走"全缺失降级"短路,到不了 ENDPOINTS_FILE 校验
+    const baseEnv4 = path.join(tmp4, 'base.env');
+    const EP_A = [{ path: '/ep-a', default_backend: 'up', protocol: 'openai' }];
+    const EP_B = [{ path: '/ep-b', default_backend: 'up', protocol: 'openai' }];
+
+    let child4 = null;
+    let epUrl = '';
+    let stderr4 = '';
+
+    const hup4 = () => child4.kill('SIGHUP');
+
+    // 返回状态码的请求变体(proxyOk 遇 401/404 抛错,这里需要把 404 当断言值)
+    async function epStatus(pathname, body = '{}') {
+        const r = await fetch(`${epUrl}${pathname}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+        const text = await r.text();
+        return { status: r.status, text };
+    }
+
+    before(async () => {
+        fs.writeFileSync(baseEnv4, 'LOG_MODEL_MAPPING=true\n');
+        fs.writeFileSync(epJsonPath, JSON.stringify(EP_B));
+        const port = await findFreePort(19099);
+        epUrl = `http://127.0.0.1:${port}`;
+        child4 = spawn('bun', ['impersonator.js'], {
+            // 镜像 systemd 启动注入:ENDPOINTS_FILE 属敏感键,配在进程 env(第一文件同理走 merged env)
+            env: {
+                ...process.env, LISTEN_HOST: '127.0.0.1', LISTEN_PORT: String(port), ENV_FILE: baseEnv4,
+                BACKENDS: JSON.stringify({ up: { target: `http://127.0.0.1:${echoPort}`, protocol: 'openai' } }),
+                ENDPOINTS: JSON.stringify(EP_A), // env 层端点 A,应被文件端点 B 覆盖
+                ENDPOINTS_FILE: epJsonPath,
+            },
+            cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        child4.stdout.resume();
+        child4.stderr.on('data', d => { stderr4 += d.toString(); });
+        await waitFor(async () => {
+            const r = await fetch(`${epUrl}/_admin`);
+            if (r.status !== 200) throw new Error(`status ${r.status}`);
+        }, 15000, 'ENDPOINTS_FILE 实例启动');
+    });
+
+    after(async () => {
+        if (child4) {
+            child4.kill('SIGTERM');
+            await new Promise(resolve => {
+                if (child4.exitCode !== null) return resolve();
+                child4.once('exit', resolve);
+                setTimeout(() => { try { child4.kill('SIGKILL'); } catch {} resolve(); }, 2000);
+            });
+        }
+        fs.rmSync(tmp4, { recursive: true, force: true });
+    });
+
+    it('启动时 ENDPOINTS_FILE 缺失 → 配置失败 exit(1)', async () => {
+        // 单独 spawn:文件不存在 + env 有 ENDPOINTS 兜底也不得回退,必须退出
+        const port = await findFreePort(19299);
+        const dead = spawn('bun', ['impersonator.js'], {
+            env: {
+                ...process.env, LISTEN_HOST: '127.0.0.1', LISTEN_PORT: String(port),
+                BACKENDS: JSON.stringify({ up: { target: `http://127.0.0.1:${echoPort}`, protocol: 'openai' } }),
+                ENDPOINTS: JSON.stringify(EP_A),
+                ENDPOINTS_FILE: path.join(tmp4, 'no-such-ep.json'),
+            },
+            cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let errText = '';
+        dead.stderr.on('data', d => { errText += d.toString(); });
+        const code = await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                try { dead.kill('SIGKILL'); } catch {}
+                reject(new Error('进程未在期限内退出:ENDPOINTS_FILE 缺失应启动即退出'));
+            }, 10000);
+            dead.once('exit', c => { clearTimeout(timer); resolve(c); });
+        });
+        assert.equal(code, 1, '配置失败应以退出码 1 终止');
+        assert.ok(/配置解析失败/.test(errText), 'stderr 应含配置失败文案');
+        assert.ok(/ENDPOINTS_FILE/.test(errText), 'stderr 应点名 ENDPOINTS_FILE');
+    });
+
+    it('文件端点生效:/ep-b 200,env 端点 /ep-a 被覆盖为 404', async () => {
+        const b = await epStatus('/ep-b/v1/chat/completions');
+        assert.equal(b.status, 200, '文件端点 /ep-b 应走 echo 上游 200');
+        const a = await epStatus('/ep-a/v1/chat/completions');
+        assert.equal(a.status, 404, 'env 端点 /ep-a 应被 ENDPOINTS_FILE 覆盖为 404');
+        assert.ok(/ENDPOINTS_FILE=.*覆盖/.test(stderr4), '应告警 env ENDPOINTS 被文件覆盖');
+    });
+
+    it('reload 时文件缺失 → 保旧(/ep-b 仍通),日志含"保留旧配置"', async () => {
+        fs.rmSync(epJsonPath);
+        hup4();
+        await waitFor(() => {
+            assert.ok(/保留旧配置/.test(stderr4), '应记录保留旧配置日志');
+        }, 5000, '保留旧配置日志');
+        const b = await epStatus('/ep-b/v1/chat/completions');
+        assert.equal(b.status, 200, '旧配置应继续服务');
+    });
+
+    it('恢复文件 → SIGHUP → 新配置生效', async () => {
+        // 追加 /ep-c 以区分"旧配置仍服务"与"新配置已生效"
+        fs.writeFileSync(epJsonPath, JSON.stringify([...EP_B, { path: '/ep-c', default_backend: 'up', protocol: 'openai' }]));
+        hup4();
+        await waitFor(async () => {
+            const c = await epStatus('/ep-c/v1/chat/completions');
+            if (c.status !== 200) throw new Error(`status ${c.status}`);
+        }, 5000, '/ep-c 生效');
+    });
+
+    it('MAX_BODY_SIZE=100MB: 11MB 请求体不再 413', async () => {
+        const big = JSON.stringify({ model: 'echo', pad: 'x'.repeat(11 * 1024 * 1024) });
+        const r = await epStatus('/ep-b/v1/chat/completions', big);
+        assert.equal(r.status, 200, '11MB JSON body 应正常转发(echo 上游 200),不再 413');
+    });
+});
+
 // ---------- ENV_FILE 未设置时不读默认文件(spec:不配 ENV_FILE = 直接用进程 env,手动运行现状) ----------
 describe('ENV_FILE 未设置时不读默认文件', () => {
     it('显式 env 不被同目录 impersonator.env 静默覆盖', async () => {
