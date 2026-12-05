@@ -6,7 +6,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const zlib = require('node:zlib');
+const zlib = require('zlib');
 const { maskToken } = require('./admin');
 
 // 异步文件操作（清理链路用；落盘主链走流式 API）
@@ -47,7 +47,7 @@ function maskHeaderValue(value) {
     const m = /^(Bearer\s+)/i.exec(String(value));
     const body = m ? value.slice(m[1].length) : value;
     const masked = maskToken(body, '...');
-    if (masked == null) return '***';
+    if (masked == null) return (m ? m[1] : '') + '***'; // 剥 Bearer 后为空:带前缀兜底,观感一致
     return m ? m[1] + masked : masked;
 }
 
@@ -101,9 +101,12 @@ function createState() {
         enabled: false, expiresAt: 0, timer: null, mem: [], memBytes: 0,
         lastStreamAt: 0, lastSeq: 0, activeRequests: 0,
         // 写盘链：files=当前文件句柄组，queue=写操作 promise 链尾，pending=在队条数，
-        // warnedFull=队列满告警闩，dirResolved/dirError=目录探测缓存与停摆标记
+        // warnedFull=队列满告警闩，dirResolved/dirError=目录探测缓存与停摆标记，
+        // dirOpenFailing/dirOpenFailDay/dirOpenFails=目录写打开停摆闩（连续 openFile 故障后
+        // 停止每记录重开+告警，成功写入清计数；re-enable/跨天复位）
         files: null, queue: Promise.resolve(), pending: 0, warnedFull: false,
         dirResolved: null, dirError: null,
+        dirOpenFailing: false, dirOpenFailDay: null, dirOpenFails: 0,
     };
 }
 
@@ -137,6 +140,9 @@ function enable(state, durationMin) {
     state.expiresAt = Date.now() + durationMin * 60000;
     state.dirResolved = null;
     state.dirError = null;
+    state.dirOpenFailing = false;
+    state.dirOpenFailDay = null;
+    state.dirOpenFails = 0;
     state.files = null;
     armTimer(state);
     return {};
@@ -151,8 +157,10 @@ function disable(state) {
     closeCurrent(state);
 }
 
-// 续期：截止时刻重置为 now + durationMin，不叠加
+// 续期：截止时刻重置为 now + durationMin，不叠加。
+// 未启用即拒绝（状态机自身设防；路由层另有 isEnabled 守卫做 enable/extend 语义分叉）
 function extend(state, durationMin) {
+    if (!state.enabled) return { error: '抓包未运行' };
     if (!checkDuration(durationMin)) return { error: 'durationMin 需为正整数分钟' };
     state.expiresAt = Date.now() + durationMin * 60000;
     armTimer(state);
@@ -164,14 +172,18 @@ function noteStreamPoll(state) {
     state.lastStreamAt = Date.now();
 }
 
-// 内存缓冲写入：惰性窗口外直接丢弃；双界越界从头丢最旧并回退字节数
+// 内存缓冲写入：惰性窗口外直接丢弃；双界越界从头丢最旧并回退字节数。
+// 字节数 push 时缓存为非枚举属性 _bytes（不污染落盘/详情序列化），逐出直接读，
+// 免大记录二次 stringify
 function pushMem(state, rec) {
     if (Date.now() - state.lastStreamAt > MEM_LAZY_MS) return;
     rec.seq = ++state.lastSeq;
+    const bytes = Buffer.byteLength(JSON.stringify(rec));
+    Object.defineProperty(rec, '_bytes', { value: bytes });
     state.mem.push(rec);
-    state.memBytes += Buffer.byteLength(JSON.stringify(rec));
+    state.memBytes += bytes;
     while (state.mem.length > MEM_MAX_ENTRIES || state.memBytes > MEM_MAX_BYTES) {
-        state.memBytes -= Buffer.byteLength(JSON.stringify(state.mem.shift()));
+        state.memBytes -= state.mem.shift()._bytes;
     }
 }
 
@@ -230,10 +242,17 @@ function openFile(state, day, startSeq) {
     const zstd = zlib.createZstdCompress();
     zstd.pipe(stream);
     const file = { day, seq, bytes: 0, stream, zstd, poisoned: false, closed: false };
-    // 压缩器/写流故障（ENOSPC 等）：告警一次、标毒、销毁释放 fd；下一条 ingest 滚动新序号
+    // 压缩器/写流故障（ENOSPC 等）：告警一次、标毒、销毁释放 fd；下一条 ingest 滚动新序号。
+    // 距上次故障无成功写入且再次故障（目录被删/权限回收的持续 open 失败形态）→ 置目录
+    // 停摆闩，消除"每记录重开+告警"随流量线性；成功写入清计数，瞬时单文件故障不置闩
     const fault = (e) => {
         if (file.poisoned) return;
         file.poisoned = true;
+        state.dirOpenFails += 1;
+        if (state.dirOpenFails >= 2) {
+            state.dirOpenFailing = true;
+            state.dirOpenFailDay = day;
+        }
         console.warn(`[${new Date().toISOString()}] 抓包: ${name} 写盘故障(${e.code || e.message})，后续记录滚动新序号`);
         file.zstd.destroy();
         file.stream.destroy();
@@ -243,9 +262,10 @@ function openFile(state, day, startSeq) {
     return file;
 }
 
-// 收尾单文件：压空压缩器即可——pipe 默认 end:true，源读完自动结束写流，
-// 等写流 'finish'（flush 到 OS）落地；故障销毁的文件由 'close' 兜底，绝不悬挂。
-// 不可手工调 stream.end()：压缩器尾包经 pipe 送达可能晚于 end 回调，会造成 write-after-end
+// 收尾单文件：故障销毁的文件由 destroyed 短路立即返回，健康文件走 finish/close 等待——
+// 压空压缩器即可（pipe 默认 end:true，源读完自动结束写流），等写流 'finish'（flush 到 OS）
+// 落地，'close' 兜底，绝不悬挂。不可手工调 stream.end()：压缩器尾包经 pipe 送达可能晚于
+// end 回调，会造成 write-after-end
 function closeFileNow(file) {
     if (!file || file.closed) return Promise.resolve();
     file.closed = true;
@@ -312,6 +332,7 @@ async function cleanupOld(state, cfg) {
         if (!/^capture-/.test(name) || !day || day >= cutoff) continue;
         try { await fsp.unlink(path.join(state.dirResolved, name)); }
         catch (e) {
+            if (e.code === 'ENOENT') continue; // 并发清理同文件：对方已删，无需告警
             console.warn(`[${new Date().toISOString()}] 抓包清理: 删除 ${name} 失败(${e.code || e.message})`);
         }
     }
@@ -326,6 +347,10 @@ function ingest(state, cfg, record) {
         const cap = cfg && cfg.capture;
         if (!state.enabled || !cap || !cap.dir) return;
         if (state.dirError) return;                              // 目录不可用：本会话停摆
+        if (state.dirOpenFailing) {
+            if (state.dirOpenFailDay === dayStr()) return;       // 同日停摆：不再每记录重试+告警
+            state.dirOpenFailing = false;                        // 跨天复位：给一次重试机会
+        }
         if (!state.dirResolved) {
             const r = resolveCaptureDir(cap.dir);
             if (r.error) {
@@ -356,7 +381,7 @@ function ingest(state, cfg, record) {
         const buf = Buffer.from(line + '\n', 'utf8');
         if (enqueue(state, () => new Promise((resolve) => {
             if (!file.zstd || file.poisoned || file.closed) return resolve(); // 已收尾/故障：丢
-            file.zstd.write(buf, () => resolve());               // 回调即下游已消化，天然背压
+            file.zstd.write(buf, () => { state.dirOpenFails = 0; resolve(); }); // 成功写入清故障计数
         }))) {
             file.bytes += size;                                  // 仅计入受理记录，滚动估算不失真
         }

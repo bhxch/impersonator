@@ -33,6 +33,24 @@ describe('header 掩码', () => {
         assert.equal(out[2], 'content-type'); assert.equal(out[3], 'application/json');
         assert.equal(out.length, 6);                          // 扁平数组保序不丢键值
     });
+
+    it('掩码键名大小写不敏感: Authorization/X-API-KEY/COOKIE 大写变体均掩码', () => {
+        const out = capture.maskHeaders(['Authorization', 'Bearer sk-secret-abcdef123456',
+            'X-API-KEY', 'sk-xyz-longsecret99', 'COOKIE', 'sid=TOPSECRET-987654']);
+        assert.equal(out[1], 'Bearer sk-s...3456');
+        assert.equal(out[3], 'sk-x...et99');
+        assert.equal(out[5], 'sid=...7654');
+        assert.ok(!JSON.stringify(out).includes('TOPSECRET'), '大写变体键不得漏掩');
+    });
+
+    it('值剥 Bearer 后为空 → 带前缀兜底 Bearer ***; 奇长扁平数组末尾孤儿项原样透传', () => {
+        const out = capture.maskHeaders(['authorization', 'Bearer ', 'orphan-key']);
+        assert.equal(out[1], 'Bearer ***');                   // 观感一致: 不裸 ***
+        assert.equal(out[2], 'orphan-key');                   // 孤儿项位于偶数位(键位), 原样透传
+        assert.equal(out.length, 3);                          // 保长度
+        const bare = capture.maskHeaders(['cookie', ' ']);    // 纯空白值同样兜底
+        assert.equal(bare[1], '***');
+    });
 });
 
 describe('文件名', () => {
@@ -139,6 +157,13 @@ describe('抓包状态机', () => {
         capture.disable(s);
     });
 
+    it('extend 对未启用状态设防: {error:抓包未运行} 且状态不动', () => {
+        const s = capture.createState();
+        assert.deepEqual(capture.extend(s, 10), { error: '抓包未运行' });
+        assert.equal(s.timer, null);
+        assert.equal(s.expiresAt, 0);
+    });
+
     it('pushMem 惰性: 距上次轮询 >30000ms 直接丢弃, 窗口内才入缓冲', () => {
         const s = capture.createState();
         capture.pushMem(s, { v: 1, id: 'cold' });                  // lastStreamAt=0 → 无人订阅
@@ -170,6 +195,7 @@ describe('抓包状态机', () => {
         const big = 'x'.repeat(70 * 1024 * 1024);
         capture.pushMem(s, { v: 1, id: 'a', requestBody: big });
         assert.equal(s.memBytes, Buffer.byteLength(JSON.stringify(s.mem[0])));
+        assert.ok(!JSON.stringify(s.mem[0]).includes('_bytes'), '_bytes 缓存非枚举,不污染序列化');
         capture.pushMem(s, { v: 1, id: 'b', requestBody: big });   // ≈140MB > 128MB → 丢 a
         assert.equal(s.mem.length, 1);
         assert.equal(s.mem[0].id, 'b');
@@ -195,7 +221,7 @@ describe('抓包状态机', () => {
         const inc = capture.memMetaSince(s, 1);                    // 增量: seq > 1
         assert.equal(inc.entries.length, 1);
         assert.equal(inc.entries[0].id, 'b');
-        assert.deepEqual(inc.entries[0].seq, 2);
+        assert.equal(inc.entries[0].seq, 2);
         const banned = ['requestHeaders', 'upstreamRequestHeaders', 'responseHeaders',
             'requestBody', 'upstreamRequestBody', 'responseBody'];
         for (const e of all.entries) for (const k of banned) assert.ok(!(k in e), k);
@@ -251,10 +277,7 @@ const until = async (fn, ms = 2000) => {
 };
 
 describe('写盘链', () => {
-    const today = (() => {
-        const d = new Date();
-        return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
-    })();
+    const today = capture.dayStr(); // 与落盘命名同一出处,不本地重算(午夜翻日语义一致)
 
     // 组装带掩码 header 的记录(生产中掩码发生在上游记录组装,测试对齐该形态)
     const mkRecord = (id, tag) => ({
@@ -435,5 +458,48 @@ describe('写盘链', () => {
         finally { console.warn = ow; }
         assert.ok(fs.existsSync(path.join(dir, 'capture-20260101-002.zst')));
         assert.ok(warns.some(w => w.includes('抓包清理')), warns.join('|'));
+    });
+
+    it('cleanupOld 并发: 同文件双删 ENOENT 静默,不产生重复告警', async () => {
+        const s = capture.createState();
+        const dir = capture.resolveCaptureDir(path.join(tmp, 'cleanrace')).dir;
+        s.dirResolved = dir;
+        fs.writeFileSync(path.join(dir, 'capture-20260101-003.zst'), 'dummy');
+        const warns = [];
+        const ow = console.warn; console.warn = m => warns.push(String(m));
+        try {
+            // 两轮 readdir 先于 unlink 完成各自快照 → 同一文件被并发删除,恰一次 ENOENT
+            await Promise.all([
+                capture.cleanupOld(s, { capture: { dir, keepDays: 7 } }),
+                capture.cleanupOld(s, { capture: { dir, keepDays: 7 } }),
+            ]);
+        } finally { console.warn = ow; }
+        assert.equal(fs.existsSync(path.join(dir, 'capture-20260101-003.zst')), false);
+        assert.deepEqual(warns.filter(w => w.includes('抓包清理')), [], warns.join('|'));
+    });
+
+    it('目录写打开持续故障: 连续两次后停摆闩(告警不随流量线性), 跨天复位重试', async () => {
+        const s = capture.createState();
+        const cfg = { capture: { dir: path.join(tmp, 'openfail'), maxFileSize: 1e9 } };
+        capture.enable(s, 1);
+        const warns = [];
+        const ow = console.warn; console.warn = m => warns.push(String(m));
+        try {
+            capture.ingest(s, cfg, mkRecord('a', 'OK-A'));
+            s.files.stream.emit('error', Object.assign(new Error('boom'), { code: 'EIO' })); // 故障 1
+            capture.ingest(s, cfg, mkRecord('b', 'OK-B'));            // 单次故障不停摆:滚动 seq2
+            assert.equal(s.dirOpenFailing, false);
+            s.files.stream.emit('error', Object.assign(new Error('boom'), { code: 'EIO' })); // 故障 2 → 闩
+            assert.equal(s.dirOpenFailing, true);
+            assert.equal(s.dirOpenFailDay, today);
+            capture.ingest(s, cfg, mkRecord('c', 'DROPPED-C'));       // 停摆:不重开不落盘不告警
+            assert.equal(s.files.seq, 2);
+            s.dirOpenFailDay = '19990101';                            // 伪装昨日:跨天复位
+            capture.ingest(s, cfg, mkRecord('d', 'RETRY-D'));
+            assert.equal(s.dirOpenFailing, false);
+            assert.equal(s.files.seq, 3);
+            await capture.closeCurrent(s);
+        } finally { console.warn = ow; capture.disable(s); }
+        assert.equal(warns.filter(w => w.includes('写盘故障')).length, 2, '告警恰 2 次,不随记录数线性');
     });
 });
