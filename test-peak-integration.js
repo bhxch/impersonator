@@ -652,5 +652,8 @@ describe('赦免与状态（实例 C）', () => {
         assert.equal((await r1.json()).ok, true);
         const r2 = await revokeReq({ level: 'endpoint', key: 'e:/pe', mode: evilMode });
         assert.equal(r2.status, 200, '重复 revoke 幂等（无赦免键同样 200）');
+        // F3：key 含换行不崩路由（审计行由服务端 auditSafeKey 清洗，内容不可直接断言）
+        const r3 = await revokeReq({ level: 'endpoint', key: 'e:/pe\nFORGED audit line', mode: 'once' });
+        assert.equal(r3.status, 200, '换行 key 应幂等 200，不得伪造审计行或崩溃');
     });
 });

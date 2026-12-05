@@ -159,13 +159,39 @@ describe('DST 结束时刻歧义（真实时区 America/New_York）', () => {
         assert.equal(peak.windowEndMs(p, p.windows[0], now), Date.UTC(2027, 2, 15, 5, 30));
     });
 
-    it('spring-forward 不存在的墙钟分钟（end 02:30 被跳过）：落到次日该分钟出现', () => {
-        // 02:30 在 2027-03-14 不存在（02:00→03:00）。语义 = 下一次该墙钟分钟出现：
-        // 次日 2027-03-15 02:30 EDT = 06:30Z，距 now（06:45Z）23h45m。
-        // 注：墙钟跨度口径为 24h45m，绝对差因跳过 1 小时为 23h45m。
+    it('缺口窗在窗路径（end 02:30 被跳过）——当日回退近似结束（F1 语义修订）', () => {
+        // 02:30 在 2027-03-14 不存在（02:00→03:00）。S4 原语义「落到次日该分钟出现」(次日 02:30
+        // EDT = 06:30Z) 经复审判定计费不安全：在窗路径的 once 赦免/Retry-After 会跨过次日整个
+        // 窗次（见下一条 F1 用例）。修订后在窗路径取当日回退近似结束：
+        // guess_end(02:30Z) − offset(now=06:45Z，EST −5h) = 07:30Z；物理结束 = 跳变 07:00Z，过估 ≤ δ。
+        // 「下一次该墙钟分钟出现」语义仅保留在窗外/次日候选的枚举竞争中。
         const p = winPeak(0, 150);
         const now = Date.UTC(2027, 2, 14, 6, 45);
-        assert.equal(peak.windowEndMs(p, p.windows[0], now), Date.UTC(2027, 2, 15, 6, 30));
+        assert.equal(peak.windowEndMs(p, p.windows[0], now), Date.UTC(2027, 2, 14, 7, 30));
+    });
+
+    it('F1: 缺口窗（end 02:30 被跳过）切换前一日窗外 once 赦免——有限数值不崩，回退近似结束', () => {
+        // now = 2027-03-13T20:00Z = 15:00 EST（窗外）。下一窗次为缺口日 03-14：
+        // 旧实现该日 endMin=150 合法候选必空（不存在的墙钟分钟回读校验必滤）→ 窗次被丢弃
+        // → nextWindowOccurrence 返回 null → computeOnceUntilMs 空指针 TypeError（赦免路由 500）。
+        // 回退语义：近似结束 = guess_end(02:30Z) − offset(startMs=05:00Z，EST −5h) = 07:30Z；
+        // 物理结束 = 跳变时刻 07:00Z，过估 30min ≤ 切换幅度，计费安全方向（不早于物理结束）。
+        const p = winPeak(0, 150);
+        const now = Date.UTC(2027, 2, 13, 20, 0);
+        const until = peak.computeOnceUntilMs(p, now);
+        assert.ok(Number.isFinite(until), `once 赦免时点应为有限数值，收到 ${until}`);
+        assert.equal(until, Date.UTC(2027, 2, 14, 7, 30), '应回退到缺口窗次的近似结束 07:30Z');
+    });
+
+    it('F1: 缺口窗在窗路径——Retry-After 至本次近似结束（2400s）而非跨到次日窗次', () => {
+        // now = 2027-03-14T06:50Z = 01:50 EST（分钟 110 < 150 在窗）。
+        // 旧实现当日 endMin=150 无合法候选 → min>now 落次日 03-15 06:30Z → Retry-After 85200s，
+        // once 赦免随之跨过次日整个窗次（计费不安全方向）。
+        // 回退语义：近似结束 = guess_end(02:30Z) − offset(now=−5h EST) = 07:30Z；
+        // 07:30Z − 06:50Z = 40min → retryAfterSec = 2400；过估物理结束（07:00Z）30min ≤ δ。
+        const p = winPeak(0, 150);
+        const now = Date.UTC(2027, 2, 14, 6, 50);
+        assert.equal(peak.retryAfterSec(p, now), 2400);
     });
 
     it('非 DST 日对照（2026-06-15 全日 EDT，同窗行为不变）', () => {

@@ -3467,7 +3467,10 @@ input[type="checkbox"], input[type="radio"] {
         await loadConfig();
         if (pgWasVisible) {
             show(pgResult);
-            pgPeak.appendChild(el('span', 'ctrl-note muted', '（赦免后请重新解析刷新判定）'));
+            // C5：连续赦免不重复堆叠提示——追加前移除旧提示节点
+            var oldHint = pgPeak.querySelector('.peak-reshow-note');
+            if (oldHint) oldHint.remove();
+            pgPeak.appendChild(el('span', 'ctrl-note muted peak-reshow-note', '（赦免后请重新解析刷新判定）'));
         }
     }
 

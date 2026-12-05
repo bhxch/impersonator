@@ -6,7 +6,8 @@
 //       config 接线(Task 2)与请求热路径闸门、管理路由(后续任务)消费。
 // 近似取舍(DST):tz 墙钟分钟 ↔ epoch 的互算采用「首估 + ±1h 三点采样 offset + 回读合法性校验」的
 //       候选枚举——fall-back 重复墙钟小时的两次现身均可命中(min>now 取正确者);spring-forward
-//       不存在的墙钟分钟当日不产生合法候选,语义 = 下一次该墙钟分钟出现(仍可能整体落到次日)。
+//       不存在的墙钟分钟(缺口窗)当日不产生合法候选,当日起点/在窗结束以「首估回退」给近似值
+//       (误差 ≤ 一次切换幅度、方向不早于物理结束),结束的「下一次出现」语义仅对窗外/次日候选成立。
 //       残余近似:假设任一日至多一次幅度 ≤60min 的时制切换(现行真实时区均满足);历史政策性偏移
 //       跳变、切换时刻偏离常规 01:00–04:00 窗的极端时区不在保证范围。
 
@@ -132,8 +133,8 @@ function tzOffsetMs(tz, ms) {
 // tz 当地「anchor 日期 ±dayOffset 天」那日 minute 分钟的所有合法 epoch 候选(去重):
 // 先取首估 E1 = guess − offset(guess),再在 E1±1h 三点采样 offset 各产出一个候选,
 // 以「候选回读墙钟须恰为 minute」过滤非法值。正常时刻三值合一;fall-back 重复小时两个
-// offset 各命中一次现身;spring-forward 不存在的分钟当日候选全部非法 → 上层自然落到次日
-// (见头部近似取舍)。
+// offset 各命中一次现身;spring-forward 不存在的分钟(缺口)当日候选全部非法 → 返回空数组,
+// 由上层按缺口回退兜底(见 gapFallbackEpoch 与头部近似取舍)。
 function epochCandidatesForTzMinute(tz, anchorMs, minute, dayOffset) {
     const { y, mo, d } = ymdInTz(tz, anchorMs);
     const guess = Date.UTC(y, mo - 1, d + dayOffset, Math.floor(minute / 60), minute % 60);
@@ -148,6 +149,15 @@ function epochCandidatesForTzMinute(tz, anchorMs, minute, dayOffset) {
         }
     }
     return out;
+}
+
+// 缺口窗回退:spring-forward 缺口内的墙钟分钟(如 NY '02:30')在切换日不存在,合法候选必空
+// (回读校验必滤),以 refMs 处 offset 旧式单次换算给出该日的近似时刻——落点距物理时刻
+// ≤ 一次切换幅度,且方向不早于物理时刻(切换日 in-window/窗起点 refMs 恒在切换前,
+// offset 取切换前值,结果 ≥ 跳变时刻),计费安全(豁免/Retry-After 不会短于真实在窗时长)。
+function gapFallbackEpoch(tz, anchorMs, minute, dayOffset, refMs) {
+    const { y, mo, d } = ymdInTz(tz, anchorMs);
+    return Date.UTC(y, mo - 1, d + dayOffset, Math.floor(minute / 60), minute % 60) - tzOffsetMs(tz, refMs);
 }
 
 /**
@@ -169,13 +179,17 @@ function activeWindow(parsedPeak, nowMs) {
 
 /**
  * 当前窗次结束时刻的 epoch ms:枚举 endMin 落在当日/次日的合法候选(DST 重复小时的两次现身
- * 各为候选,不存在的分钟当日无候选),取大于 now 的最小者。
+ * 各为候选),取大于 now 的最小者;某日候选为空(endMin 落在 spring-forward 缺口,当日墙钟分钟
+ * 不存在)时以该日回退近似值参评——在窗路径取到「本次窗次近似结束」而非跳到次日窗次,
+ * once 赦免/Retry-After 不跨后续窗次(计费安全)。
  * 直窗/跨午夜统一处理——直窗的次日候选必晚于当日候选,取最小后语义不变。
  */
 function windowEndMs(parsedPeak, win, nowMs) {
     let best = Infinity;
     for (const dayOffset of [0, 1]) {
-        for (const t of epochCandidatesForTzMinute(parsedPeak.tz, nowMs, win.endMin, dayOffset)) {
+        const cands = epochCandidatesForTzMinute(parsedPeak.tz, nowMs, win.endMin, dayOffset);
+        const list = cands.length ? cands : [gapFallbackEpoch(parsedPeak.tz, nowMs, win.endMin, dayOffset, nowMs)];
+        for (const t of list) {
             if (t > nowMs && t < best) best = t;
         }
     }
@@ -184,7 +198,9 @@ function windowEndMs(parsedPeak, win, nowMs) {
 
 // 下一将开始的窗次:对每窗 startMin 枚举当日/次日的合法开始候选,取大于 now 的最小开始时刻;
 // 其结束 = 直窗同日 endMin、跨午夜窗次日凌晨(endMin 的 dayOffset + 1),在该日的结束候选中取
-// 大于该次开始的最小者。无窗恒在未来不成立,不设兜底;结束候选全部不可用为防御分支(现实配置不可达)。
+// 大于该次开始的最小者;该日候选为空(endMin 落缺口)时以 startMs 处 offset 首估回退近似结束,
+// 窗次不丢弃——丢弃会使 computeOnceUntilMs/retryAfterSec 空指针,或令豁免跨到后续窗次。
+// 全部结束候选不晚于开始时放弃该候选(Math.min 空集为 Infinity,不得入榜)。
 function nextWindowOccurrence(parsedPeak, nowMs) {
     let best = null;
     for (const win of parsedPeak.windows) {
@@ -192,10 +208,10 @@ function nextWindowOccurrence(parsedPeak, nowMs) {
             for (const startMs of epochCandidatesForTzMinute(parsedPeak.tz, nowMs, win.startMin, dayOffset)) {
                 if (startMs <= nowMs) continue;
                 const endDayOffset = win.startMin < win.endMin ? dayOffset : dayOffset + 1;
-                const ends = epochCandidatesForTzMinute(parsedPeak.tz, nowMs, win.endMin, endDayOffset)
-                    .filter(t => t > startMs);
-                if (!ends.length) continue;
-                const endMs = Math.min(...ends);
+                let ends = epochCandidatesForTzMinute(parsedPeak.tz, nowMs, win.endMin, endDayOffset);
+                if (!ends.length) ends = [gapFallbackEpoch(parsedPeak.tz, nowMs, win.endMin, endDayOffset, startMs)];
+                const endMs = Math.min(...ends.filter(t => t > startMs));
+                if (!Number.isFinite(endMs)) continue;
                 if (!best || startMs < best.startMs) best = { win, startMs, endMs };
             }
         }

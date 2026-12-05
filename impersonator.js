@@ -57,8 +57,8 @@ function readEndpointsFile(file) {
 
 // env 层 BACKENDS 任一后端含自有 peak 属性 → true(供 ENDPOINTS_FILE 覆盖告警);
 // 解析失败 → false:坏 BACKENDS 稍后由 buildConfig 拒掉,告警助手不越权报错。
-// 数组形态 → false:数组不是合法后端表,其元素上的 peak 属性不构成"env 后端写了 peak",
-// 先发"peak 不再生效"告警只会误导排查(该形态的处置归属 buildConfig 各段校验)。
+// 数组形态 → false:此处不判其合法性(数组元素上的 peak 属性不构成"env 后端写了 peak",
+// 先发"peak 不再生效"告警只会误导排查);合法性由 buildConfig 自行处置,现行为静默接受。
 // 只看后端级:端点/映射级 peak 不受 ENDPOINTS_FILE 模式影响(config.js 两模式均解析)。
 function envBackendsHavePeak(mergedEnv) {
     try {
@@ -326,6 +326,10 @@ function findBindingPeak(cfg, level, key) {
     return null;
 }
 
+// 审计行 key 清洗：exempt/revoke 的 key 仅校验「非空字符串」，[\r\n] 可在日志里伪造后续审计行
+// （level/mode 已枚举、until/时间戳为数值/ISO，仅 key 有此面）。统一过此助手再入日志。
+const auditSafeKey = (k) => String(k).replace(/[\r\n]+/g, ' ');
+
 async function handleAdminRequest(req, res, pathname, cfg) {
     try {
         // 页面本体：总是返回，401 由页面 JS 处理
@@ -572,7 +576,7 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                 if (!bindingPeak) return adminJson(res, 404, { error: '未找到该绑定的高峰配置' });
                 const exemptUntil = peak.computeOnceUntilMs(bindingPeak, Date.now());
                 peakExempts.set(body.key, exemptUntil);
-                console.log(`[${new Date().toISOString()}] 高峰赦免审计: exempt level=${body.level} key=${body.key} mode=once until=${new Date(exemptUntil).toISOString()}`);
+                console.log(`[${new Date().toISOString()}] 高峰赦免审计: exempt level=${body.level} key=${auditSafeKey(body.key)} mode=once until=${new Date(exemptUntil).toISOString()}`);
                 return adminJson(res, 200, { ok: true, exemptUntil });
             }
             if (body.mode === 'until') {
@@ -580,7 +584,7 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                     return adminJson(res, 400, { error: 'until 须为大于当前时刻的数值（epoch ms）' });
                 }
                 peakExempts.set(body.key, body.until);
-                console.log(`[${new Date().toISOString()}] 高峰赦免审计: exempt level=${body.level} key=${body.key} mode=until until=${new Date(body.until).toISOString()}`);
+                console.log(`[${new Date().toISOString()}] 高峰赦免审计: exempt level=${body.level} key=${auditSafeKey(body.key)} mode=until until=${new Date(body.until).toISOString()}`);
                 return adminJson(res, 200, { ok: true, exemptUntil: body.until });
             }
             return adminJson(res, 400, { error: 'mode 须为 once|until' });
@@ -602,7 +606,7 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             peakExempts.delete(body.key);
             // mode 仅回显枚举合法值（T5-1）：revoke 不校验 mode，任意类型原样进日志会成注入面
             const modeEcho = (body.mode === 'once' || body.mode === 'until') ? body.mode : '-';
-            console.log(`[${new Date().toISOString()}] 高峰赦免审计: revoke level=${body.level} key=${body.key} mode=${modeEcho} until=${prev ? new Date(prev).toISOString() : '-'}`);
+            console.log(`[${new Date().toISOString()}] 高峰赦免审计: revoke level=${body.level} key=${auditSafeKey(body.key)} mode=${modeEcho} until=${prev ? new Date(prev).toISOString() : '-'}`);
             return adminJson(res, 200, { ok: true });
         }
         // 抓包流：仅 admin 会话（元数据不含 headers/body，无需 sudo）；noteStreamPoll 维持
