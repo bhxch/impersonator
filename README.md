@@ -47,7 +47,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 
 配置形态 `{ "tz": "Asia/Shanghai", "windows": [{ "start": "08:30", "end": "00:30" }] }`：`tz` 可选（缺省服务器本地时区）；`HH:MM` 严格两位 24 小时制（拒 `8:30` / `24:00`）；窗口 1..16 个、两两不重叠（相邻不算）；`start` 不得等于 `end`，`start > end` 即跨午夜窗。全天拒答用双窗表达：`00:00–12:00` + `12:00–00:00`。
 
-闸门仅放行 GET/HEAD/OPTIONS 请求：`GET /v1/models` 等列表类请求照常放行，`POST` 消费请求照拦（模型名写在路径里的也拦）。429 响应带 `Retry-After`（距当前窗结束的秒数）与 `{"error":"Rate limited: peak hours"}`。
+闸门仅放行 GET/HEAD/OPTIONS 请求：`GET /v1/models` 等列表类请求照常放行，`POST` 消费请求照拦（模型名写在路径里的也拦；映射级 peak 仅对可解析 JSON body 的请求参与——非 JSON POST 解析不到映射，只由端点/后端层拦）。429 响应带 `Retry-After`（距当前窗结束的秒数）与 `{"error":"Rate limited: peak hours"}`。
 
 **赦免（需 sudo 提权）**：管理页「高峰时段」面板对单个绑定提供「赦免一次」（在窗内赦免至当前窗次结束，窗外则下一窗次）、「赦免至…」指定时刻（跨窗次放行）与「撤销」；对应 API：`POST /_admin/api/peak/exempt`（`{"level","key","mode":"once"}` 或 `{"mode":"until","until":<epoch 毫秒>}`）与 `POST /_admin/api/peak/revoke`。赦免是纯内存态：不回写配置，SIGHUP 重载保留，**进程重启即失效**；每次操作留审计日志（管理页日志视图「审计」类与 journald）。
 
