@@ -243,7 +243,8 @@
   按未压缩字节计;当前文件累计 + 本条超限 → 关闭压缩流、当日内序号 +1 开新文件
   (常见日志系统的 size 滚动语义)。
 - **运行时开关 = 定时窗口（放网页 sudo 区）**：点一次按钮 = 开启抓包并把截止时刻设为
-  now + 时长（默认 15 分钟，常量写死；输入框可自定义，钳 [1, 1440] 分钟）；窗口内
+   now + 时长（默认 15 分钟，常量写死；输入框可自定义，仅校验正整数分钟、不设上限
+   ——sudo 使用，后果自负，有[立即停止]与重启兜底）；窗口内
   再次点击 = 截止时刻重置为 now + 时长（续期，不叠加）。到期由进程内 timer 自动
   停止并打审计日志，UI 另有[立即停止]。启停/续期即时生效——进程内独立状态，不进
   配置快照、不等 reload；重启后默认关闭（宁可少抓，不经操作不自动落盘）。开启/
@@ -253,12 +254,27 @@
   (<ext> 由压缩决策定,见写盘段):
 
   ```json
-  {"t":"...","id":"...","method":"POST","path":"/glm/v1/messages","endpoint":"/glm",
-   "backend":"newapi","inboundToken":"sk-1...abcd","modelRequested":"claude-opus-4-1","modelFinal":"glm-5.3-flash",
+  {"v":1,"t":"2026-12-05T12:34:56.789Z","id":"a1b2c3","method":"POST",
+   "path":"/glm/v1/messages","endpoint":"/glm","backend":"newapi",
+   "modelRequested":"claude-opus-4-1","modelFinal":"glm-5.3-flash",
    "status":200,"protocolConverted":true,"stream":true,"durationMs":1234,
+   "requestHeaders":["authorization","Bearer sk-1...abcd","content-type","application/json"],
+   "upstreamRequestHeaders":["authorization","Bearer sk-9...wxyz","content-type","application/json"],
+   "responseHeaders":["content-type","text/event-stream","x-request-id","req-42"],
    "requestBodyTruncated":false,"responseBodyTruncated":false,
-   "requestBody":"{...收到的原始请求体...}","responseBody":"{...后端返回的原始响应体...}"}
+   "requestBody":"{...收到的原始请求体...}",
+   "upstreamRequestBody":"{...协议转换后发给上游的报文，未转换时无此字段...}",
+   "responseBody":"{...上游返回的原始响应体（SSE 为原始文本），截断于 CAPTURE_MAX_BODY..."}
   ```
+
+- 记录格式约定：每行一条 UTF-8 JSON（`JSON.stringify` 单行，无换行歧义）；`v` 为
+   格式版本号，演进以升版本兼容读方；请求与响应同行成对，`id` 为请求对标识；header
+   三元组（入站原始 / 发给上游 / 上游返回）以扁平数组 [k,v,...] 保序落盘——原始
+   大小写与顺序正是本项目伪装卖点，协议转换排查需对比入口/出口差异；凭据类 header
+   （小写匹配 authorization / x-api-key / proxy-authorization / cookie / set-cookie）
+   值一律掩码（复用 admin.maskToken），其余原样；`upstreamRequestBody` 仅协议转换时
+   存在；body 截断以 *Truncated 标记；失败请求（proxyReq error）记 `status:0` 与
+   `error` 字段（错误消息本身不含凭据）；`/_admin` 请求永不入记录。
 
   发生协议转换时，`requestBody` 仍记**收到的**原始报文，另加
   `upstreamRequestBody`（发给上游的转换后报文）字段——排查转换 bug 的核心诉求。
@@ -287,11 +303,9 @@
   (当日留明文)。压缩只发生在队列消费端,热路径零压缩 CPU。崩溃降级:重启/滚动
   一律新开序号文件,尾部损坏的历史文件原样保留并 warn 一次(zstdcat 读到哪算哪),
   不尝试修复。
-- 隐私：只记 body 与元数据，**不记任何 header**（凭据都在 header）；凭据以掩码形态
-  单独落字段——记录新增 `inboundToken`（复用 admin.maskToken 单一实现，形如
-  `sk-1...abcd`，无凭据为 null），服务端组装记录时生成，**完整值任何情况下不落盘**
-  （不变式不变）。文件含用户对话内容，env.example 与 README 明确警告目录权限
-  （建议 700、root 属主）。
+- 隐私：**记录全部 header**（见上记录格式——凭据类值掩码，BACKENDS apiKey 明文
+   不落盘、不经网页回显的反目标不破）；body 只记内容与元数据；文件含用户对话内容，
+   env.example 与 README 明确警告目录权限（建议 700、root 属主）。
 - 内存请求对缓冲(请求流视图数据源):记录对象另 push 进独立环形缓冲,双界常量写死
   不进 env:最多 64 条且未压缩字节总量 ≤128MB,任一越界丢最旧(旁路纪律)。
   `GET /_admin/api/capture/stream?since=<seq>`(admin 会话 + sudo)增量拉取,响应附
@@ -313,7 +327,8 @@
   页面注明原因（如"需在 env 配置 ENDPOINTS_FILE 后方可网页编辑"）。
 - 请求流视图(抓包开启后出现的独立区块):页头显示活跃连接数 + 抓包状态;主体为
   请求→响应成对卡片——元数据一行(方法/路径/端点/后端/请求模型→最终模型/状态码/
-  耗时/截断标记),body 默认折叠、按需展开查看;sudo 过期后 body 隐藏、仅剩元数据。
+   耗时/截断标记），body 与 headers 三元组默认折叠、按需展开查看（headers 便于对比
+   入口/出口差异）；sudo 过期后 body/headers 隐藏、仅剩元数据。
   轮询 2s 同节奏,走 capture/stream 增量。
 - 端点区：每张端点卡片加 [↑][↓][编辑][删除]；列表上方 [＋新增端点]；
   "保存 / 放弃更改"常驻顶栏，有未保存改动时徽标提示（脏状态）。
@@ -347,7 +362,7 @@ SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
 |---|---|---|
 | `POST /_admin/api/sudo` | 无需登录态 | 提权，失败计入登录限流；未配置 SUDO_PASSWORD → 403 |
 | `PUT /_admin/api/endpoints` | admin 会话 + sudo，且 ENDPOINTS_FILE 已配 | `{rev, endpoints}` 整体替换（端点可带 matchPath 供凭据合并）；rev 不符 409；校验→写盘→reload |
-| `POST /_admin/api/capture` | admin 会话 + sudo | `{durationMin}` 开启/续期窗口（默认 15，钳 [1,1440]）；`{enabled:false}` 立即停止；即时生效，不 reload |
+| `POST /_admin/api/capture` | admin 会话 + sudo | `{durationMin}` 开启/续期窗口（默认 15，正整数、无上限）；`{enabled:false}` 立即停止；即时生效，不 reload |
 | `GET /_admin/api/capture/stream` | admin 会话 + sudo | `?since=<seq>` 增量拉取请求对(内存缓冲),附 activeConnections;抓包未开启时缓冲为空 |
 | `GET /_admin/api/logs` | admin 会话 | `?since=<seq>` 增量日志 |
 | `GET /_admin/api/config`（改） | admin 会话 | 响应增加 `admin:{sudoEnabled,sudoActive,sudoExpiresAt,endpointsFileAvailable}`、`capture:{available,enabled,expiresAt}` 与 `rev` |
@@ -379,7 +394,8 @@ SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
     size 滚动:单文件超 `CAPTURE_MAX_FILE_SIZE` 后新开序号文件,按日期清理仍工作;
     capture/stream:门禁(无 sudo 403)、增量拉取、缓冲双界丢旧、重启清空。
     定时窗口：开启后到期自动停（含审计日志）、窗口内再点重置截止时刻、立即停止、
-    durationMin 越界拒绝；inboundToken 掩码落盘且完整值不出现在文件中。
+    durationMin 大值（如 10080）接受、非正整数 400；凭据类 header 掩码落盘且完整值
+    不出现在文件中，非敏感 header 原样且保序。
 - 手工验证：浏览器走通 提权 → 新增端点 → 批量换名 → 保存自动生效（resolve
   playground 验证）→ 日志页滚动 → 抓包文件落盘。
 
@@ -456,3 +472,13 @@ SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
    自定义钳 [1,1440] 分钟；到期自动停并打审计日志，UI 加[立即停止]；重启后仍默认
    关闭。与 KEEP_DAYS / MAX_FILE_SIZE 构成三层防写满防线。
 3. TypeScript 维持不转（确认第 13 节第 4 条）。
+
+## 15. 五轮修订拍板记录（设计者拍板，2026-12-05）
+
+1. 抓包 header 由"不记任何 header"改为**全部记录**：入站/发给上游/上游返回三元组，
+   扁平数组保序；凭据类 header（authorization/x-api-key/proxy-authorization/cookie/
+   set-cookie）值一律掩码——"看 header 排障"的目的全保住，BACKENDS apiKey 明文
+   不落盘的反目标不破；inboundToken 字段取消（掩码后的 authorization 已覆盖其信息）。
+2. 抓包窗口时长仅校验正整数、不设上限（sudo 使用，后果自负；[立即停止]与重启兜底）。
+3. 抓包文件记录格式定案：`v` 版本号、`id` 请求对同行成对、单行 JSON、header 扁平
+   数组保序、截断标记、失败记录 error 字段——完整规格见 5.6 记录格式约定。
