@@ -204,14 +204,14 @@ describe('鉴权与会话', () => {
         assert.equal(r.status, 400, '非 JSON body 应 400');
     });
 
-    it('login 发 >10MB body → 413', async () => {
-        const bigBody = Buffer.alloc(10 * 1024 * 1024 + 1).toString('latin1'); // \0 序列，UTF-8 下仍 10MB+1 字节
+    it('login 发 >100MB body → 413', async () => {
+        const bigBody = Buffer.alloc(100 * 1024 * 1024 + 1).toString('latin1'); // \0 序列，UTF-8 下仍 100MB+1 字节
         const r = await fetch(`${baseUrl}/_admin/api/login`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: bigBody,
         });
-        assert.equal(r.status, 413, '超过 10MB body 应 413');
+        assert.equal(r.status, 413, '超过 100MB body 应 413');
     });
 });
 
