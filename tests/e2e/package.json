@@ -1,0 +1,12 @@
+{
+  "name": "impersonator-e2e",
+  "private": true,
+  "description": "管理控制台 Playwright e2e 测试（独立工具链，不影响项目运行时零依赖约束）",
+  "scripts": {
+    "test": "playwright test",
+    "ui": "playwright test --ui"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.49.0"
+  }
+}

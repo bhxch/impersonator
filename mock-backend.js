@@ -94,6 +94,17 @@ const server = http.createServer((req, res) => {
             res.writeHead(200, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({ ok: true }));
         }
+        // 运行时生成大 JSON 响应(测虚拟滚动/截断): 任意路径以 /__big 结尾(如经代理 /mock/v1/__big) → ~kb KB
+        if (path.endsWith('/__big')) {
+            const kb = Math.min(Math.max(Number(url.searchParams.get('kb') || 64), 1), 5120);
+            const items = Math.ceil((kb * 1024) / 64);
+            const out = JSON.stringify({
+                total: items,
+                items: Array.from({ length: items }, (_, i) => ({ i, data: 'x'.repeat(48), n: i * 7 % 997 })),
+            });
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(out);
+        }
 
         record(req.method, path, req.headers, body);
 

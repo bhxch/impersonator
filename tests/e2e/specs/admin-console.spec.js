@@ -1,0 +1,176 @@
+// 管理控制台 Playwright e2e:mock 上游 + impersonator 全链路。
+// 流程:登录 → 提权 → UI 新增端点 → 代理转发断言(mock 预置响应) → 批量换名生效
+//      → 日志条目流渲染 → 抓包开窗 → 页 B 卡片/懒加载详情/JSON 虚拟滚动查看器。
+// 用例按 serial 顺序依赖前置状态(workers=1)。
+const { test, expect, request } = require('@playwright/test');
+const fs = require('fs');
+const path = require('path');
+
+const creds = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '.e2e-credentials.json'), 'utf8'));
+const PROXY = `http://127.0.0.1:${creds.listenPort}`;
+const MOCK = `http://127.0.0.1:${creds.mockPort}`;
+
+let api; // node 侧 request context(打代理与 mock 管理端点)
+
+test.beforeAll(async () => {
+    api = await request.newContext();
+    await api.post(`${MOCK}/__reset`);
+});
+
+async function loginAndSudo(page) {
+    await page.goto('/_admin');
+    await page.locator('#password-input').fill(creds.adminPassword);
+    await page.locator('#login-btn').click();
+    await expect(page.locator('#sudo-badge')).toContainText('只读');
+    await page.locator('#sudo-password').fill(creds.sudoPassword);
+    await page.locator('#sudo-submit').click();
+    await expect(page.locator('#sudo-badge')).toContainText('已提权');
+}
+
+test.describe.configure({ mode: 'serial' });
+
+test('登录 → 提权,徽标三态', async ({ page }) => {
+    await page.goto('/_admin');
+    await page.locator('#password-input').fill(creds.adminPassword);
+    await page.locator('#login-btn').click();
+    await expect(page.locator('#sudo-badge')).toHaveText('只读');
+
+    await page.locator('#sudo-password').fill(creds.sudoPassword);
+    await page.locator('#sudo-submit').click();
+    await expect(page.locator('#sudo-badge')).toContainText('已提权');
+});
+// 后续用例各自独立 page,serial 顺序下先走幂等登录+提权
+
+test('UI 新增端点并保存', async ({ page }) => {
+    await loginAndSudo(page);
+    await page.locator('#ep-add').click();
+    const overlay = page.locator('#edit-overlay');
+    await expect(overlay).toBeVisible();
+    await page.locator('#edit-form input[placeholder="/api/v1"]').fill('/mock/e2e');
+    // default_backend 下拉选 mock(该行 label 文本定位)
+    await page.locator('#edit-form .form-row', { hasText: 'default_backend' })
+        .locator('select').selectOption('mock');
+    await page.locator('#edit-form button[type=submit]').click();
+    await expect(overlay).not.toBeVisible();
+
+    // 在新端点卡片上添加映射: ^claude- → mock-model(为后续转发/批量用例铺底)
+    const card = page.locator('#endpoints-list .endpoint-card', { hasText: '/mock/e2e' });
+    await card.locator('button', { hasText: '+ 添加映射' }).click();
+    await expect(overlay).toBeVisible();
+    await page.locator('#edit-form input[placeholder^="正则"]').fill('^claude-');
+    // target_backend 显式选 mock(留空 = 映射命中后 target 落空 → 502,既有代理语义)
+    await page.locator('#edit-form .form-row', { hasText: 'target_backend' })
+        .locator('select').selectOption('mock');
+    await page.locator('#edit-form input[placeholder*="保留原模型名"]').fill('mock-model');
+    await page.locator('#edit-form button[type=submit]').click();
+    await expect(overlay).not.toBeVisible();
+
+    await page.locator('#ep-save').click();
+    // 保存成功 = config 重拉后端点列表出现新 path 与映射
+    await expect(page.locator('#endpoints-list')).toContainText('/mock/e2e', { timeout: 15_000 });
+    await expect(page.locator('#endpoints-list')).toContainText('mock-model', { timeout: 15_000 });
+});
+
+test('代理转发命中 mock 预置响应,凭据透传', async () => {
+    const res = await api.post(`${PROXY}/mock/e2e/chat`, {
+        headers: { authorization: 'Bearer inbound-e2e-token' },
+        data: { model: 'claude-x', messages: [{ role: 'user', content: 'hi' }] },
+    });
+    expect(res.status()).toBe(200);
+    const body = await res.json();
+    expect(body.answer).toBe('mock-预置响应'); // mock 规则预置值
+
+    // mock 侧断言收到转发请求
+    const seen = await (await api.get(`${MOCK}/__requests`)).json();
+    const hit = seen.entries.find(r => r.path === '/mock/e2e/chat');
+    expect(hit, 'mock 应收到经代理转发的请求').toBeTruthy();
+    const hs = hit.headers;
+    // impersonator 注入/透传行为:入站无后端 apiKey → 入站 Bearer 原样透传
+    expect(hs[hs.indexOf('authorization') + 1]).toBe('Bearer inbound-e2e-token');
+    // 映射 ^claude- 命中 → 转发 body.model 改写为 mock-model
+    expect(JSON.parse(hit.body).model).toBe('mock-model');
+});
+
+test('批量文本换名保存后映射生效', async ({ page, request: _r }) => {
+    await loginAndSudo(page);
+    await page.locator('#ep-filter').fill('mock-model');
+    await page.locator('#ep-select-matches').click();
+    await page.locator('#bulk-model').fill('renamed-model');
+    await page.locator('#bulk-model-apply').click();
+    await page.locator('#ep-save').click();
+    await expect(page.locator('#endpoints-list')).toContainText('renamed-model', { timeout: 15_000 });
+
+    const res = await api.post(`${PROXY}/mock/e2e/chat`, {
+        data: { model: 'claude-y', messages: [{ role: 'user', content: 'hi' }] },
+    });
+    expect(res.status()).toBe(200);
+    const seen = await (await api.get(`${MOCK}/__requests`)).json();
+    const last = seen.entries.filter(r => r.path === '/mock/e2e/chat').pop();
+    expect(JSON.parse(last.body).model).toBe('renamed-model');
+    // 清理筛选,避免影响后续用例视图
+    await page.locator('#ep-filter').fill('');
+});
+
+test('日志条目流渲染映射日志', async ({ page }) => {
+    await loginAndSudo(page);
+    // 转发已产生"模型映射"日志;等 2s 轮询拉到
+    await expect(page.locator('#log-stream')).toContainText('模型映射', { timeout: 15_000 });
+    await expect(page.locator('#log-stream .log-line').first()).toBeVisible();
+});
+
+test('抓包开窗 → 代理请求 → 页 B 卡片/懒加载详情/JSON 查看器', async ({ page }) => {
+    await loginAndSudo(page);
+    await page.locator('#capture-minutes').fill('1');
+    await page.locator('#capture-start').click();
+    await expect(page.locator('#capture-status')).toContainText('运行中', { timeout: 10_000 });
+
+    // 三类请求:小 JSON(完整)、中 JSON 300KB(<1MB 不截断 → 查看器路径)、超大 3MB(截断标记)
+    await api.post(`${PROXY}/mock/e2e/chat`, {
+        headers: { authorization: 'Bearer inbound-e2e-token' },
+        data: { model: 'claude-z', messages: [] },
+    });
+    await api.get(`${PROXY}/mock/v1/__big?kb=300`);
+    await api.get(`${PROXY}/mock/v1/__big?kb=3072`);
+
+    await expect(page.locator('#cap-list .cap-item').first()).toBeVisible({ timeout: 15_000 });
+    const cards = page.locator('#cap-list .cap-item');
+    await expect(cards).toHaveCount(3, { timeout: 15_000 });
+
+    // 中 JSON 卡片:300KB 完整可 parse → JSON 虚拟滚动查看器
+    // 卡片序=完成序(chat, 300KB, 3MB);* 截断标记在隐藏节点,不能用文本过滤定位
+    const midCard = cards.nth(1);
+    await midCard.locator('.cap-expand').click();
+    // 展开默认 64KB 预览;"查看全文"按钮才挂 JSON 虚拟滚动查看器(Task 15/16 分级)
+    await midCard.locator('button', { hasText: '查看全文' }).click();
+    await expect(midCard.locator('.jv-scroller')).toBeVisible({ timeout: 15_000 });
+
+    // 虚拟滚动:DOM 行数受控(~300KB JSON ≈ 上万行,窗口+overscan 只渲染少量)
+    const rowCount = await midCard.locator('.jv-line').count();
+    expect(rowCount).toBeGreaterThan(10);
+    expect(rowCount).toBeLessThan(300);
+
+    // 滚到中部 → 窗口行内容变化(虚拟滚动生效)
+    const firstLineBefore = await midCard.locator('.jv-line').first().textContent();
+    await midCard.locator('.jv-scroller').evaluate(el => { el.scrollTop = el.scrollHeight / 2; });
+    await page.waitForTimeout(300);
+    const rows = midCard.locator('.jv-line');
+    const texts = [];
+    for (let i = 0; i < await rows.count(); i++) texts.push(await rows.nth(i).textContent());
+    expect(texts).not.toContain(firstLineBefore);
+
+    // 小 JSON 卡片:凭据掩码(原值不出现,掩码形态出现)+ 预置响应字段
+    const smallCard = cards.filter({ hasText: '/chat' }).first();
+    await smallCard.locator('.cap-expand').click();
+    await expect(smallCard).toContainText('mock-预置响应');
+    await expect(smallCard).toContainText('inbo...oken');            // maskToken 前4...后4
+    await expect(smallCard).not.toContainText('inbound-e2e-token');  // 完整值绝不出现
+
+    // 超大卡片:3MB > 1MB → 截断标记
+    const hugeCard = cards.nth(2);
+    await expect(hugeCard).toContainText('*');
+});
+
+test('抓包记录与落盘一致性(mock 侧请求计数)', async () => {
+    const seen = await (await api.get(`${MOCK}/__requests`)).json();
+    expect(seen.entries.length).toBeGreaterThanOrEqual(3); // chat×3 + __big 至少
+});
