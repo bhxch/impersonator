@@ -264,14 +264,17 @@ function resolvePlayground(BACKENDS, ENDPOINTS, endpointPath, model, peakCtx) {
     if (backend && backend._peak) candidates.push({ level: 'backend', key: peak.bindingKey('backend', targetBackendId), peak: backend._peak, label: targetBackendId });
     let peakVerdict = null;
     if (peakCtx && candidates.length) {
+        // pickGateHit 为热路径构件，返回 {level,key,peak,retryAfterSec} 不含展示名 label；
+        // 此处按 key 回查 candidates 补齐（bindingKey 全局唯一，find 安全）
+        const labelOf = key => { const c = candidates.find(x => x.key === key); return c ? c.label : key; };
         const hit = peak.pickGateHit(candidates, peakCtx.nowMs, peakCtx.exemptLookup);
         if (hit) {
-            peakVerdict = { blocked: true, level: hit.level, key: hit.key, label: hit.label, exemptUntil: peakCtx.exemptLookup(hit.key) || 0 };
+            peakVerdict = { blocked: true, level: hit.level, key: hit.key, label: labelOf(hit.key), exemptUntil: peakCtx.exemptLookup(hit.key) || 0 };
         } else {
             // 全链放行：用零豁免重查定位首个在窗层——被赦免时给出 blocked:false 与赦免截止
             const target = peak.pickGateHit(candidates, peakCtx.nowMs, () => 0);
             if (target) {
-                peakVerdict = { blocked: false, level: target.level, key: target.key, label: target.label, exemptUntil: peakCtx.exemptLookup(target.key) || 0 };
+                peakVerdict = { blocked: false, level: target.level, key: target.key, label: labelOf(target.key), exemptUntil: peakCtx.exemptLookup(target.key) || 0 };
             }
         }
     }

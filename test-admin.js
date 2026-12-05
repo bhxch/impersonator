@@ -256,6 +256,41 @@ describe('resolvePlayground', () => {
         assert.equal(r.backendTarget, null);
         assert.equal(r.protocolConversion, false, '后端不存在时不得误报协议转换');
     });
+
+    it('peakCtx 判定：blocked 带命中层 label；赦免放行带 exemptUntil；下探 backend 层 label 取后端 id', () => {
+        // _peak 为 parsePeakConfig 形态（windows 为分钟数）；nowMs 的 UTC 分钟为 906，
+        // 全日窗 [{0,1440}] 恒在窗、窗 [100,101] 恒段外
+        const PEAK_DAY = { tz: null, windows: [{ startMin: 0, endMin: 1440 }], windowsRaw: [] };
+        const PEAK_OFF = { tz: null, windows: [{ startMin: 100, endMin: 101 }], windowsRaw: [] };
+        const peakBackends = { 'glm-b': { target: 'x', protocol: 'openai', _peak: PEAK_OFF } };
+        const epWith = (mapPeak) => [{
+            path: '/glm', default_backend: 'glm-b', protocol: 'openai', _peak: null,
+            mappings: [{ pattern: 'opus', target_backend: 'glm-b', target_model: null, regex: /opus/, _peak: mapPeak }],
+        }];
+        const exempt = new Map();
+        const ctx = { exemptLookup: k => exempt.get(k) || 0, nowMs: 1750000000000 };
+
+        // 映射层全日窗：细层命中，blocked=true 且 label 为映射展示名
+        const blocked = admin.resolvePlayground(peakBackends, epWith(PEAK_DAY), '/glm', 'claude-opus-4', ctx);
+        assert.equal(blocked.peak.blocked, true);
+        assert.equal(blocked.peak.level, 'mapping');
+        assert.equal(blocked.peak.label, '/glm :: opus'); // label 按命中层 key 回查 candidates 补齐
+        assert.equal(blocked.peak.key, 'm:/glm::opus');
+
+        // 赦免映射层后放行（backend 层段外不再下探命中）：blocked=false 带赦免截止
+        exempt.set('m:/glm::opus', ctx.nowMs + 60000);
+        const passed = admin.resolvePlayground(peakBackends, epWith(PEAK_DAY), '/glm', 'claude-opus-4', ctx);
+        assert.equal(passed.peak.blocked, false);
+        assert.equal(passed.peak.label, '/glm :: opus');
+        assert.equal(passed.peak.exemptUntil, ctx.nowMs + 60000);
+
+        // 映射无 peak 时细层跳过，判定落在 backend 层：label 取后端 id
+        const dayBackends = { 'glm-b': { target: 'x', protocol: 'openai', _peak: PEAK_DAY } };
+        const r2 = admin.resolvePlayground(dayBackends, epWith(null), '/glm', 'claude-opus-4', ctx);
+        assert.equal(r2.peak.blocked, true);
+        assert.equal(r2.peak.level, 'backend');
+        assert.equal(r2.peak.label, 'glm-b');
+    });
 });
 
 describe('admin.html 静态校验', () => {
