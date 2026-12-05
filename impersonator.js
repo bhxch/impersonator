@@ -57,6 +57,14 @@ function readEndpointsFile(file) {
     return { content };
 }
 
+// 读 env 层并合并(SIGHUP 重载与网页保存共用同一条路径,消除两处平行实现的漂移):
+// 返回 { parsed, failures, mergedEnv };mergeEnvFirstWins 抛错(敏感 key 违规放置)原样上抛,
+// 由调用方按各自语义处置(reload 保旧 / 保存 500 拒写盘)
+function buildMergedEnv() {
+    const { parsed, failures } = readEnvFiles();
+    return { parsed, failures, mergedEnv: configMod.mergeEnvFirstWins(process.env, parsed.map(p => p.env)) };
+}
+
 // "ENDPOINTS_FILE 已配置"(config 路由的 endpointsFileAvailable):与 applyEndpointsFile 同源读
 // mergedEnv——ENDPOINTS_FILE 属敏感 key,写在 ENV_FILE 第一文件是合法部署,进程 env 不一定有;
 // 每次构建 merged env 时刷新,reload 后反映最新合并结果
@@ -104,25 +112,33 @@ function refreshAdminHtml() {
 }
 
 function reloadConfig() {
-    const { parsed, failures } = readEnvFiles();
+    let parsed, failures, mergedEnv;
+    try { ({ parsed, failures, mergedEnv } = buildMergedEnv()); }
+    catch (e) {
+        // 敏感 key 违规放置等 env 层合并错误在此被拒,保旧
+        console.error(`[${new Date().toISOString()}] 配置重载失败,保留旧配置: ${e.message}`);
+        return;
+    }
     // 部分失败:不套用残缺配置(对齐 nginx),保留旧配置并指明出错文件
     if (failures.length && parsed.length) {
         console.error(`[${new Date().toISOString()}] 配置重载中止,文件读取失败,保留旧配置: ${failures.join('; ')}`);
         return;
     }
-    // 全部不可读:视为无文件部署,降级为仅刷新管理页面
-    if (!parsed.length) {
+    // 全部不可读且 ENV_FILE 有值:维持降级(对齐 nginx,杜绝以部分残缺的文件层重载),
+    // 仅刷新管理页面
+    if (!parsed.length && process.env.ENV_FILE) {
         console.warn(`[${new Date().toISOString()}] ENV_FILE 均不可读,跳过配置重载,仅刷新管理页面`);
         refreshAdminHtml();
         return;
     }
+    // 走到这里的 !parsed.length 必为 ENV_FILE 未设的无文件部署:mergedEnv 即进程 env
+    // (与启动时的构建路径一致),照常重载——手工编辑 ENDPOINTS_FILE + SIGHUP 因此生效
     let next;
     try {
-        const merged = configMod.mergeEnvFirstWins(process.env, parsed.map(p => p.env));
-        applyEndpointsFile(merged); // ENDPOINTS_FILE 缺失/不可读/坏 JSON 在此被拒,保旧
-        next = configMod.buildConfig(merged);
+        applyEndpointsFile(mergedEnv); // ENDPOINTS_FILE 缺失/不可读/坏 JSON 在此被拒,保旧
+        next = configMod.buildConfig(mergedEnv);
     } catch (e) {
-        // 坏 JSON/坏 URL/坏正则/坏引用/敏感 key 违规放置/ENDPOINTS_FILE 失败都在此被拒
+        // 坏 JSON/坏 URL/坏正则/坏引用/ENDPOINTS_FILE 失败都在此被拒
         console.error(`[${new Date().toISOString()}] 配置重载失败,保留旧配置: ${e.message}`);
         return;
     }
@@ -368,19 +384,15 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                 warnings = await store.saveChain(async () => {
                     // env 层读取失败 → 500 拒绝不写盘:此状态下随后的 reload 亦必中止,
                     // 提前拒绝避免"文件已写盘但配置未生效"的磁盘/内存不一致
-                    const { parsed, failures } = readEnvFiles();
+                    let parsed, failures, mergedEnv;
+                    try { ({ parsed, failures, mergedEnv } = buildMergedEnv()); }
+                    catch (e) { throw { code: 500, error: `env 配置合并失败，已拒绝保存：${e.message}` }; }
                     if (failures.length && parsed.length) {
                         console.error(`[${new Date().toISOString()}] 保存拒绝(env 文件读取失败): ${failures.join('; ')}`);
                         throw { code: 500, error: 'env 配置文件读取失败，已拒绝保存（避免写盘后 reload 中止）' };
                     }
                     if (!parsed.length && process.env.ENV_FILE) {
                         throw { code: 500, error: 'ENV_FILE 均不可读，已拒绝保存（避免写盘后 reload 中止）' };
-                    }
-                    let mergedEnv;
-                    try {
-                        mergedEnv = configMod.mergeEnvFirstWins(process.env, parsed.map(p => p.env));
-                    } catch (e) {
-                        throw { code: 500, error: `env 配置合并失败，已拒绝保存：${e.message}` };
                     }
                     const epFilePath = mergedEnv.ENDPOINTS_FILE; // 与 applyEndpointsFile 同源
                     if (!epFilePath) throw { code: 403, error: '需先在 env 配置 ENDPOINTS_FILE' };

@@ -535,6 +535,107 @@ describe('ENDPOINTS_FILE 分层与 100MB 请求体', () => {
     });
 });
 
+// ---------- ENV_FILE 未设 + ENDPOINTS_FILE 经进程 env(裸进程部署形态) ----------
+// Part A 回归:该形态不再降级为"仅刷新管理页面"——手工改写 ep.json + SIGHUP 生效,
+// 网页 PUT 保存写盘后 reload 正常推进 rev(200 而非 500)
+describe('ENV_FILE 未设形态热重载', () => {
+    const tmp5 = fs.mkdtempSync(path.join(os.tmpdir(), 'imp-reload-noenv-'));
+    const epJson5 = path.join(tmp5, 'ep.json');
+    const EP_X = [{ path: '/ep-x', default_backend: 'up', protocol: 'openai' }];
+    const ADMIN_PASS5 = 'integ-pass';
+    const SUDO_PASS5 = 'integ-sudo';
+
+    let child5 = null;
+    let url5 = '';
+    let stderr5 = '';
+    const hup5 = () => child5.kill('SIGHUP');
+
+    // 返回状态码的请求变体(401/404 需作为断言值而非抛错)
+    async function status5(pathname, body = '{}') {
+        const r = await fetch(`${url5}${pathname}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+        const text = await r.text();
+        return { status: r.status, text };
+    }
+
+    before(async () => {
+        fs.writeFileSync(epJson5, JSON.stringify(EP_X));
+        const port = await findFreePort(19499);
+        url5 = `http://127.0.0.1:${port}`;
+        child5 = spawn('bun', ['impersonator.js'], {
+            // 无 ENV_FILE:BACKENDS/ENDPOINTS_FILE 全在进程 env(systemd Environment= 等价形态)
+            env: {
+                ...process.env, LISTEN_HOST: '127.0.0.1', LISTEN_PORT: String(port),
+                BACKENDS: JSON.stringify({ up: { target: `http://127.0.0.1:${echoPort}`, protocol: 'openai' } }),
+                ENDPOINTS_FILE: epJson5,
+                ADMIN_PASSWORD: ADMIN_PASS5, SUDO_PASSWORD: SUDO_PASS5,
+            },
+            cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        child5.stdout.resume();
+        child5.stderr.on('data', d => { stderr5 += d.toString(); });
+        await waitFor(async () => {
+            const r = await fetch(`${url5}/_admin`);
+            if (r.status !== 200) throw new Error(`status ${r.status}`);
+        }, 15000, '无 ENV_FILE 实例启动');
+    });
+
+    after(async () => {
+        if (child5) {
+            child5.kill('SIGTERM');
+            await new Promise(resolve => {
+                if (child5.exitCode !== null) return resolve();
+                child5.once('exit', resolve);
+                setTimeout(() => { try { child5.kill('SIGKILL'); } catch {} resolve(); }, 2000);
+            });
+        }
+        fs.rmSync(tmp5, { recursive: true, force: true });
+    });
+
+    it('启动:ENDPOINTS_FILE 经进程 env 应用,/ep-x 可服务', async () => {
+        const r = await status5('/ep-x/v1/chat/completions');
+        assert.equal(r.status, 200, '文件端点 /ep-x 应走 echo 上游 200');
+    });
+
+    it('手工改写 ep.json + SIGHUP → 新端点生效(不再降级)', async () => {
+        fs.writeFileSync(epJson5, JSON.stringify([...EP_X, { path: '/ep-y', default_backend: 'up', protocol: 'openai' }]));
+        hup5();
+        await waitFor(async () => {
+            const r = await status5('/ep-y/v1/chat/completions');
+            if (r.status !== 200) throw new Error(`status ${r.status}`);
+        }, 5000, '/ep-y 经 SIGHUP 生效');
+        assert.ok(!/均不可读|跳过配置重载/.test(stderr5), '不应出现降级日志');
+    });
+
+    it('网页 PUT 保存 → 200 且 rev 推进(写盘成功且 reload 生效)', async () => {
+        const lr = await fetch(`${url5}/_admin/api/login`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: ADMIN_PASS5 }),
+        });
+        assert.equal(lr.status, 200);
+        const adminCookie = lr.headers.get('set-cookie').split(';')[0];
+        const sr = await fetch(`${url5}/_admin/api/sudo`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: SUDO_PASS5 }),
+        });
+        assert.equal(sr.status, 200);
+        const sudoCookie = sr.headers.get('set-cookie').split(';')[0];
+        const both = { headers: { Cookie: `${adminCookie}; ${sudoCookie}` } };
+        const cfg = await (await fetch(`${url5}/_admin/api/config`, both)).json();
+        assert.equal(cfg.admin.endpointsFileAvailable, true, 'ENV_FILE 未设但 ENDPOINTS_FILE 经进程 env 应判定可用');
+        const put = await fetch(`${url5}/_admin/api/endpoints`, {
+            method: 'PUT', headers: { ...both.headers, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ rev: cfg.rev, endpoints: [{ path: '/ep-z', default_backend: 'up', protocol: 'openai' }] }),
+        });
+        const putText = await put.text();
+        assert.equal(put.status, 200, `PUT 应 200 而非 reload 失败: ${putText}`);
+        const after = await (await fetch(`${url5}/_admin/api/config`, both)).json();
+        assert.notEqual(after.rev, cfg.rev, '成功保存应推进 rev');
+        assert.ok(after.endpoints.some(ep => ep.path === '/ep-z'), '保存的端点应生效');
+        const z = await status5('/ep-z/v1/chat/completions');
+        assert.equal(z.status, 200, '代理路径应可用');
+    });
+});
+
 // ---------- ENV_FILE 未设置时不读默认文件(spec:不配 ENV_FILE = 直接用进程 env,手动运行现状) ----------
 describe('ENV_FILE 未设置时不读默认文件', () => {
     it('显式 env 不被同目录 impersonator.env 静默覆盖', async () => {
