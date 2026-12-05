@@ -48,8 +48,10 @@
   或把背压传导回转发链路。旁路纪律：热路径上只做 O(1) 内存操作；旁路消费不过来时
   丢弃数据（日志丢旧、抓包丢新），绝不阻塞、绝不反压——旁路自身有界与不反压主流程
   是同一条纪律的两半。
-- 抓包关闭时产生任何可测量的 CPU/内存开销：未配置或关闭抓包时，代理的 CPU/内存
-   占用必须与引入抓包前基本一致——热路径不进分支、无常驻结构、无后台定时器。
+- 抓包关闭时产生任何可测量的 CPU/内存开销：**未配置 CAPTURE_DIR** 时，代理的 CPU/内存
+   占用必须与引入抓包前基本一致——零钩子、零分支、无常驻结构、无后台定时器；已配置
+   但开关关闭时，允许每请求一次 O(1) 布尔判断（启停即时生效的必要代价），此外不得有
+   任何其他开销。
 - 抓包开启但无人查看时产生落盘以外的持续消耗：此状态下允许的开销仅"tee → 组装 →
    掩码 → 压缩落盘"一条异步旁路链；内存请求对缓冲零填充（惰性），轮询/详情接口
    无人请求即零，前端处理（高亮/虚拟滚动/pretty-print）仅由浏览行为触发。
@@ -127,8 +129,8 @@
   `mergedEnv.ENDPOINTS = 文件内容字符串` 再进 buildConfig。
 - 手工编辑 endpoints.json + `systemctl reload` 依然有效（reload 每次重读文件）；
   网页保存与手工编辑共用同一条读路径，不出现两套事实源。
-- endpoints.json 属主/权限：建议 600、root 属主（unit 现以 root 运行）；内含端点
-  入站凭据，不得放宽为全员可读。
+- endpoints.json 属主/权限：写盘显式 0600、root 属主（unit 现以 root 运行；不得依赖
+   umask，见 5.3 步骤 3）；内含端点入站凭据，不得放宽为全员可读。
 
 ### 5.2 sudo 会话
 
@@ -160,8 +162,8 @@
   ENDPOINTS_FILE"），绝不自动选路径写盘；UI 编辑入口按
   `sudoEnabled && endpointsFileAvailable` 显隐，避免"已提权但保存必失败"的界面态。
   `endpointsFileAvailable` 即"ENDPOINTS_FILE 已配置"（文件必须存在的语义下，运行中
-  的服务文件必曾读取成功；两次 reload 之间文件被删属边缘，由保存流程读文件失败
-  报错兜底）。
+  的服务文件必曾读取成功；两次 reload 之间文件被删/损坏属边缘——保存自愈：提交数组
+  原子覆盖写，reload 即恢复正常，见步骤 1）。
 - **乐观锁**：`GET /_admin/api/config` 返回 `rev`（不透明字符串，格式
   `<启动时刻 epoch>-<成功 reload 计数>`，每次成功 reload 计数自增）；PUT 带 `rev`，
   与服务端当前值不符 → 409 `{error, rev}`，前端提示刷新后重试——防止两个标签页/
@@ -179,14 +181,20 @@
   凭据为空。追加防线：提交值若匹配掩码形态（前端的脱敏展示值被原样回传），
   400 拒绝。
 - 保存流程（顺序固定）：
-  1. 读当前 env 层 + 现有映射文件 → 构造候选 merged env，`ENDPOINTS` = 提交数组
-     JSON.stringify 的结果。env 层读取失败（文件不可读/解析失败）→ 直接 500 拒绝
-     保存、不写盘：此状态下随后的 reload 亦必中止，提前拒绝避免"文件已写盘但
-     配置未生效"的磁盘/内存不一致。
+  1. 读当前 env 层 → 构造候选 merged env，`ENDPOINTS` = 提交数组 JSON.stringify 的
+     结果。env 层读取失败（文件不可读/解析失败）→ 直接 500 拒绝保存、不写盘：此状态
+     下随后的 reload 亦必中止，提前拒绝避免"文件已写盘但配置未生效"的磁盘/内存
+     不一致。**现有 endpoints.json 不读**：候选 ENDPOINTS 完全来自提交数组，现文件
+     内容不进候选；文件损坏/被删时保存照常执行（原子覆盖写新文件，reload 读新文件
+     必成功）——自愈，不需要回 SSH。
   2. `buildConfig(候选)` 全量校验（坏正则、坏后端引用在此被拒）。buildConfig 会
      改写入参（预编译 regex、填默认值），因此校验对象是"将要写盘的那个字符串"
      现场重新 parse 出的副本，写盘的是提交原文，不受变异污染。
-  3. 校验通过 → 同目录 tmp 文件 + `fs.renameSync` 原子替换 endpoints.json。
+  3. 校验通过 → 写盘前按字段白名单重构对象（端点：path/protocol/stripPathPrefix/
+     responseModel/maxRetryAfter/default_backend/inboundBearer/inboundApiKey/mappings；
+     映射：pattern/target_backend/target_model），剥离 matchPath 等传输期字段，杜绝
+     客户端夹带杂字段沉淀进文件；同目录 tmp 文件显式 0600 + `fs.renameSync` 原子替换
+     endpoints.json（文件含明文入站凭据，不得依赖 umask）。
   4. 调用进程内 `reloadConfig()`（重读全部来源，含刚写好的文件；成功即生效并
      打出现有审计日志：端点变更/鉴权变更，impersonator.js:77-90），失败则旧配置
      仍在（理论上到不了：候选在步骤 2 已通过；若真发生，500 + 错误日志）。
@@ -195,8 +203,10 @@
   重复 → 400 拒绝（首中语义下后者永远不匹配，必为错误）；path 前缀重叠（如已有
   /glm 又新增 /glm/v2）→ 放行但响应带 `warnings`，UI 明示遮蔽风险。
 - 校验失败 → 400 `{error: buildConfig 的错误消息}`，不写盘、不 reload、配置不动。
-- 并发保存：进程内 promise 链把"读-校验-写-reload"串行化，后到者在先到者完成后
-  基于最新磁盘状态重新走流程（避免交错产生文件与内存不一致）。
+- 并发保存：进程内 promise 链把"读-校验-写-reload"串行化；rev 校验放在**串行段执行
+   时**重查——先到者已完成 reload、rev 已自增，后到者 409 提示刷新重试。入队口校验
+   会让两个同持旧 rev 的提交先后落盘，恰好重新打开乐观锁要堵的"双标签页静默覆盖"，
+   故必须在执行段重查。
 - 保存成功额外打一条审计日志：`配置已通过管理页面更新（sudo 会话）`。
 - 请求体大小沿用 readBody 上限（本次由 10MB 提至 100MB，见第 16 节）。
 
@@ -242,7 +252,6 @@
   且通常后触发)→ 下次开关开启/滚动时自动重建。改路径需改 env + reload;网页永不
   指定路径(避免路径注入面)。env.example 建议默认 /var/tmp/impersonator(想永久
   保留则改放 /var/lib 下)。
-- `CAPTURE_MAX_BODY`:单侧报文捕获上限字节数,默认 1MB,非法/越界值回退默认并 warn,
 - `CAPTURE_MAX_BODY`:单侧报文捕获上限字节数,默认 1MB(1048576 字节),非法/越界值
    回退默认并 warn,钳制 [1024, 104857600](上限对齐代理请求体上限;本次同步把代理
    MAX_BODY_SIZE 由 10MB 提至 100MB,impersonator.js:15,影响所有 POST JSON 路径的
@@ -254,8 +263,9 @@
 - **运行时开关 = 定时窗口（放网页 sudo 区）**：点一次按钮 = 开启抓包并把截止时刻设为
    now + 时长（默认 15 分钟，常量写死；输入框可自定义，仅校验正整数分钟、不设上限
    ——sudo 使用，后果自负，有[立即停止]与重启兜底）；窗口内
-  再次点击 = 截止时刻重置为 now + 时长（续期，不叠加）。到期由进程内 timer 自动
-  停止并打审计日志，UI 另有[立即停止]。启停/续期即时生效——进程内独立状态，不进
+   再次点击 = 截止时刻重置为 now + 时长（续期，不叠加）。到期由进程内 timer 自动
+   停止并打审计日志（超大 durationMin 需自续 timer：setTimeout 单次上限约 24.8 天），
+   UI 另有[立即停止]。启停/续期即时生效——进程内独立状态，不进
   配置快照、不等 reload；重启后默认关闭（宁可少抓，不经操作不自动落盘）。开启/
   停止/续期/到期自动停均打审计日志。
 - 落盘:`<CAPTURE_DIR>/capture-YYYYMMDD-NNN.<ext>`,按天 + 当日内序号(3 位)滚动
@@ -289,7 +299,7 @@
   `upstreamRequestBody`（发给上游的转换后报文）字段——排查转换 bug 的核心诉求。
 - 轮转：每日文件本身即按天滚动；另设 `CAPTURE_KEEP_DAYS`（非敏感，默认 7，钳制
    [1, 365]），保留最近 N 天的 capture-* 文件。清理时机：跨天写入首个请求对之前，
-   以及抓包开关每次开启时；按文件名前 8 位日期比较判定过期，异步 unlink、失败仅
+   以及抓包开关每次开启时；按文件名中的日期段（第 9–16 位，YYYYMMDD）比较判定过期，异步 unlink、失败仅
    console.warn，绝不影响代理。单日体量由 `CAPTURE_MAX_FILE_SIZE` 滚动控制；不做
    写入熔断——熔断停写会让排障现场缺数据，窗口+滚动+保留期三层已足够。
 - 挂点（均为"capture 开启时才生效"的旁路）：
@@ -324,7 +334,8 @@
 - 懒加载通道（防一次性吐全量）：`GET /_admin/api/capture/stream?since=<seq>`（仅
    admin 会话）只返回**元数据行**——id/方法/路径/端点/后端/模型/状态/耗时/截断
    标记/时间，不含 headers 与 body，单条数百字节量级，2s 轮询带宽可忽略；响应附
-   lastSeq 与 activeConnections（connection/connectionClose 事件维护，不在请求路径
+   lastSeq 与 activeConnections（口径=**在途请求数**：request 计 +1、响应 close 计
+   -1；不用 TCP socket 数——keep-alive 空闲连接会让指标常驻非零，误导排障）。
    上）。详情走 `GET /_admin/api/capture/detail?id=<id>`（**admin 会话 + sudo**）
    按需整条取回（headers 三元组 + body），前端展开时才请求并缓存（上限 20 条，越界
    丢最旧）。门禁分层：元数据不含内容，admin 足矣；内容（body/headers）一律 sudo
@@ -412,7 +423,7 @@ SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
   - PUT endpoints：成功路径（写盘 + reload 生效 + 审计日志）、校验失败路径
     （400 + 旧配置仍在 + 文件未被改动）、未提权 403、sudo 过期 403、未配
     ENDPOINTS_FILE 403、rev 不匹配 409、path 完全重复 400、前缀重叠带 warnings、
-    env 读取失败时 500 且不写盘、并发保存串行化（交错提交基于最新状态先后生效）、
+    env 读取失败时 500 且不写盘、并发保存：同 rev 两提交先到者生效、后到者 409（串行段执行时重查）、
     跨进程重启后旧 rev 提交 409。
   - sudo/登录共享限流：sudo 连续失败计入侵入登录锁定（同 IP），反之亦然。
   - 日志 API：轮询增量、级别字段。
@@ -542,3 +553,23 @@ SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
    都不进。抓包开着但无人查看时，服务端常驻成本原只剩内存请求对缓冲（≤128MB）——
    改为惰性填充（30s 无 stream 订阅即跳过 push），闲时归零；页 B 相应只显示打开页面
    之后的请求对，更早内容走落盘文件。
+
+## 20. 二轮 builder check 定案记录（设计者拍板，2026-12-05）
+
+九轮修订后对当前版本重跑 builder check：审查代理确认行号引用全部属实、实测 Bun 1.4.5
+zlib zstd 流可用（主线直接 .zst，两级 fallback 基本不触发）。以下问题均已定案并入上文：
+
+1. 并发保存 rev 校验定在串行段执行时重查：先到者 reload 后 rev 已变，后到者 409——
+   入队口校验会让同 rev 双提交先后生效，乐观锁形同虚设（5.3、8）。
+2. 现有 endpoints.json 损坏/被删时保存自愈：候选 ENDPOINTS 完全来自提交数组，现文件
+   不进候选，原子覆盖写 + reload 读新文件必成功，无需回 SSH（5.3）。
+3. 闲时反目标验收语义精确化：未配置 CAPTURE_DIR = 零钩子零开销；已配置但开关关闭 =
+   允许每请求一次 O(1) 布尔判断（即时生效的必要代价）（第 2 节反目标）。
+4. 写盘前按字段白名单重构端点/映射对象、剥离 matchPath 等传输期字段；tmp 显式 0600
+   不依赖 umask（5.1、5.3）。
+5. activeConnections 口径改在途请求数（request +1、响应 close -1），弃 TCP socket 数
+   （keep-alive 空闲连接常驻非零，误导排障；Node http.Server 亦无 connectionClose
+   事件）（5.6）。
+6. 文档瑕疵修正：轮转日期比较改按文件名第 9–16 位（原文"前 8 位"实为 "capture-"
+   前缀，照写清理会失效）；删 CAPTURE_MAX_BODY 重复行；定时窗口补自续 timer 注
+   （setTimeout 单次上限约 24.8 天）。
