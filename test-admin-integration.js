@@ -46,11 +46,11 @@ let child = null;
 let baseUrl = '';
 let echoPort = 0; // 文件级:PUT 保存全链 describe 的 spawn 也要把 backend 指向 echo 上游
 
-// 从 18099 起探测空闲端口，占用则递增，避免与残留服务冲突
+// 从 24099 起探测空闲端口，占用则递增，避免与残留服务冲突
 function findFreePort(start) {
     return new Promise((resolve, reject) => {
         const tryPort = (p, left) => {
-            if (left <= 0) return reject(new Error(`18099 起未找到空闲端口`));
+            if (left <= 0) return reject(new Error(`24099 起未找到空闲端口`));
             const srv = net.createServer();
             srv.once('error', () => tryPort(p + 1, left - 1));
             srv.once('listening', () => srv.close(() => resolve(p)));
@@ -102,7 +102,7 @@ before(async () => {
     await new Promise(resolve => echoServer.listen(0, '127.0.0.1', resolve));
     echoPort = echoServer.address().port;
 
-    const port = await findFreePort(18099);
+    const port = await findFreePort(24099);
     baseUrl = `http://127.0.0.1:${port}`;
 
     const env = {
@@ -228,7 +228,7 @@ describe('登录失败限流', () => {
     let throttledUrl = '';
 
     before(async () => {
-        const port = await findFreePort(18299);
+        const port = await findFreePort(24299);
         throttledUrl = `http://127.0.0.1:${port}`;
         const env = {
             ...process.env,
@@ -484,7 +484,7 @@ describe('sudo 提权与日志 API', () => {
     let logsLastSeq = 0;        // 首次拉取的 lastSeq，供 SIGHUP 增量断言
 
     before(async () => {
-        const port = await findFreePort(18499);
+        const port = await findFreePort(24499);
         sudoUrl = `http://127.0.0.1:${port}`;
         const env = {
             ...process.env,
@@ -548,7 +548,7 @@ describe('sudo 提权与日志 API', () => {
     });
 
     it('未配置 SUDO_PASSWORD（open 模式）→ 403 sudo 模式未启用且不种 cookie', async () => {
-        const port = await findFreePort(18549);
+        const port = await findFreePort(24549);
         const openUrl = `http://127.0.0.1:${port}`;
         const c = spawn('bun', ['impersonator.js'], {
             env: { ...process.env, LISTEN_HOST: '127.0.0.1', LISTEN_PORT: String(port), BACKENDS: '{}', ENDPOINTS: '[]', ENV_FILE: '' },
@@ -690,7 +690,7 @@ describe('PUT /_admin/api/endpoints 保存全链', () => {
         fs.writeFileSync(envFilePath, `ENDPOINTS_FILE=${epJsonPath}\n`);
         fs.writeFileSync(envExtraPath, '');
 
-        const port = await findFreePort(18599);
+        const port = await findFreePort(24599);
         epUrl = `http://127.0.0.1:${port}`;
         epChild = spawn('bun', ['impersonator.js'], {
             // ENDPOINTS_FILE 显式置空防继承外部值;文件层定义经 mergeEnvFirstWins 优先于 baseEnv 兜底
@@ -844,7 +844,7 @@ describe('PUT /_admin/api/endpoints 保存全链', () => {
         assert.notEqual(bExp.error, bPlain.error, '无 cookie 与过期的文案应区分');
 
         // 未配 ENDPOINTS_FILE:独立实例(主实例已配,无法表达该分支)
-        const port3 = await findFreePort(18649);
+        const port3 = await findFreePort(24649);
         const miniUrl = `http://127.0.0.1:${port3}`;
         const mini = spawn('bun', ['impersonator.js'], {
             env: {
