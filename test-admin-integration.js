@@ -7,6 +7,9 @@ const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('http');
 const net = require('net');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const { spawn } = require('child_process');
 
 const PASSWORD = 'integ-pass-123';
@@ -634,5 +637,52 @@ describe('sudo 提权与日志 API', () => {
         });
         assert.equal(locked.status, 429, '锁定期间即便口令正确也应 429');
         assert.ok(locked.headers.get('retry-after'), '429 应带 Retry-After 头');
+    });
+});
+
+// ---------- endpointsFileAvailable 来源（ENDPOINTS_FILE 属敏感 key,合法部署含"仅 ENV_FILE 第一文件"） ----------
+describe('endpointsFileAvailable 来源', () => {
+    it('ENDPOINTS_FILE 仅配置在 ENV_FILE 第一文件（进程 env 不含）→ config 报 true', async () => {
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'imp-epfile-admin-'));
+        const epJsonPath = path.join(tmp, 'ep.json');
+        const envFilePath = path.join(tmp, 'base.env');
+        // 文件端点引用的 backend 经进程 env 注入;target 不会被请求,仅过引用完整性校验
+        fs.writeFileSync(epJsonPath, JSON.stringify([{ path: '/file-ep', default_backend: 'up', protocol: 'openai' }]));
+        fs.writeFileSync(envFilePath, `ENDPOINTS_FILE=${epJsonPath}\n`);
+        const port = await findFreePort(18599);
+        const url = `http://127.0.0.1:${port}`;
+        const c = spawn('bun', ['impersonator.js'], {
+            // ENDPOINTS_FILE 显式置空防继承外部值;文件层定义经 mergeEnvFirstWins 优先于 baseEnv 兜底
+            env: {
+                ...process.env, LISTEN_HOST: '127.0.0.1', LISTEN_PORT: String(port),
+                ENV_FILE: envFilePath, ENDPOINTS_FILE: '',
+                ADMIN_PASSWORD: PASSWORD,
+                BACKENDS: JSON.stringify({ up: { target: 'http://127.0.0.1:9', protocol: 'openai' } }),
+                ENDPOINTS: JSON.stringify([]),
+            },
+            cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        c.stdout.resume();
+        c.stderr.resume();
+        try {
+            await waitFor(async () => {
+                const r = await fetch(`${url}/_admin`);
+                if (r.status !== 200) throw new Error(`status ${r.status}`);
+            }, 15000, '第一文件层实例启动');
+            const lr = await fetch(`${url}/_admin/api/login`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ password: PASSWORD }),
+            });
+            assert.equal(lr.status, 200, 'login 应成功');
+            const cr = await fetch(`${url}/_admin/api/config`, { headers: { Cookie: cookieOf(lr) } });
+            assert.equal(cr.status, 200);
+            const cfg = await cr.json();
+            assert.equal(cfg.admin.endpointsFileAvailable, true, '第一文件配置的 ENDPOINTS_FILE 应判定可用（mergedEnv 来源）');
+            assert.ok(cfg.endpoints.some(ep => ep.path === '/file-ep'), '文件端点应已生效（侧面确认启动走的是文件层）');
+        } finally {
+            c.kill('SIGKILL');
+            fs.rmSync(tmp, { recursive: true, force: true });
+        }
     });
 });

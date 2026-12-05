@@ -52,10 +52,16 @@ function readEndpointsFile(file) {
     return { content };
 }
 
+// "ENDPOINTS_FILE 已配置"(config 路由的 endpointsFileAvailable):与 applyEndpointsFile 同源读
+// mergedEnv——ENDPOINTS_FILE 属敏感 key,写在 ENV_FILE 第一文件是合法部署,进程 env 不一定有;
+// 每次构建 merged env 时刷新,reload 后反映最新合并结果
+let endpointsFileAvailable = false;
+
 // 把 ENDPOINTS_FILE 内容套用到合并 env 上(覆盖任何来源的 ENDPOINTS)。
 // ENDPOINTS_FILE 属第一文件敏感键:直接读 merged env(进程 env/第一文件值已并入),不走文件层覆盖。
 // 文件缺失/不可读抛错,由调用方决定语义:启动退出,reload 保旧;env 层同有 ENDPOINTS 时告警被覆盖。
 function applyEndpointsFile(mergedEnv) {
+    endpointsFileAvailable = !!mergedEnv.ENDPOINTS_FILE;
     const file = mergedEnv.ENDPOINTS_FILE;
     if (!file) return; // 未配置 → 行为与现状完全一致(ENDPOINTS 按原有层序生效)
     if (mergedEnv.ENDPOINTS !== undefined) {
@@ -313,8 +319,7 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                     sudoEnabled: !!cfg.admin.sudoPassword,
                     sudoActive: !!sudo,
                     sudoExpiresAt: sudo ? sudo.exp : 0,
-                    // spec §5.3："ENDPOINTS_FILE 已配置"即可用，独立于 sudo 是否启用
-                    endpointsFileAvailable: !!process.env.ENDPOINTS_FILE,
+                    endpointsFileAvailable, // spec §5.3："ENDPOINTS_FILE 已配置"即可用，独立于 sudo 是否启用
                 },
                 // Task 11 接线后由 capture 状态机驱动
                 capture: { available: !!cfg.capture.dir, enabled: false, expiresAt: 0 },
