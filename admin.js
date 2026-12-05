@@ -92,6 +92,40 @@ function verifySession(token, password) {
     }
 }
 
+const sudoKey = (password) =>
+    crypto.createHash('sha256').update(`impersonator-sudo:${password}`).digest(); // 密钥域与 sessionKey 隔离，admin token 无法冒充 sudo
+
+/**
+ * 签发短期提权会话 JWT（payload: iat/exp/sudo:true），ttlSec 默认 900 秒
+ */
+function issueSudo(password, ttlSec = 900) {
+    const key = sudoKey(password);
+    const header = b64url({ alg: 'HS256', typ: 'JWT' });
+    const now = Math.floor(Date.now() / 1000);
+    const payload = b64url({ iat: now, exp: now + ttlSec, sudo: true });
+    return `${header}.${payload}.${sign(key, `${header}.${payload}`)}`;
+}
+
+/**
+ * 校验 sudo JWT：验签（timingSafeEqual）+ 验 exp + 验 sudo 标记
+ */
+function verifySudo(token, password) {
+    if (typeof token !== 'string') return false;
+    const parts = token.split('.');
+    if (parts.length !== 3) return false;
+    const [h, p, s] = parts;
+    if (!h || !p || !s) return false;
+    const expected = sign(sudoKey(password), `${h}.${p}`);
+    const a = Buffer.from(s), b = Buffer.from(expected);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+    try {
+        const payload = JSON.parse(Buffer.from(p, 'base64url').toString('utf8'));
+        return payload.sudo === true && typeof payload.exp === 'number' && payload.exp > Math.floor(Date.now() / 1000);
+    } catch {
+        return false;
+    }
+}
+
 /**
  * 模型映射解析：按 mappings 顺序首个命中（与 impersonator.js 代理行为一致）。
  * 依赖 endpoint.mappings[].regex（由主文件预编译）。
@@ -177,4 +211,4 @@ function resolvePlayground(BACKENDS, ENDPOINTS, endpointPath, model) {
     };
 }
 
-module.exports = { maskToken, maskTokenForDisplay, issueSession, verifySession, resolveMapping, buildSanitizedConfig, resolvePlayground };
+module.exports = { maskToken, maskTokenForDisplay, issueSession, verifySession, issueSudo, verifySudo, resolveMapping, buildSanitizedConfig, resolvePlayground };

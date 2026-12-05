@@ -105,6 +105,21 @@ describe('JWT session', () => {
     });
 });
 
+describe('sudo 会话', () => {
+    it('签发/验签/过期/换口令失效/sudo 标记', () => {
+        const t = admin.issueSudo('sp1', 2);
+        assert.equal(admin.verifySudo(t, 'sp1'), true);
+        assert.equal(admin.verifySudo(t, 'sp2'), false);      // 换口令失效
+        assert.equal(admin.verifySudo(t.replace(/.$/, 'x'), 'sp1'), false); // 篡改
+        const expired = admin.issueSudo('sp1', -1);
+        assert.equal(admin.verifySudo(expired, 'sp1'), false);
+    });
+    it('与 admin 会话密钥域隔离: admin token 不能过 sudo 验证', () => {
+        const at = admin.issueSession('sp1', 60);
+        assert.equal(admin.verifySudo(at, 'sp1'), false);
+    });
+});
+
 describe('buildSanitizedConfig', () => {
     const BACKENDS = {
         'fixed-key': { target: 'https://api.example.com/v1', apiKey: 'sk-backend-secret-9999', protocol: 'openai', maxRetryAfter: 1, _hostname: 'api.example.com' },
