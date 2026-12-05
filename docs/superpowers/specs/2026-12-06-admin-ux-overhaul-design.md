@@ -1,7 +1,7 @@
 # 管理页 UX 全面修复：页面分离 + 评审 17 项发现闭环 — 设计文档
 
 日期：2026-12-06
-状态：已与设计者对话敲定方向，待 builder check
+状态：已定稿（builder check 已回，四问落定并入 §5/§7/§9.5-9.8）
 前置文档：`docs/superpowers/specs/2026-12-05-admin-console-design.md`（下称「原 spec」，其反目标与约束除本文明示修订者外全部继承）
 
 ## 1. 背景与动机
@@ -78,7 +78,7 @@
   - `initConfigPage()`：顶栏 + 后端 + 高峰 + 端点 + 批量底栏 + 三个动作模态；
   - `initLogPage()`：共享 boot（auth/徽标/ticker）+ 日志流；
   - `initCapturePage()`：共享 boot + 请求流（只读）。
-- 共享模块（单文件内的公共函数区）：fetchJSON（含 403-sudo 弹提权模态挂钩）、登录卡、徽标三态渲染、提权模态、抓包模态（仅配置页挂入口）、确认模态、el/badge/setText/setClass 等工具、模态 a11y 基建（§5.4）。
+- 共享模块（单文件内的公共函数区）：fetchJSON（含 403-sudo 弹提权模态挂钩）、登录卡、徽标三态渲染、提权模态、抓包模态（仅配置页挂入口）、确认模态、config 轮询辅助（`startConfigPoller`：boot 拉一次 + 慢频刷新，见 §5.7）、el/badge/setText/setClass 等工具、模态 a11y 基建（§5.4）。
 - 各页 title：「Impersonator 控制台 · 配置 / 日志 / 请求流」。
 - 主页面顶栏「日志」「请求流」为 `<a href>`，`target="_blank"` 新标签打开（观测与编辑并排场景）。
 
@@ -93,14 +93,14 @@
 
 ### 5.3 编辑安全网（P0）与状态诚实（P1）
 
-- **beforeunload（发现①）**：配置页在 `isDirty()` 为真期间挂 `beforeunload`（`event.preventDefault()` + `event.returnValue=''`）；不脏即移除。日志/请求流页无编辑态，不挂。
+- **beforeunload（发现①）**：配置页守卫条件为 `isDirty() || 编辑模态打开且表单偏离初始快照`（快照复用下条模态关闭确认的初始快照机制）——补上「工作副本未脏但模态里正输入凭据明文时刷新/关页」的同类洞（builder check 问题 2 落定）。实现：`event.preventDefault()` + `event.returnValue=''`；条件不满足即移除守卫。日志/请求流页无编辑态，不挂。
 - **模态关闭确认（发现②）**：每个编辑模态打开时记录表单初始快照（打开时刻各控件的值序列化）；遮罩点击与 Esc 走同一关闭路径，当前值与快照不一致 → 复用确认模态（§5.5）「放弃未保存的修改？」；一致则直接关。「应用」按钮照常直关。
 - **文案诚实（发现③）**：模态确认按钮改「应用」（端点/映射/高峰通用）；模态底部加一行 ctrl-note：「应用仅写入工作副本，需点工具栏『保存』才写入磁盘」。
 - **徽标三态（发现④）**：
   - `sudoEnabled && endpointsFileAvailable && 未提权` → 「可编辑·未提权」（badge-warn）；
   - 已提权 → 「已提权·剩余 mm:ss」（badge-ok）；
   - 其余（sudo 未启用 / 文件不可用）→ 「只读」（badge-accent）。
-  语义拆分：徽标只描述**页面可编辑性 + 提权余量**，不再用「只读」覆盖「可编辑未提权」态。日志/请求流页徽标照常显示（只读语义，恒「只读」或「已提权」，由共享渲染函数统一出）。
+  语义拆分：徽标只描述**页面可编辑性 + 提权余量**，不再用「只读」覆盖「可编辑未提权」态。徽标只出现在需要它的页面：配置页（三态）与请求流页（只读/已提权，sudo 状态经 config 轮询获得，见 §5.7）；**日志页不显示 sudo 徽标**——该页无任何 sudo 门禁功能，显示反成噪音（builder check 问题 1 落定）。
 - **保存成功反馈（发现⑤）**：保存 200 后工具栏出现一次性成功行「已保存 HH:MM:SS」（ok 色），下次任何编辑（dirty 翻真）或重拉后清除；有遮蔽警告时仍按现逻辑显示警告横幅（两者可并存，警告优先展示位）。
 - **会话过期统一（发现⑦）**：日志页/请求流页遇任何接口 401 → 停轮询并显示共享登录卡；登录成功后原地重启本页轮询与渲染，不再要求手动刷新。配置页现行为保持。
 - **登录 429（发现⑰ 部分）**：登录与提权同款处理 429（展示 retryAfter 倒计时文案）。builder 核实服务端 login 是否有 429 语义：有则接，无则登录分支不新增（以服务端为准，不臆造）。
@@ -114,12 +114,12 @@
 - Esc 关闭（编辑模态走 §5.3 快照确认；纯展示/操作模态直接关）；
 - 遮罩颜色改 CSS 变量（亮色 `rgba(0,0,0,.45)` / 暗色 `rgba(0,0,0,.65)`），`bulk-bar` 阴影同理按主题取值（发现⑯ 深色不可见部分）。
 
-**原生 confirm 替换（发现⑯）**：删端点、删映射、批量替换、凭据三态切换共 4 处改用共享确认模态（`confirmDialog({title, body, danger})` 返回 Promise<boolean>，danger 样式红色主按钮）；beforeunload 与 esc/遮罩确认亦复用。原生 confirm 全页清零。
+**原生 confirm 替换（发现⑯）**：全页共 **6 处**清零（builder check 问题 4 落定，逐一列举）：删端点（:1396）、删映射（:1412）、凭据三态切换（:1537）、「正则无效仍要应用」（:1837）、「放弃全部未保存更改」（:1992）、批量替换确认（:2149）。共享 `confirmDialog({title, body, tone})` 返回 Promise<boolean>，两形态：`tone: 'danger'`（红主按钮——删除、批量替换）与 `tone: 'warning'`（中性主按钮——带错前进 :1837、放弃更改 :1992）；beforeunload 与 esc/遮罩确认亦复用同一模态。
 
 ### 5.5 端点区细节（P3）
 
 - **↑/↓（发现⑪）**：全部箭头按钮加 `aria-label`（「上移该端点」「下移该映射」等）；`.btn-sm` 触控目标最小高 ~32px（padding 调整）。
-- **筛选（发现⑫）**：filterText 匹配范围扩为 path + pattern + target_model。path 命中 → 整卡显示（行不高亮）；pattern/model 命中 → 卡显示 + 行底色（现行为）。命中计数文案含三种命中口径；placeholder 更新为「筛选 path / pattern / target_model…」。子串级 `<mark>` 高亮为可选项（builder 裁量；实现须 textContent 安全：可用文本节点 splitText + span 包装）。
+- **筛选（发现⑫）**：filterText 匹配范围扩为 path + pattern + target_model。path 命中 → 整卡显示（行不高亮）；pattern/model 命中 → 卡显示 + 行底色（现行为）。命中计数文案含三种命中口径；placeholder 更新为「筛选 path / pattern / target_model…」。子串级 `<mark>` 高亮为可选项（builder 裁量；实现须 textContent 安全：可用文本节点 splitText + span 包装）。**「全选匹配项」语义（builder check 问题 3 落定）**：选中集恒等于「行级高亮命中集」（pattern/target_model 匹配），path 命中只影响卡片可见性、不扩大选中集——守住「所见选中即所高亮」的不变式，避免 path 筛选下整卡行被静默卷入批量替换；「全选某端点全部映射」走既有的表头全选框。
 - **bulk-bar 遮挡（发现⑩ 部分）**：容器底部 padding 改为随 bulk-bar 实际高度自适应（ResizeObserver 或等效），验收标准：375px 宽视口下滚动到底时最后一张卡片完整可见。
 - **表格 nowrap（发现⑩ 部分）**：pattern/target_model 列允许换行（`white-space:normal` + `word-break:break-all`），操作列与状态列保持 nowrap；表格在窄屏不再横向溢出（table-wrap 横滚保留为兜底）。
 
@@ -133,8 +133,9 @@
 
 ### 5.7 请求流页（`/_admin/capture`）
 
-- 只读观测页：共享顶栏（含「抓包中·剩余 mm:ss」状态徽标，数据来自 stream 响应字段）+ 活跃连接数 + 流列表。
-- 「抓包未开启」空态：全页引导文案「抓包未开启——请到配置页顶栏『抓包』开启」（附配置页链接），并保持轮询等开启。
+- 只读观测页：共享顶栏（含 sudo 徽标与「抓包中·剩余 mm:ss」状态行）+ 活跃连接数 + 流列表。
+- **状态来源（builder check 问题 1 落定）**：请求流页 = 共享 boot 拉一次 `config`（auth/徽标/`capture.available` 一次到位）+ 慢频 config 轮询（5s，走共享 `startConfigPoller`；提权模态成功后立即重拉一次，与现 doSudo 行为同款）+ stream 轮询（`enabled`/`expiresAt` 实时）。徽标陈旧上限 5s，不引入跨标签页同步机制；关闭态下 stream 轮询只读一个状态位，config 轮询为轻量 JSON GET，均不违反旁路纪律。
+- 空态两种（以 config 的 `capture.available` 区分，避免死胡同引导）：`available === false` → 「服务端未配置 CAPTURE_DIR，无法开启抓包」（无链接，配置页此时本就隐藏抓包按钮）；`available === true && !enabled` → 「抓包未开启——到配置页顶栏『抓包』开启」（附配置页链接）。两态下均保持轮询等开启。
 - detail 403 → 弹提权模态（共享）；401 → 登录卡（§5.3）。
 - 「展开」按钮禁用时 `title="需提权后查看完整报文"`（发现⑮），页面未提权时状态行给出同款说明。
 - 其余（虚拟滚动 JSON 查看器、下载出口、纪元重置、LRU 详情缓存）全部沿用现实现，仅迁移宿主页面。
@@ -159,7 +160,8 @@
   - Playground 断言迁移至模态内选择器；
   - 日志/请求流相关断言拆出。
 - 新增 `admin-log.spec.js`、`admin-capture.spec.js`：各自先导航至对应路径（登录态共享）；覆盖：空态引导、stream enabled 字段驱动显隐、401 回登录卡、文本搜索过滤。
-- 新增用例（配置页）：遮罩/Esc dirty 确认、beforeunload（Playwright dialog 处理）、徽标三态矩阵、保存成功反馈行、path 筛选命中整卡。
+- 新增用例（配置页）：遮罩/Esc dirty 确认、beforeunload 两条件（工作副本脏；模态开着有输入）、徽标三态矩阵、保存成功反馈行、path 筛选命中整卡且「全选匹配项」不卷入 path 命中卡片的未高亮行。
+- 新增用例（请求流页）：空态两分支（未配置 CAPTURE_DIR / 未开启）、config 轮询驱动 sudo 徽标与状态行翻转、401 回登录卡。
 - `peak-gating.spec.js`：builder 核实其是否触达 Playground/日志区块，触达则随迁移更新。
 - 单测：stream 响应整形新增字段的白名单测试；`buildPeakBindings` 等不变。
 
@@ -180,3 +182,10 @@
 2. **单文件多模式**：不拆 HTML 文件，客户端按 pathname 分派；服务端加两条路由返回同一文件。
 3. **请求流页只读**：抓包开关单一入口留主页面；状态感知经 stream 响应新增 `enabled`/`expiresAt` 字段实现，不做跨标签页同步机制；关闭态空页引导「去配置页开启」。
 4. 徽标三态、两段式保存文案修正、原生 confirm 清零、模态 a11y 基建、日志页全高 + 文本搜索 + 偏好持久化——按 §5 各条执行。
+
+### builder check 回填（2026-12-06，助手在职权内落定，设计者可复核推翻）
+
+5. 观测页状态来源：请求流页 config boot + 5s 慢轮询 + 提权成功即重拉；stream 字段清单不变（仅 `enabled`/`expiresAt`）；日志页去 sudo 徽标；空态按 `capture.available` 分两支避免死胡同。
+6. beforeunload 守卫条件扩展：工作副本脏 **或** 编辑模态开着且有输入，两者其一即拦。
+7. 「全选匹配项」选中集恒等行级高亮命中集，path 命中仅影响可见性；整卡全选走表头框。
+8. 原生 confirm 清零口径修正：实为 6 处（评审原列 4 处漏了 ：1837 正则带错前进与 ：1992 放弃更改）；confirmDialog 增 `tone: 'warning'` 形态。
