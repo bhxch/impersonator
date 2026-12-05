@@ -490,7 +490,7 @@ describe('config 扩展与 sudo 状态', () => {
     });
 });
 
-// ---------- sudo 提权与日志 API（独立实例：隔离限流计数；SIGHUP 走降级路径但必产一条 warn 日志） ----------
+// ---------- sudo 提权与日志 API（独立实例：隔离限流计数；/logsrc 端点供日志灌入） ----------
 describe('sudo 提权与日志 API', () => {
     let sudoChild = null;
     let sudoUrl = '';
@@ -506,9 +506,13 @@ describe('sudo 提权与日志 API', () => {
             LISTEN_PORT: String(port),
             ADMIN_PASSWORD: PASSWORD,
             SUDO_PASSWORD: SUDO_PASS,
-            ENV_FILE: '', // 无 ENV_FILE：SIGHUP 走"均不可读降级"路径，必产一条 console.warn 日志
-            BACKENDS: JSON.stringify({}),
-            ENDPOINTS: JSON.stringify([]),
+            ENV_FILE: '', // 无 ENV_FILE：SIGHUP 照常重载（产一条"配置已重载"并清空环形缓冲）
+            BACKENDS: JSON.stringify({ up: { target: `http://127.0.0.1:${echoPort}`, protocol: 'openai' } }),
+            // 通配映射端点：每条代理请求产一条模型映射日志（不经 reload，缓冲照常累积）
+            ENDPOINTS: JSON.stringify([{
+                path: '/logsrc', default_backend: 'up', protocol: 'openai',
+                mappings: [{ pattern: '.', target_backend: 'up', target_model: 'flood' }],
+            }]),
         };
         sudoChild = spawn('bun', ['impersonator.js'], { env, cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'] });
         sudoChild.stdout.resume();
@@ -638,20 +642,22 @@ describe('sudo 提权与日志 API', () => {
     });
 
     it('logs: 单次响应截断至 500 条（spec §5.5），lastSeq 仍为全局值，按本页末条续拉无遗漏', async () => {
-        // 灌入 >500 条：ENV_FILE='' 时每次 SIGHUP 走"均不可读降级"路径产一条 warn。
-        // 标准信号不排队可能合并，故小间隔分批发送，按全局 lastSeq 核对入账数、不足补发
+        // 灌入 >500 条：经 /logsrc 代理请求逐条产生模型映射日志（不经 reload，缓冲照常累积）。
+        // SIGHUP 不可作灌入源：reload 语义本就清空环形缓冲（README 挑明的有意偏离）
         const baseline = (await (await fetch(`${sudoUrl}/_admin/api/logs`, { headers: { Cookie: sudoSessionCookie } })).json()).lastSeq;
         const need = 520; // > 500 留余量
-        const deadline = Date.now() + 30000;
-        let last = baseline;
-        while (last - baseline < need && Date.now() < deadline) {
-            for (let i = 0; i < 20 && last - baseline < need; i++) {
-                sudoChild.kill('SIGHUP');
-                await new Promise(r => setTimeout(r, 2));
-            }
-            last = (await (await fetch(`${sudoUrl}/_admin/api/logs`, { headers: { Cookie: sudoSessionCookie } })).json()).lastSeq;
+        let ok = 0;
+        for (let i = 0; i < need; i++) {
+            const r = await fetch(`${sudoUrl}/logsrc/v1/chat/completions`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ model: 'flood-probe', messages: [] }),
+            });
+            if (r.status === 200) ok += 1;
+            await r.text();
         }
-        assert.ok(last - baseline >= need, `SIGHUP 灌入应超 500 条（实际新增 ${last - baseline}）`);
+        assert.equal(ok, need, '灌入请求应全部成功');
+        const last = (await (await fetch(`${sudoUrl}/_admin/api/logs`, { headers: { Cookie: sudoSessionCookie } })).json()).lastSeq;
+        assert.ok(last - baseline >= need, `灌入应超 500 条（实际新增 ${last - baseline}）`);
 
         const r = await fetch(`${sudoUrl}/_admin/api/logs`, { headers: { Cookie: sudoSessionCookie } });
         assert.equal(r.status, 200);
@@ -665,8 +671,6 @@ describe('sudo 提权与日志 API', () => {
         const out2 = await r2.json();
         assert.ok(out2.entries.length >= 1 && out2.entries.length <= 500, '续拉应拿到剩余条目且不超过 500');
         assert.equal(out2.entries[0].seq, cursor + 1, '续拉首页应紧接本页末条（无遗漏）');
-        // lastSeq 保持全局值：信令不排队，灌入循环停发后仍可能有迟到 SIGHUP 在两次拉取间
-        // 入账（基线偶发 537!==536），断言单调不减而非恰等
         assert.ok(out2.lastSeq >= last, 'lastSeq 保持全局值（单调不减）');
     });
 
