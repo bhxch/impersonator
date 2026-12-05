@@ -340,6 +340,15 @@
    单侧 body 超过 64KB 时先渲染前 64KB 预览，提示"完整 N KB/MB，点击查看全文/下载"
    （主动点击，带宽自负）；sudo 过期后展开不可用、仅剩元数据行。轮询 2s 同节奏，
    走 capture/stream 增量。
+- JSON 查看器（零依赖，详情 body 展示）：body 为 JSON 时先 pretty-print（JSON.parse +
+   stringify(,2)——字符串值内换行被转义，保证单 token 不跨行，逐行 tokenize 天然成立）；
+   **虚拟滚动**：滚动容器 + spacer 占位（总高 = 行数 × 等宽行高），scroll 计算可见窗口
+   （±20 行 overscan），DOM 行池复用，只渲染与高亮可见区域，几万行 body 滚动无压力；
+   **JSON 高亮**：逐行轻量 tokenizer（key 字符串/字符串值/数字/true|false|null/标点
+   五类），全部经 createTextNode + span 构建，**不使用 innerHTML**（textContent 铁律
+   不破）。分级：<64KB 预览直渲；64KB–10MB pretty + 虚拟滚动；>10MB 不做主线程解析、
+   提供下载（避免 UI 长阻塞；Blob worker 需放宽 CSP，不做）。非 JSON body 按纯文本
+   走同一虚拟滚动。
 - 端点区：每张端点卡片加 [↑][↓][编辑][删除]；列表上方 [＋新增端点]；
   "保存 / 放弃更改"常驻顶栏，有未保存改动时徽标提示（脏状态）。
 - 映射表：行首加 checkbox，行尾加 [编辑][删除][↑][↓]；端点卡片头部加"全选本端点"。
@@ -409,7 +418,7 @@ SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
     durationMin 大值（如 10080）接受、非正整数 400；凭据类 header 掩码落盘且完整值
     不出现在文件中，非敏感 header 原样且保序。
 - 手工验证：浏览器走通 提权 → 新增端点 → 批量换名 → 保存自动生效（resolve
-  playground 验证）→ 日志页滚动 → 抓包文件落盘。
+  playground 验证）→ 日志页滚动 → 抓包文件落盘；大 body 展开：虚拟滚动流畅、高亮正确、>10MB 走下载。
 
 ## 9. 文档更新
 
@@ -507,3 +516,9 @@ SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
    字节，轮询带宽可忽略）；详情经 capture/detail（admin+sudo）展开时按需取回，
    前端缓存上限 20 条；大 body 先 64KB 预览、全文/下载主动点击取（带宽自负）——
    解决"一次轮询吐全量内容，浪费性能与带宽"。
+
+## 18. 八轮修订拍板记录（设计者拍板，2026-12-05）
+
+1. 详情 JSON 展示：pretty-print 后按行虚拟滚动（spacer + 可见窗口 + DOM 行池），
+   逐行 tokenizer 高亮全部经 createTextNode/span 构建、不用 innerHTML；分级渲染
+   （<64KB 直渲 / 64KB–10MB pretty+虚拟滚动 / >10MB 下载）。零依赖可行，不引三方包。
