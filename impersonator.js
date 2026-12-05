@@ -12,6 +12,7 @@ const admin = require('./admin');
 const logbuf = require('./logbuf');
 const store = require('./endpoints-store');
 const capture = require('./capture');
+const peak = require('./peak');
 
 // --- 1. 配置加载(快照) ---
 const configMod = require('./config');
@@ -560,6 +561,10 @@ const maskToken = (t) => {
 const capState = capture.createState();
 let captureSeq = 0; // 抓包记录 id 自增（每请求一条请求-响应成对记录）
 
+// 高峰赦免表：绑定键（peak.bindingKey）→ 豁免截止 epoch ms；缺失/过期视为无赦免。
+// 读侧仅热路径闸门的豁免查询，写侧为管理路由的 once/until 赦免（内存态，重启即清零）
+const peakExempts = new Map();
+
 // 出站 header 对象 → [k,v,...] 扁平数组（普通对象无重复键；顺序不保证，如实落盘；值统一转字符串）
 const flattenHeaders = (obj) => {
     const out = [];
@@ -693,6 +698,9 @@ const server = http.createServer(async (req, res) => {
     // [C] 模型识别与替换
     let targetBackendId = endpoint.default_backend;
     let bodyData = null;
+    // mapping 作用域提升：仅 JSON POST 解析成功时赋值，非 JSON 路径恒 null，
+    // 供 [C-1.5] 高峰闸门评估 mapping 层候选（解析逻辑本身不变）
+    let mapping = null;
     // requestedModel: 仅认 header/body 来源（不含路径尾段兜底），
     // responseModel=requested 时用于改写响应中的模型名
     let requestedModel = req.headers['x-model-id'] || req.headers['x-model-name'];
@@ -711,7 +719,7 @@ const server = http.createServer(async (req, res) => {
             if (!detectedModel) detectedModel = bodyJson.model;
             if (!requestedModel) requestedModel = bodyJson.model;
 
-            const mapping = admin.resolveMapping(endpoint, detectedModel);
+            mapping = admin.resolveMapping(endpoint, detectedModel);
             if (mapping) {
                 targetBackendId = mapping.target_backend;
                 if (mapping.target_model) {
@@ -743,6 +751,26 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(502, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: "Backend not configured" }));
         return;
+    }
+
+    // [C-1.5] 高峰闸门：非幂等方法过闸，mapping→endpoint→backend 细到粗评估，
+    // 首个「在窗且未赦免」的层即 429 本地短路（与既有 4xx 短路同款：不组装抓包记录、无特判）。
+    // GET/HEAD/OPTIONS 永不拦；无 peak 配置时零候选，每请求仅一次方法判定 + 三次属性读
+    if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+        const candidates = [];
+        if (mapping && mapping._peak) candidates.push({ level: 'mapping', key: peak.bindingKey('mapping', endpoint.path, mapping.pattern), peak: mapping._peak });
+        if (endpoint._peak) candidates.push({ level: 'endpoint', key: peak.bindingKey('endpoint', endpoint.path), peak: endpoint._peak });
+        if (backendConfig._peak) candidates.push({ level: 'backend', key: peak.bindingKey('backend', targetBackendId), peak: backendConfig._peak });
+        const hit = candidates.length ? peak.pickGateHit(candidates, Date.now(), k => peakExempts.get(k) || 0) : null;
+        if (hit) {
+            if (cfg.log.rateLimit) {
+                const label = hit.level === 'mapping' ? `${endpoint.path} :: ${mapping.pattern}` : (hit.level === 'endpoint' ? endpoint.path : targetBackendId);
+                console.warn(`${logPrefix} 高峰拒答: 级别=${hit.level} 目标=${label}, Retry-After: ${hit.retryAfterSec}s`);
+            }
+            res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': String(hit.retryAfterSec) });
+            res.end(JSON.stringify({ error: 'Rate limited: peak hours' }));
+            return;
+        }
     }
 
     // [C-2] 协议转换
