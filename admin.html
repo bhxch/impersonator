@@ -2348,7 +2348,7 @@ input[type="checkbox"], input[type="radio"] {
         var removed = 0;
         if (capEntries.length > CAP_CAP) {
             removed = capEntries.length - CAP_CAP;
-            capEntries.splice(0, removed); // 超上限丢最旧
+            capEntries.splice(0, removed).forEach(function (d) { capDetailCache.delete(d.id); }); // 同步详情缓存
             trimmed = true;
             var live = {}; // 展开集与缓存裁剪同步：丢掉的行不再保留展开态
             capEntries.forEach(function (e) { live[e.id] = true; });
