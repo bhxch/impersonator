@@ -12,6 +12,12 @@ EnvironmentFile=/opt/impersonator/impersonator.env
 #EnvironmentFile=/etc/impersonator/endpoints.env
 Environment=ENV_FILE=/opt/impersonator/impersonator.env
 #Environment=ENV_FILE=/opt/impersonator/impersonator.env:/etc/impersonator/endpoints.env
+# 管理控制台可选键:ENDPOINTS_FILE=网页端点编辑落盘文件(裸 JSON 数组;文件存在时覆盖 env 里的
+# ENDPOINTS),CAPTURE_DIR=抓包落盘目录(建议 /var/tmp/impersonator;目录自动创建,权限 0700)
+# 详见 impersonator.env.example;ENDPOINTS_FILE 建议与 ENV_FILE 同用——仅经 Environment= 配置
+# 而 ENV_FILE 未设时,SIGHUP 热重载不生效,网页保存后需 systemctl restart 才生效
+#Environment=ENDPOINTS_FILE=/etc/impersonator/endpoints.json
+#Environment=CAPTURE_DIR=/var/tmp/impersonator
 ExecStart=/usr/local/bin/bun /opt/impersonator/impersonator.js
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure

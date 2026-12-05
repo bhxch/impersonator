@@ -12,7 +12,7 @@ Unlike switcher tools such as cc-switch or magpie — where only one endpoint co
 - Different sessions on the same machine can run different mappings at the same time — no interference, no toggling configs back and forth
 - Model mapping and Anthropic↔OpenAI protocol conversion all happen at the gateway, transparent to clients
 - The per-endpoint `responseModel` option controls whether the model name in responses passes through the upstream name (default) or is rewritten to the name the client requested; supported for both direct passthrough and protocol conversion
-- Built-in read-only admin page at `/_admin`: inspect backend/endpoint configs with tokens masked, preview model mapping resolution in a Playground, optional password protection
+- Built-in admin console at `/_admin`: inspect backend/endpoint configs with tokens masked, preview model mapping resolution in a Playground, optional password protection; an optional sudo mode unlocks web-based endpoint editing and timed traffic capture, plus live log and request-stream views
 
 For concrete endpoint and mapping configuration, see `impersonator.env.example`. For a multi-session, multi-endpoint walkthrough, see [docs/multi-session-best-practices.en.md](docs/multi-session-best-practices.en.md).
 
@@ -25,6 +25,34 @@ Open `http://<host>:<port>/_admin` in a browser:
 - **Access protection**: `ADMIN_PASSWORD` (optional) — when set, all admin APIs require password login (JWT session, 7 days, HttpOnly cookie scoped to `Path=/_admin`); when unset the page is fully open — **intranet use only; always set a strong password when exposing the service through a reverse proxy**. Login failures are rate-limited (5 consecutive failures in 15 minutes → 5-minute lockout per source). `ADMIN_COOKIE_SECURE=true` adds the `Secure` flag to the session cookie (for TLS-terminating reverse proxies)
 
 Note: `admin.html` is a runtime-required page file and must be deployed alongside `impersonator.js`; if missing, the admin page becomes unavailable (logged at startup and on access) while proxying is unaffected. Endpoint `path` values starting with `/_admin` conflict with the admin page — such configuration is an error.
+
+### Sudo mode (web endpoint editing & capture)
+
+Set `SUDO_PASSWORD` (separate from the view-only `ADMIN_PASSWORD`; use different values) to unlock write capabilities in the admin console; without it the page stays read-only and every write API returns 403:
+
+- **Privilege escalation**: write operations require entering the sudo password first (`POST /_admin/api/sudo`); the session lasts 15 minutes (HttpOnly cookie, independent of the login session) and must be renewed after expiry; sudo failures share the same per-source rate limiting as login. Even when `ADMIN_PASSWORD` is unset (open page), write APIs are still gated by the sudo password — write power has exactly one key
+- **Web endpoint editing**: add/edit endpoints and mappings, plus bulk operations (find & replace across pattern / target_model, bulk retarget backends); saving runs full validation (submissions containing masked credential values, duplicate paths, invalid regex, or missing backend references are rejected with 400), then atomically writes `ENDPOINTS_FILE` with mode 0600 and hot-reloads, with an audit log throughout; an optimistic-lock `rev` prevents concurrent overwrites — stale submissions get 409 with the latest rev
+- **Capture toggle**: see the [Capture](#capture) section below
+
+⚠️ **Use `ENDPOINTS_FILE` together with `ENV_FILE`**: when `ENDPOINTS_FILE` is configured through systemd `Environment=` (process env) while `ENV_FILE` is unset, SIGHUP hot reload degrades to refreshing only the admin page (config is not re-read); a web save then writes the file successfully but reports a "reload failed" error, and `systemctl restart impersonator` is required to apply it.
+
+### Logs
+
+The admin console provides two live stream views:
+
+- **Logs**: incremental fetch from the in-process log ring buffer (`LOG_BUFFER_SIZE`, 1000 entries by default), filterable by level (info / warn / error) and type (model mapping / protocol conversion / rate limit / endpoint changes / auth changes / config reload / capture / audit / other); the page keeps the most recent 5000 entries locally, with auto-scroll / pause / clear. The full log of record remains `journalctl -u impersonator`
+- **Request stream**: a live stream of request metadata while capture is on (method / path / endpoint / backend / model names / status / duration — no headers or bodies; login suffices, no sudo), starting from when the page is opened, keeping at most 200 entries locally; click an entry to lazily load its detail (sudo required), with virtual scrolling for large JSON and a download path beyond limits
+
+### Capture
+
+Capture is for live troubleshooting: within a timed window it records request/response traffic passing through the proxy. It requires `CAPTURE_DIR` and is toggled from the admin console after sudo escalation:
+
+- **Timed window**: 15 minutes by default (any positive integer of minutes allowed); it stops automatically on expiry and can be renewed or stopped immediately; the toggle takes effect immediately without reload, and the service starts with capture off after a restart
+- **On disk**: records are zstd-compressed into rolling files `<CAPTURE_DIR>/capture-YYYYMMDD-NNN.zst` (per-file rotation at 100MB by default, plus day rollover); `CAPTURE_KEEP_DAYS` (7 by default) prunes expired files; `CAPTURE_MAX_BODY` (1MB by default) truncates each side of a record
+- **Directory**: `CAPTURE_DIR` should default to `/var/tmp/impersonator`; if the path's last segment is exactly `impersonator` it is used as the dedicated directory, otherwise it is treated as a shared parent and an `impersonator/` subdirectory inside it is used; missing directories are created automatically (mode 0700)
+- ⚠️ **Privacy warning**: captures contain full conversation payloads and headers (credential-type values such as `authorization` / `cookie` are masked; message bodies land on disk verbatim) in a directory with mode 700 owned by root — readable by root only; stop the window and clean up the files when done investigating
+
+For concrete endpoint and mapping configuration, see `impersonator.env.example`. For a multi-session, multi-endpoint walkthrough, see [docs/multi-session-best-practices.en.md](docs/multi-session-best-practices.en.md).
 
 ## Deployment
 
@@ -56,11 +84,14 @@ Note: with `User=` set in the unit, the service user needs read access to **ever
 
 | File | Description |
 |---|---|
-| `impersonator.js` | Proxy main program (includes `/_admin` admin routes) |
+| `impersonator.js` | Proxy main program (includes `/_admin` admin routes and capture wiring) |
 | `converter.js` | Anthropic↔OpenAI protocol conversion module |
-| `admin.js` | Admin page pure-function module (token masking / JWT sessions / mapping resolution) |
-| `admin.html` | Read-only config admin page (runtime-required, deploy with the main program) |
+| `admin.js` | Admin page pure-function module (token masking / JWT sessions / sudo sessions / mapping resolution) |
+| `admin.html` | Admin console page (config inspection / endpoint editing / logs / request stream; runtime-required, deploy with the main program) |
 | `config.js` | Config parsing & snapshot building (env file parsing / first-file-wins merge / validation) |
+| `endpoints-store.js` | Endpoint config write side (credential merge / duplicate validation / atomic 0600 write / serialized save chain) |
+| `logbuf.js` | Log ring buffer (data source for the admin log view) |
+| `capture.js` | Capture module (directory probing / window state machine / zstd write pipeline / expiry pruning) |
 | `impersonator.env.example` | Configuration example (annotated) |
 | `impersonator.service` | systemd service unit file |
 | `test-converter.js` | Protocol conversion unit tests |
@@ -68,3 +99,6 @@ Note: with `User=` set in the unit, the service user needs read access to **ever
 | `test-admin-integration.js` | Admin page integration tests (spawns the real service) |
 | `test-reload.js` | Config module unit tests |
 | `test-reload-integration.js` | Config hot-reload integration tests (spawns the real service + SIGHUP) |
+| `test-endpoints-store.js` | Endpoint write-side unit tests |
+| `test-logbuf.js` | Log ring buffer unit tests |
+| `test-capture.js` | Capture module unit tests |
