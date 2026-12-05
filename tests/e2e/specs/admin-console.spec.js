@@ -9,6 +9,7 @@ const path = require('path');
 const creds = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '.e2e-credentials.json'), 'utf8'));
 const PROXY = `http://127.0.0.1:${creds.listenPort}`;
 const MOCK = `http://127.0.0.1:${creds.mockPort}`;
+const { loginAndSudo, BADGE } = require('../helpers/ui');
 
 let api; // node 侧 request context(打代理与 mock 管理端点)
 
@@ -17,32 +18,37 @@ test.beforeAll(async () => {
     await api.post(`${MOCK}/__reset`);
 });
 
-async function loginAndSudo(page) {
-    await page.goto('/_admin');
-    await page.locator('#password-input').fill(creds.adminPassword);
-    await page.locator('#login-btn').click();
-    await expect(page.locator('#sudo-badge')).toContainText('只读');
-    await page.locator('#sudo-password').fill(creds.sudoPassword);
-    await page.locator('#sudo-submit').click();
-    await expect(page.locator('#sudo-badge')).toContainText('已提权');
-}
-
 test.describe.configure({ mode: 'serial' });
 
 test('登录 → 提权,徽标三态', async ({ page }) => {
     await page.goto('/_admin');
     await page.locator('#password-input').fill(creds.adminPassword);
     await page.locator('#login-btn').click();
-    await expect(page.locator('#sudo-badge')).toHaveText('只读');
+    await expect(page.locator('#sudo-badge')).toHaveText(BADGE.EDITABLE);
 
     await page.locator('#sudo-password').fill(creds.sudoPassword);
     await page.locator('#sudo-submit').click();
-    await expect(page.locator('#sudo-badge')).toContainText('已提权');
+    await expect(page.locator('#sudo-badge')).toContainText(BADGE.SUDO);
+});
+
+// route 改写配置:sudoEnabled=false → 徽标只读态(能力开关缺失即不可编辑,与登录态无关)
+test('徽标只读态(route 改写 sudoEnabled=false)', async ({ page }) => {
+    await page.route('**/_admin/api/config', async route => {
+        const resp = await route.fetch();
+        const data = await resp.json();
+        if (!data.admin) return route.fulfill({ response: resp }); // 登录前 401 响应无 admin 字段,原样放行
+        data.admin.sudoEnabled = false;
+        await route.fulfill({ response: resp, body: JSON.stringify(data) });
+    });
+    await page.goto('/_admin');
+    await page.locator('#password-input').fill(require('../.e2e-credentials.json').adminPassword);
+    await page.locator('#login-btn').click();
+    await expect(page.locator('#sudo-badge')).toHaveText('只读');
 });
 // 后续用例各自独立 page,serial 顺序下先走幂等登录+提权
 
 test('UI 新增端点并保存', async ({ page }) => {
-    await loginAndSudo(page);
+    await loginAndSudo(page, creds);
     await page.locator('#ep-add').click();
     const overlay = page.locator('#edit-overlay');
     await expect(overlay).toBeVisible();
@@ -92,7 +98,7 @@ test('代理转发命中 mock 预置响应,凭据透传', async () => {
 });
 
 test('批量文本换名保存后映射生效', async ({ page, request: _r }) => {
-    await loginAndSudo(page);
+    await loginAndSudo(page, creds);
     await page.locator('#ep-filter').fill('mock-model');
     await page.locator('#ep-select-matches').click();
     await page.locator('#bulk-model').fill('renamed-model');
@@ -112,14 +118,14 @@ test('批量文本换名保存后映射生效', async ({ page, request: _r }) =>
 });
 
 test('日志条目流渲染映射日志', async ({ page }) => {
-    await loginAndSudo(page);
+    await loginAndSudo(page, creds);
     // 转发已产生"模型映射"日志;等 2s 轮询拉到
     await expect(page.locator('#log-stream')).toContainText('模型映射', { timeout: 15_000 });
     await expect(page.locator('#log-stream .log-line').first()).toBeVisible();
 });
 
 test('抓包开窗 → 代理请求 → 页 B 卡片/懒加载详情/JSON 查看器', async ({ page }) => {
-    await loginAndSudo(page);
+    await loginAndSudo(page, creds);
     await page.locator('#capture-minutes').fill('1');
     await page.locator('#capture-start').click();
     await expect(page.locator('#capture-status')).toContainText('运行中', { timeout: 10_000 });
@@ -176,7 +182,7 @@ test('抓包记录与落盘一致性(mock 侧请求计数)', async () => {
 });
 
 test('删除映射走确认模态:取消保留/确认删除', async ({ page }) => {
-    await loginAndSudo(page);
+    await loginAndSudo(page, creds);
     const row = page.locator('#endpoints-list .endpoint-card', { hasText: '/mock/e2e' })
         .locator('tbody tr', { hasText: 'renamed-model' });
     await row.locator('button', { hasText: '删除' }).click();
@@ -192,7 +198,7 @@ test('删除映射走确认模态:取消保留/确认删除', async ({ page }) =
 test('叠层 Esc 归属:确认层关闭、编辑层与焦点陷阱完好', async ({ page }) => {
     // 凭据三态切换确认层叠于编辑模态之上:Esc 只归栈顶确认层——#confirm-modal 关闭而
     // #edit-overlay 仍可见,焦点留在编辑模态内未逃逸
-    await loginAndSudo(page);
+    await loginAndSudo(page, creds);
     await page.locator('#ep-add').click();
     // 凭据块按字段收窄(bearer/apiKey 两块同占位符,strict mode 需消歧)
     const credBlock = page.locator('#edit-form .cred-block', { hasText: 'inboundBearer' });
@@ -219,7 +225,7 @@ test('深色模式遮罩对比度', async ({ page }) => {
 });
 
 test('编辑模态脏关闭确认:Esc/遮罩需确认,应用直关', async ({ page }) => {
-    await loginAndSudo(page);
+    await loginAndSudo(page, creds);
     await page.locator('#ep-add').click();
     await page.locator('#edit-form input[placeholder="/api/v1"]').fill('/dirty/e2e');
     await page.keyboard.press('Escape');
@@ -232,7 +238,7 @@ test('编辑模态脏关闭确认:Esc/遮罩需确认,应用直关', async ({ pa
 });
 
 test('beforeunload 双条件:模态有输入拦、干净态不拦', async ({ page }) => {
-    await loginAndSudo(page);
+    await loginAndSudo(page, creds);
     await page.locator('#ep-add').click();
     await page.locator('#edit-form input[placeholder="/api/v1"]').fill('/dirty/e2e');
     let fired = false;
@@ -249,7 +255,7 @@ test('beforeunload 双条件:模态有输入拦、干净态不拦', async ({ pag
 });
 
 test('模态按钮叫「应用」且注记未落盘;保存后出成功反馈', async ({ page }) => {
-    await loginAndSudo(page);
+    await loginAndSudo(page, creds);
     await page.locator('#ep-add').click();
     await expect(page.locator('#edit-form button[type=submit]')).toHaveText('应用');
     await expect(page.locator('.edit-card .ctrl-note')).toContainText('需点工具栏「保存」');

@@ -270,7 +270,8 @@ input[type="checkbox"], input[type="radio"] {
 <div class="container">
     <header>
         <h1>Impersonator 配置查看</h1>
-        <span id="sudo-badge" class="badge badge-accent">只读</span>
+        <!-- 初始占位省略号防首载闪「只读」：首次 renderBadge（config 落地或 401 登录页）即覆写 -->
+        <span id="sudo-badge" class="badge badge-accent">…</span>
     </header>
 
     <p id="global-error" class="error-line hidden"></p>
@@ -1019,16 +1020,18 @@ input[type="checkbox"], input[type="radio"] {
         return state.sudoEnabled && state.sudoActive && state.sudoExpiresAtMs > Date.now();
     }
 
+    // 徽标三态 = 页面可编辑性的真象：sudo 与 ENDPOINTS_FILE 有一缺失即只读
+    //（写接口同样按此两能力守卫）；两者齐备但未提权 → 可编辑·未提权；提权会话存活 → 已提权
     function renderBadge() {
-        if (!state.sudoEnabled) {
-            setText(sudoBadge, 'sudo 未启用');
-            setClass(sudoBadge, 'badge');
+        if (!state.sudoEnabled || !state.endpointsFileAvailable) {
+            setText(sudoBadge, '只读');
+            setClass(sudoBadge, 'badge badge-accent');
         } else if (sudoLive()) {
             setText(sudoBadge, '已提权·剩余 ' + fmtMMSS(state.sudoExpiresAtMs - Date.now()));
             setClass(sudoBadge, 'badge badge-ok');
         } else {
-            setText(sudoBadge, '只读');
-            setClass(sudoBadge, 'badge badge-accent');
+            setText(sudoBadge, '可编辑·未提权');
+            setClass(sudoBadge, 'badge badge-warn');
         }
     }
 
@@ -2254,7 +2257,7 @@ input[type="checkbox"], input[type="radio"] {
             stopLogPoller(); // 回到登录页即停日志轮询，避免 401 空转
             stopCapPoller(); // 请求流轮询同理停表
             closeEditor();
-            // 清掉提权/抓包残影：登录页徽标回到固定“只读”，倒计时同步停止展示
+            // 清掉提权/抓包残影：徽标按能力真象回落（无提权会话即只读或可编辑·未提权），倒计时停止展示
             state.sudoActive = false;
             state.captureEnabled = false;
             renderBadge();
@@ -2321,6 +2324,9 @@ input[type="checkbox"], input[type="radio"] {
             } else if (res.status === 401) {
                 loginError.textContent = '口令错误';
                 show(loginError);
+            } else if (res.status === 429) {
+                // verifyPasswordGate IP 锁定：与 sudo 提权 429 分支同文案形态
+                setError(loginError, '尝试过多，' + (res.data && res.data.retryAfter ? res.data.retryAfter : '?') + 's 后重试');
             } else {
                 setError(loginError, '登录失败（HTTP ' + res.status + '）', res.data);
             }

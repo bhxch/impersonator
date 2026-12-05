@@ -15,6 +15,7 @@ const path = require('path');
 const creds = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '.e2e-credentials.json'), 'utf8'));
 const PROXY = `http://127.0.0.1:${creds.listenPort}`;
 const MOCK = `http://127.0.0.1:${creds.mockPort}`;
+const { loginAndSudo } = require('../helpers/ui');
 
 let api; // node 侧 request context(打代理与 mock 管理端点)
 
@@ -22,20 +23,10 @@ test.beforeAll(async () => {
     api = await request.newContext();
 });
 
-async function loginAndSudo(page) {
-    await page.goto('/_admin');
-    await page.locator('#password-input').fill(creds.adminPassword);
-    await page.locator('#login-btn').click();
-    await expect(page.locator('#sudo-badge')).toContainText('只读');
-    await page.locator('#sudo-password').fill(creds.sudoPassword);
-    await page.locator('#sudo-submit').click();
-    await expect(page.locator('#sudo-badge')).toContainText('已提权');
-}
-
 test.describe.configure({ mode: 'serial' });
 
 test('面板可见 /mock/peak 全天双窗绑定,状态段内', async ({ page }) => {
-    await loginAndSudo(page);
+    await loginAndSudo(page, creds);
     const row = page.locator('#peak-tbody tr', { hasText: '/mock/peak' });
     await expect(row).toBeVisible();
     await expect(row).toContainText('endpoint');     // level 徽标
@@ -69,7 +60,7 @@ test('赦免一次 → 状态「已赦免至」→ 同一 POST 200 且命中 moc
     boundary.setUTCMinutes(0, 0, 0);
     boundary.setUTCHours(d.getUTCHours() < 12 ? 12 : 24);
     if (boundary.getTime() - nowMs < 5000) test.skip(true, '边界竞态窗口，跳过本用例');
-    await loginAndSudo(page);
+    await loginAndSudo(page, creds);
     const row = page.locator('#peak-tbody tr', { hasText: '/mock/peak' });
     await row.locator('button', { hasText: '赦免一次' }).click();
     // peakPost 成功后 loadConfig 刷新,状态翻「已赦免至 <时刻>」(once = 当前窗次结束,全天双窗下为下一 12:00/00:00 边界)
@@ -83,7 +74,7 @@ test('赦免一次 → 状态「已赦免至」→ 同一 POST 200 且命中 moc
 });
 
 test('撤销 → 状态回「段内」→ POST 复拦 429', async ({ page }) => {
-    await loginAndSudo(page);
+    await loginAndSudo(page, creds);
     const row = page.locator('#peak-tbody tr', { hasText: '/mock/peak' });
     await row.locator('button', { hasText: '撤销' }).click();
     await expect(row.locator('.peak-status-text')).toContainText('段内');
@@ -110,7 +101,7 @@ test('端点编辑器给 /mock/v1 加 peak → 保存 → 面板出现新绑定(
     if (new Date(startMs).getUTCHours() >= 23) startMs = alignUp(Date.now() - 2 * 3600000);
     const start = wall(startMs);
     const end = wall(startMs + 3600000);
-    await loginAndSudo(page);
+    await loginAndSudo(page, creds);
     const card = page.locator('#endpoints-list .endpoint-card', { hasText: '/mock/v1' });
     await card.locator('button[title="编辑端点"]').click();
     const overlay = page.locator('#edit-overlay');
