@@ -57,10 +57,13 @@ function readEndpointsFile(file) {
 
 // env 层 BACKENDS 任一后端含自有 peak 属性 → true(供 ENDPOINTS_FILE 覆盖告警);
 // 解析失败 → false:坏 BACKENDS 稍后由 buildConfig 拒掉,告警助手不越权报错。
+// 数组形态 → false:数组不是合法后端表,其元素上的 peak 属性不构成"env 后端写了 peak",
+// 先发"peak 不再生效"告警只会误导排查(该形态的处置归属 buildConfig 各段校验)。
 // 只看后端级:端点/映射级 peak 不受 ENDPOINTS_FILE 模式影响(config.js 两模式均解析)。
 function envBackendsHavePeak(mergedEnv) {
     try {
         const backends = JSON.parse(mergedEnv.BACKENDS);
+        if (Array.isArray(backends)) return false; // T3-4:数组防护
         return Object.values(backends).some(b => b && typeof b === 'object' && Object.hasOwn(b, 'peak'));
     } catch (e) {
         return false;
@@ -380,14 +383,21 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             const backendPeaks = Object.fromEntries(
                 Object.entries(sanitized.backends).filter(([, b]) => b.peak != null).map(([id, b]) => [id, b.peak])
             );
+            const peakBindings = admin.buildPeakBindings(
+                cfg.backends, cfg.endpoints, cfg.peakBackendSource, cfg.peakOverriddenEnv,
+                k => peakExempts.get(k) || 0, endpointsFileAvailable,
+            );
+            // 惰性清理(spec §5.4)：绑定已随配置重载消失（peak 被删/改名）的赦免条目在此删除，
+            // 幽灵条目不再存活至重启——豁免表只服务现存绑定；until 模式预授的未绑定键同样被清。
+            const liveKeys = new Set(peakBindings.map(b => b.key));
+            for (const k of peakExempts.keys()) {
+                if (!liveKeys.has(k)) peakExempts.delete(k);
+            }
             return adminJson(res, 200, {
                 ...sanitized,
                 backendPeaks,
                 peak: {
-                    bindings: admin.buildPeakBindings(
-                        cfg.backends, cfg.endpoints, cfg.peakBackendSource, cfg.peakOverriddenEnv,
-                        k => peakExempts.get(k) || 0, endpointsFileAvailable,
-                    ),
+                    bindings: peakBindings,
                 },
                 rev: currentRev(),
                 admin: {
@@ -590,7 +600,9 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             }
             const prev = peakExempts.get(body.key) || 0;
             peakExempts.delete(body.key);
-            console.log(`[${new Date().toISOString()}] 高峰赦免审计: revoke level=${body.level} key=${body.key} mode=${body.mode || '-'} until=${prev ? new Date(prev).toISOString() : '-'}`);
+            // mode 仅回显枚举合法值（T5-1）：revoke 不校验 mode，任意类型原样进日志会成注入面
+            const modeEcho = (body.mode === 'once' || body.mode === 'until') ? body.mode : '-';
+            console.log(`[${new Date().toISOString()}] 高峰赦免审计: revoke level=${body.level} key=${body.key} mode=${modeEcho} until=${prev ? new Date(prev).toISOString() : '-'}`);
             return adminJson(res, 200, { ok: true });
         }
         // 抓包流：仅 admin 会话（元数据不含 headers/body，无需 sudo）；noteStreamPoll 维持
@@ -844,8 +856,11 @@ const server = http.createServer(async (req, res) => {
 
     // [C-1.5] 高峰闸门：仅放行 GET/HEAD/OPTIONS，其余方法过闸，mapping→endpoint→backend 细到粗评估，
     // 首个「在窗且未赦免」的层即 429 本地短路（与既有 4xx 短路同款：不组装抓包记录、无特判）。
-    // GET/HEAD/OPTIONS 永不拦；无 peak 配置时零候选，每请求仅一次方法判定 + 三次属性读
-    if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+    // GET/HEAD/OPTIONS 永不拦；peakHasAny=false（无任何生效 peak，被覆盖的 peakOverriddenEnv 不算）
+    // 时整个候选构造短路，非幂等请求零数组/闭包分配（T4-1）。
+    // 用 !== false 而非真值：重载瞬间在途请求持旧快照（无该字段，undefined）——按旧语义照常过闸，
+    // 判定不受影响（候选照常构造；无 peak 的旧快照候选为空同样无命中）。
+    if (cfg.peakHasAny !== false && req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
         const candidates = [];
         if (mapping && mapping._peak) candidates.push({ level: 'mapping', key: peak.bindingKey('mapping', endpoint.path, mapping.pattern), peak: mapping._peak });
         if (endpoint._peak) candidates.push({ level: 'endpoint', key: peak.bindingKey('endpoint', endpoint.path), peak: endpoint._peak });

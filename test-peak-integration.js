@@ -181,6 +181,7 @@ describe('ENDPOINTS_FILE 对象形态（实例 B：ENV_FILE + ENDPOINTS_FILE）'
         assert.deepEqual(disk.backendPeaks, {}, '落盘应含 backendPeaks 键（对象形态）');
 
         const cfg2 = await getConfig(cookie);
+        const diskBytes = fs.readFileSync(epJsonPath); // T3-3：PUT 前取文件字节，400 后断言字节级相等
         const ghost = await put(cookie, {
             rev: cfg2.rev,
             endpoints: eps,
@@ -188,8 +189,7 @@ describe('ENDPOINTS_FILE 对象形态（实例 B：ENV_FILE + ENDPOINTS_FILE）'
         });
         assert.equal(ghost.status, 400, 'backendPeaks 引用未知后端应 400');
         assert.match((await ghost.json()).error, /未定义的后端/);
-        const diskAfter = JSON.parse(fs.readFileSync(epJsonPath, 'utf8'));
-        assert.deepEqual(diskAfter.backendPeaks, {}, '校验失败不得写盘');
+        assert.ok(diskBytes.equals(fs.readFileSync(epJsonPath)), '校验失败不得写盘（整文件字节级不变）');
     });
 });
 
@@ -228,11 +228,13 @@ describe('高峰闸门（实例 A）', () => {
                     up: { target: echoUrl },
                     gated: { target: echoUrl, peak: { tz: 'UTC', windows: [{ start, end }] } },
                 }),
-                // 端点匹配是 startsWith 前缀语义（先到先得）：/pkm、/pkb 必须排在 /pk 之前，
+                // 端点匹配是 startsWith 前缀语义（先到先得）：/pkm、/pkb、/pkall 必须排在 /pk 之前，
                 // 否则被 /pk 遮蔽（请求全落 endpoint peak 层，mapping/backend 层用例失效）
                 ENDPOINTS: JSON.stringify([
                     { path: '/pkm', default_backend: 'up', mappings: [{ pattern: '^opus$', target_backend: 'up', peak: { tz: 'UTC', windows: [{ start, end }] } }] },
                     { path: '/pkb', default_backend: 'gated' },
+                    // T4-3：全天双窗（直窗 + 跨午夜窗）恒有段内，POST 恒 429——确定性覆盖 wrap-active 分支
+                    { path: '/pkall', default_backend: 'up', peak: { tz: 'UTC', windows: [{ start: '00:00', end: '12:00' }, { start: '12:00', end: '00:00' }] } },
                     { path: '/pk', default_backend: 'up', peak: { tz: 'UTC', windows: [{ start, end }] } },
                     { path: '/plain', default_backend: 'up' },
                 ]),
@@ -274,6 +276,41 @@ describe('高峰闸门（实例 A）', () => {
         const r = await fetch(`${base}/pk/v1/models`);
         assert.notEqual(r.status, 429);
         await waitFor(() => assert.ok(upstreamRecords.length > before), 5000, '上游记录');
+    });
+
+    it('T4-2: HEAD 与 OPTIONS 永不拦（上游按 method 收到请求）', async () => {
+        const before = upstreamRecords.length;
+        const rHead = await fetch(`${base}/pk/v1/models`, { method: 'HEAD' });
+        assert.notEqual(rHead.status, 429);
+        const rOpts = await fetch(`${base}/pk/c`, { method: 'OPTIONS' });
+        assert.notEqual(rOpts.status, 429);
+        await waitFor(() => assert.ok(
+            upstreamRecords.slice(before).some(r => r.method === 'HEAD' && r.path === '/pk/v1/models')
+            && upstreamRecords.slice(before).some(r => r.method === 'OPTIONS' && r.path === '/pk/c'),
+            'HEAD/OPTIONS 请求应按原 method 转发上游',
+        ), 5000, 'HEAD/OPTIONS 上游记录');
+    });
+
+    it('T4-3: 全天双窗（含跨午夜窗）恒段内：POST 恒 429', async () => {
+        const r = await fetch(`${base}/pkall/c`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        assert.equal(r.status, 429, '双窗覆盖全天 24h，任意时刻 POST 应 429');
+        assert.equal((await r.json()).error, 'Rate limited: peak hours');
+    });
+
+    it('T5-3: GET config endpoint 绑定条目 source=env（实例 A 无 ENDPOINTS_FILE）', async () => {
+        const lr = await fetch(`${base}/_admin/api/login`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: PASSWORD }),
+        });
+        assert.equal(lr.status, 200, 'login 应成功');
+        const adminCookie = lr.headers.get('set-cookie').split(';')[0];
+        const r = await fetch(`${base}/_admin/api/config`, { headers: { Cookie: adminCookie } });
+        assert.equal(r.status, 200);
+        const cfg = await r.json();
+        const epEntry = (cfg.peak && cfg.peak.bindings || []).find(b => b.level === 'endpoint' && b.key === 'e:/pk');
+        assert.ok(epEntry, '应含 endpoint /pk 条目');
+        assert.equal(epEntry.effective, true);
+        assert.equal(epEntry.source, 'env', '无 ENDPOINTS_FILE 时端点 peak 来源标 env');
     });
 
     it('mapping peak：命中 pattern 拦、未命中放行', async () => {
@@ -358,7 +395,8 @@ describe('赦免与状态（实例 C）', () => {
     let cookies = null; // { admin, sudo }
 
     function writeEnvFile(file, p) {
-        // 敏感键全配 ENV_FILE 唯一第一文件；BACKENDS 含 ov（env peak，将被文件的空 backendPeaks 顶替）
+        // 敏感键全配 ENV_FILE 唯一第一文件；BACKENDS 含 ov（env peak，将被文件的 backendPeaks 顶替）
+        // 与 bffile（env 无 peak，由文件的 backendPeaks.bffile 赋峰——T5-2 文件后端峰生效路径）
         fs.writeFileSync(file, [
             'LISTEN_HOST=127.0.0.1',
             `LISTEN_PORT=${p}`,
@@ -367,6 +405,7 @@ describe('赦免与状态（实例 C）', () => {
             `BACKENDS=${JSON.stringify({
                 up: { target: `http://127.0.0.1:${echoPort}` },
                 ov: { target: `http://127.0.0.1:${echoPort}`, peak: winPeak },
+                bffile: { target: `http://127.0.0.1:${echoPort}` },
             })}`,
             `ENDPOINTS_FILE=${epJsonPath}`,
         ].join('\n'));
@@ -430,13 +469,15 @@ describe('赦免与状态（实例 C）', () => {
 
     before(async () => {
         // 初始 endpoints.json 为对象形态 {endpoints, backendPeaks}（Task 3 升级形态）：
-        // /pe 端点带 peak（endpoint 层拦截用例），/pov 指向 ov（env peak 被空 backendPeaks 顶替 → 放行）
+        // /pe 端点带 peak（endpoint 层拦截用例），/pov 指向 ov（env peak 被文件 backendPeaks 顶替 → 放行），
+        // /pbf 指向 bffile（文件 backendPeaks.bffile 赋峰 → backend 层拦，T5-2）
         fs.writeFileSync(epJsonPath, JSON.stringify({
             endpoints: [
                 { path: '/pe', default_backend: 'up', peak: winPeak },
                 { path: '/pov', default_backend: 'ov' },
+                { path: '/pbf', default_backend: 'bffile' },
             ],
-            backendPeaks: {},
+            backendPeaks: { bffile: winPeak },
         }));
         const p = await findFreePort(25099);
         base = `http://127.0.0.1:${p}`;
@@ -564,5 +605,52 @@ describe('赦免与状态（实例 C）', () => {
         } finally {
             await killTree(d);
         }
+    });
+
+    it('T5-2: file backendPeaks 生效——backend 层拦 + b:bffile 条目 effective/source=file', async () => {
+        const before = upstreamRecords.length;
+        const r = await fetch(`${base}/pbf/c`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"model":"m"}' });
+        assert.equal(r.status, 429, 'backend 层（文件 peak）应拦 /pbf POST');
+        const cfgR = await fetch(`${base}/_admin/api/config`, { headers: { Cookie: `${cookies.admin}; ${cookies.sudo}` } });
+        assert.equal(cfgR.status, 200);
+        const cfg = await cfgR.json();
+        const bEntry = (cfg.peak && cfg.peak.bindings || []).find(b => b.level === 'backend' && b.key === 'b:bffile');
+        assert.ok(bEntry, '应含 backend bffile 条目');
+        assert.equal(bEntry.effective, true, '文件 backendPeaks 赋峰应生效');
+        assert.equal(bEntry.source, 'file', '来源应标 file');
+        assert.equal(bEntry.tz, 'UTC');
+        assert.notEqual(r.status, 200);
+        await new Promise(res => setTimeout(res, 300));
+        assert.equal(upstreamRecords.length, before, '不得转发上游');
+    });
+
+    it('S9/§5.4: 豁免惰性清理——绑定消失后 GET config 清幽灵条目，还原后复拦（判别断言）', async () => {
+        // 赦免 until（长时点，保证穿越整个用例仍"有效"）
+        const ex = await exemptReq({ level: 'endpoint', key: 'e:/pe', mode: 'until', until: Date.now() + 3600e3 });
+        assert.equal(ex.status, 200);
+        assert.notEqual((await postPe()).status, 429, '赦免生效应放行');
+        // 改写文件去掉 /pe 的 peak → SIGHUP → GET config（触发惰性清理）
+        const original = fs.readFileSync(epJsonPath, 'utf8');
+        const stripped = JSON.parse(original);
+        delete stripped.endpoints.find(e => e.path === '/pe').peak;
+        fs.writeFileSync(epJsonPath, JSON.stringify(stripped));
+        child.kill('SIGHUP');
+        await new Promise(r => setTimeout(r, 1000));
+        const cfgR = await fetch(`${base}/_admin/api/config`, { headers: { Cookie: `${cookies.admin}; ${cookies.sudo}` } });
+        assert.equal(cfgR.status, 200);
+        // 还原文件 → SIGHUP → POST /pe 须复拦 429：若无清理，残留豁免会放行（判别断言）
+        fs.writeFileSync(epJsonPath, original);
+        child.kill('SIGHUP');
+        await new Promise(r => setTimeout(r, 1000));
+        assert.equal((await postPe()).status, 429, '幽灵豁免应被惰性清理，还原后复拦');
+    });
+
+    it('S10/T5-1: revoke 传非法 mode（对象）仍 200 幂等（审计回显清洗）', async () => {
+        const evilMode = { evil: 1 };
+        const r1 = await revokeReq({ level: 'endpoint', key: 'e:/pe', mode: evilMode });
+        assert.equal(r1.status, 200, 'revoke 不校验 mode，非法值应仍 200');
+        assert.equal((await r1.json()).ok, true);
+        const r2 = await revokeReq({ level: 'endpoint', key: 'e:/pe', mode: evilMode });
+        assert.equal(r2.status, 200, '重复 revoke 幂等（无赦免键同样 200）');
     });
 });
