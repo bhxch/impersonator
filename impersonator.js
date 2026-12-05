@@ -9,12 +9,15 @@ const path = require('path');
 const converter = require('./converter');
 const admin = require('./admin');
 const logbuf = require('./logbuf');
+const store = require('./endpoints-store');
 
 // --- 1. 配置加载(快照) ---
 const configMod = require('./config');
 const ADMIN_COOKIE = 'admin_session';
 const SUDO_COOKIE = 'admin_sudo';
 const MAX_BODY_SIZE = 100 * 1024 * 1024; // 100MB:全量缓冲+JSON.parse 内存峰值同步升高,属有意取舍
+// 乐观锁失败文案(与 endpoints-store.saveChain 抛出的 409 对象共用语义;快速路径直接回这个)
+const REV_STALE_ERROR = '配置已被其他保存更新，请刷新后重试';
 
 // 配置代数(rev):启动秒级时间戳 + 成功重载计数;reload 失败保旧配置时代数不变,
 // 管理接口以 currentRev() 做乐观并发校验(陈旧 rev 的写入会被拒绝)
@@ -324,6 +327,85 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                 // Task 11 接线后由 capture 状态机驱动
                 capture: { available: !!cfg.capture.dir, enabled: false, expiresAt: 0 },
             });
+        }
+        // PUT /_admin/api/endpoints:端点保存全链(spec §5.3,顺序固定)
+        // 401 → 403 sudo(无/过期/未启用文案区分) → 403 ENDPOINTS_FILE 未配 → 409 快速路径
+        // → saveChain 串行段[rev 重查 → env 读取 → merge → dupPath → reshape → buildConfig
+        //   校验副本 → 0600 原子写 → reload → 审计日志]
+        if (pathname === '/_admin/api/endpoints' && req.method === 'PUT') {
+            // 鉴权链第二环:sudo。open 模式(无 ADMIN_PASSWORD)下写接口也被 sudo 口令挡住
+            if (!cfg.admin.sudoPassword) return adminJson(res, 403, { error: 'sudo 模式未启用' });
+            const sudoToken = parseCookies(req)[SUDO_COOKIE];
+            if (!sudoToken) return adminJson(res, 403, { error: '需要 sudo 提权，请先完成提权再保存' });
+            if (!admin.verifySudo(sudoToken, cfg.admin.sudoPassword)) {
+                return adminJson(res, 403, { error: 'sudo 会话已过期或无效，请重新提权' });
+            }
+            // ENDPOINTS_FILE 未配置:直接 403,绝不自动选路径写盘
+            if (!endpointsFileAvailable) return adminJson(res, 403, { error: '需先在 env 配置 ENDPOINTS_FILE' });
+
+            const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+            // 乐观锁快速路径:rev 缺失或不符不入串行段直接 409(串行段内 revCheck 还会二次重查)
+            if (typeof body.rev !== 'string' || body.rev !== currentRev()) {
+                return adminJson(res, 409, { error: REV_STALE_ERROR, rev: currentRev() });
+            }
+            if (!Array.isArray(body.endpoints)) return adminJson(res, 400, { error: 'endpoints 必须为数组' });
+
+            let warnings;
+            try {
+                warnings = await store.saveChain(async () => {
+                    // env 层读取失败 → 500 拒绝不写盘:此状态下随后的 reload 亦必中止,
+                    // 提前拒绝避免"文件已写盘但配置未生效"的磁盘/内存不一致
+                    const { parsed, failures } = readEnvFiles();
+                    if (failures.length && parsed.length) {
+                        console.error(`[${new Date().toISOString()}] 保存拒绝(env 文件读取失败): ${failures.join('; ')}`);
+                        throw { code: 500, error: 'env 配置文件读取失败，已拒绝保存（避免写盘后 reload 中止）' };
+                    }
+                    if (!parsed.length && process.env.ENV_FILE) {
+                        throw { code: 500, error: 'ENV_FILE 均不可读，已拒绝保存（避免写盘后 reload 中止）' };
+                    }
+                    let mergedEnv;
+                    try {
+                        mergedEnv = configMod.mergeEnvFirstWins(process.env, parsed.map(p => p.env));
+                    } catch (e) {
+                        throw { code: 500, error: `env 配置合并失败，已拒绝保存：${e.message}` };
+                    }
+                    const epFilePath = mergedEnv.ENDPOINTS_FILE; // 与 applyEndpointsFile 同源
+                    if (!epFilePath) throw { code: 403, error: '需先在 env 配置 ENDPOINTS_FILE' };
+
+                    // 校验链顺序:merge → dupPath → reshape → buildConfig
+                    const mergedCred = store.mergeCredentials(body.endpoints, cfg.endpoints);
+                    if (mergedCred.error) throw { code: 400, error: mergedCred.error };
+                    const dup = store.validateNoDupPath(mergedCred.arr);
+                    if (dup.error) throw { code: 400, error: dup.error };
+                    mergedEnv.ENDPOINTS = JSON.stringify(store.reshapeWhitelist(mergedCred.arr));
+
+                    // buildConfig 会改写入参(预编译 regex、填默认值):校验跑在现场 JSON.parse 出的
+                    // 副本上,写盘保持 mergedEnv.ENDPOINTS 原文,不受变异污染
+                    try {
+                        configMod.buildConfig({ ...mergedEnv });
+                    } catch (e) {
+                        throw { code: 400, error: e.message };
+                    }
+
+                    store.atomicWrite0600(epFilePath, mergedEnv.ENDPOINTS);
+                    const revBefore = currentRev();
+                    reloadConfig(); // 内部失败保旧配置并 console.error
+                    if (currentRev() === revBefore) {
+                        throw { code: 500, error: '配置已写入但 reload 失败，旧配置仍在生效', warnings: dup.warnings };
+                    }
+                    console.log(`[${new Date().toISOString()}] 配置已通过管理页面更新（sudo 会话）`);
+                    return dup.warnings;
+                }, () => currentRev() === body.rev);
+            } catch (e) {
+                if (e && typeof e.code === 'number' && typeof e.error === 'string') {
+                    const payload = { error: e.error };
+                    if (e.code === 409) payload.rev = currentRev();
+                    if (e.warnings) payload.warnings = e.warnings;
+                    return adminJson(res, e.code, payload);
+                }
+                throw e; // Payload too large / SyntaxError 等交外层 catch
+            }
+            return adminJson(res, 200, warnings.length ? { ok: true, warnings } : { ok: true });
         }
         if (pathname === '/_admin/api/logs' && req.method === 'GET') {
             const since = parseInt(new URL(req.url, 'http://localhost').searchParams.get('since'), 10) || 0;

@@ -11,6 +11,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
+const adminMod = require('./admin');
 
 const PASSWORD = 'integ-pass-123';
 const SUDO_PASS = 'integ-sudo-pass-456';
@@ -43,6 +44,7 @@ const echoServer = http.createServer((req, res) => {
 
 let child = null;
 let baseUrl = '';
+let echoPort = 0; // 文件级:PUT 保存全链 describe 的 spawn 也要把 backend 指向 echo 上游
 
 // 从 18099 起探测空闲端口，占用则递增，避免与残留服务冲突
 function findFreePort(start) {
@@ -98,7 +100,7 @@ async function waitForUpstreamRecord(prevCount) {
 
 before(async () => {
     await new Promise(resolve => echoServer.listen(0, '127.0.0.1', resolve));
-    const echoPort = echoServer.address().port;
+    echoPort = echoServer.address().port;
 
     const port = await findFreePort(18099);
     baseUrl = `http://127.0.0.1:${port}`;
@@ -640,49 +642,336 @@ describe('sudo 提权与日志 API', () => {
     });
 });
 
-// ---------- endpointsFileAvailable 来源（ENDPOINTS_FILE 属敏感 key,合法部署含"仅 ENV_FILE 第一文件"） ----------
-describe('endpointsFileAvailable 来源', () => {
-    it('ENDPOINTS_FILE 仅配置在 ENV_FILE 第一文件（进程 env 不含）→ config 报 true', async () => {
-        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'imp-epfile-admin-'));
-        const epJsonPath = path.join(tmp, 'ep.json');
-        const envFilePath = path.join(tmp, 'base.env');
-        // 文件端点引用的 backend 经进程 env 注入;target 不会被请求,仅过引用完整性校验
-        fs.writeFileSync(epJsonPath, JSON.stringify([{ path: '/file-ep', default_backend: 'up', protocol: 'openai' }]));
+// ---------- PUT /_admin/api/endpoints 保存全链（ENDPOINTS_FILE 属敏感 key,合法部署含"仅 ENV_FILE 第一文件"） ----------
+describe('PUT /_admin/api/endpoints 保存全链', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'imp-put-ep-'));
+    const epJsonPath = path.join(tmp, 'ep.json');
+    const envFilePath = path.join(tmp, 'base.env');
+    const envExtraPath = path.join(tmp, 'extra.env'); // 空、第二 env 文件：供"部分读取失败"chmod 场景
+    const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+    const FILE_BEARER = 'file-bearer-secret-4321';
+
+    let epChild = null;
+    let epUrl = '';
+
+    async function epLogin() {
+        const lr = await fetch(`${epUrl}/_admin/api/login`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: PASSWORD }),
+        });
+        assert.equal(lr.status, 200, 'login 应成功');
+        const sr = await fetch(`${epUrl}/_admin/api/sudo`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: SUDO_PASS }),
+        });
+        assert.equal(sr.status, 200, 'sudo 提权应成功');
+        return { admin: cookieOf(lr), sudo: cookieOf(sr) };
+    }
+
+    async function epConfig(cookie) {
+        const r = await fetch(`${epUrl}/_admin/api/config`, { headers: { Cookie: `${cookie.admin}; ${cookie.sudo}` } });
+        assert.equal(r.status, 200, 'config 应 200');
+        return r.json();
+    }
+
+    function epPut(cookie, body) {
+        return fetch(`${epUrl}/_admin/api/endpoints`, {
+            method: 'PUT',
+            headers: { Cookie: `${cookie.admin}; ${cookie.sudo}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+        });
+    }
+
+    before(async () => {
+        // 文件端点带 inboundBearer:供 matchPath 凭据保留场景
+        fs.writeFileSync(epJsonPath, JSON.stringify([
+            { path: '/file-ep', default_backend: 'up', protocol: 'openai', inboundBearer: FILE_BEARER },
+        ]));
         fs.writeFileSync(envFilePath, `ENDPOINTS_FILE=${epJsonPath}\n`);
+        fs.writeFileSync(envExtraPath, '');
+
         const port = await findFreePort(18599);
-        const url = `http://127.0.0.1:${port}`;
-        const c = spawn('bun', ['impersonator.js'], {
+        epUrl = `http://127.0.0.1:${port}`;
+        epChild = spawn('bun', ['impersonator.js'], {
             // ENDPOINTS_FILE 显式置空防继承外部值;文件层定义经 mergeEnvFirstWins 优先于 baseEnv 兜底
             env: {
                 ...process.env, LISTEN_HOST: '127.0.0.1', LISTEN_PORT: String(port),
-                ENV_FILE: envFilePath, ENDPOINTS_FILE: '',
-                ADMIN_PASSWORD: PASSWORD,
-                BACKENDS: JSON.stringify({ up: { target: 'http://127.0.0.1:9', protocol: 'openai' } }),
+                ENV_FILE: `${envFilePath}:${envExtraPath}`, ENDPOINTS_FILE: '',
+                ADMIN_PASSWORD: PASSWORD, SUDO_PASSWORD: SUDO_PASS,
+                BACKENDS: JSON.stringify({ up: { target: `http://127.0.0.1:${echoPort}`, protocol: 'openai', apiKey: BACKEND_API_KEY } }),
                 ENDPOINTS: JSON.stringify([]),
             },
             cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
         });
-        c.stdout.resume();
-        c.stderr.resume();
+        epChild.stdout.resume();
+        epChild.stderr.resume();
+        await waitFor(async () => {
+            const r = await fetch(`${epUrl}/_admin`);
+            if (r.status !== 200) throw new Error(`status ${r.status}`);
+        }, 15000, 'PUT 保存全链实例启动');
+    });
+
+    after(async () => {
+        if (epChild) {
+            epChild.kill('SIGTERM');
+            await new Promise(resolve => {
+                if (epChild.exitCode !== null) return resolve();
+                epChild.once('exit', resolve);
+                setTimeout(() => { try { epChild.kill('SIGKILL'); } catch {} resolve(); }, 2000);
+            });
+        }
+        fs.rmSync(tmp, { recursive: true, force: true });
+    });
+
+    it('前置:ENDPOINTS_FILE 仅配置在 ENV_FILE 第一文件（进程 env 不含）→ config 报 true', async () => {
+        const cookie = await epLogin();
+        const cfg = await epConfig(cookie);
+        assert.equal(cfg.admin.endpointsFileAvailable, true, '第一文件配置的 ENDPOINTS_FILE 应判定可用（mergedEnv 来源）');
+        assert.ok(cfg.endpoints.some(ep => ep.path === '/file-ep'), '文件端点应已生效（侧面确认启动走的是文件层）');
+    });
+
+    it('PUT 成功: 写盘 0600 + reload 生效 + rev 自增 + matchPath 凭据保留', async () => {
+        const cookie = await epLogin();
+        const before = await epConfig(cookie);
+        assert.ok(before.endpoints[0].inboundBearer, '现端点应已配置凭据（掩码形态）');
+
+        // 改 path + 带 matchPath 定位现端点;inboundBearer 缺席 = 保持;杂字段应被白名单剥离
+        const renamed = [{ matchPath: '/file-ep', path: '/file-ep2', default_backend: 'up', protocol: 'openai', bogusField: 'x' }];
+        const r = await epPut(cookie, { rev: before.rev, endpoints: renamed });
+        assert.equal(r.status, 200, '合法提交应 200');
+        const out = await r.json();
+        assert.equal(out.ok, true);
+        assert.equal(out.warnings, undefined, '无前缀重叠时响应不应带 warnings');
+
+        const after = await epConfig(cookie);
+        assert.notEqual(after.rev, before.rev, '成功保存应推进 rev');
+        assert.equal(Number(after.rev.split('-')[1]), Number(before.rev.split('-')[1]) + 1, 'reload 计数应自增 1');
+        assert.ok(after.endpoints.some(ep => ep.path === '/file-ep2'), '改名端点应生效');
+        assert.ok(after.endpoints.find(ep => ep.path === '/file-ep2').inboundBearer, 'matchPath 定位的凭据应保留');
+
+        const onDisk = fs.readFileSync(epJsonPath, 'utf8');
+        assert.equal(fs.statSync(epJsonPath).mode & 0o777, 0o600, 'endpoints.json 应以 0600 落盘');
+        const diskArr = JSON.parse(onDisk);
+        assert.deepEqual(diskArr.map(e => e.path), ['/file-ep2']);
+        assert.equal(diskArr[0].inboundBearer, FILE_BEARER, '文件内凭据应为继承后的明文值');
+        assert.equal('matchPath' in diskArr[0], false, 'matchPath 传输期字段不得沉淀进文件');
+        assert.equal('bogusField' in diskArr[0], false, '白名单外字段不得沉淀进文件');
+
+        // reload 生效的端到端证明:新 path + 继承凭据可走完整代理链
+        const prev = upstreamRecords.length;
+        const pr = await fetch(`${epUrl}/file-ep2/v1/chat/completions`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${FILE_BEARER}` },
+            body: JSON.stringify({ model: 'm', messages: [] }),
+        });
+        assert.notEqual(pr.status, 401, '继承的凭据应可用');
+        assert.notEqual(pr.status, 404, '新 path 应已生效');
+        await pr.text();
+        await waitForUpstreamRecord(prev);
+
+        // 审计日志:保存成功应打"配置已通过管理页面更新（sudo 会话）"
+        const logsR = await fetch(`${epUrl}/_admin/api/logs`, { headers: { Cookie: cookie.admin } });
+        const logsOut = await logsR.json();
+        assert.ok(
+            logsOut.entries.some(e => e.msg.includes('配置已通过管理页面更新（sudo 会话）')),
+            '保存成功应打审计日志',
+        );
+    });
+
+    it('PUT: 坏正则 400 + 文件未动 + 旧配置仍在', async () => {
+        const cookie = await epLogin();
+        const before = await epConfig(cookie);
+        const fileBefore = fs.readFileSync(epJsonPath, 'utf8');
+        const bad = [{ path: '/bad-re', default_backend: 'up', mappings: [{ pattern: '[', target_backend: 'up' }] }];
+        const r = await epPut(cookie, { rev: before.rev, endpoints: bad });
+        assert.equal(r.status, 400, '坏正则应 400');
+        const body = await r.json();
+        assert.match(body.error, /正则编译失败/, '错误应来自 buildConfig 的正则校验');
+
+        assert.equal(fs.readFileSync(epJsonPath, 'utf8'), fileBefore, '校验失败不得写盘');
+        const after = await epConfig(cookie);
+        assert.equal(after.rev, before.rev, '失败保存不得推进 rev');
+        assert.ok(after.endpoints.some(ep => ep.path === '/file-ep2'), '旧配置仍在');
+    });
+
+    it('PUT: path 完全重复 400 且不写盘', async () => {
+        const cookie = await epLogin();
+        const before = await epConfig(cookie);
+        const fileBefore = fs.readFileSync(epJsonPath, 'utf8');
+        const dup = [{ path: '/dup', default_backend: 'up' }, { path: '/dup', default_backend: 'up' }];
+        const r = await epPut(cookie, { rev: before.rev, endpoints: dup });
+        assert.equal(r.status, 400, '完全重复 path 应 400');
+        const body = await r.json();
+        assert.match(body.error, /完全重复/);
+        assert.equal(fs.readFileSync(epJsonPath, 'utf8'), fileBefore, '重复 path 不得写盘');
+        assert.equal((await epConfig(cookie)).rev, before.rev, 'rev 不应推进');
+    });
+
+    it('PUT: rev 不符 409（含 rev 缺失）/ 未提权 403 / sudo 过期 403 / 未配 ENDPOINTS_FILE 403', async () => {
+        const cookie = await epLogin();
+        const cfg = await epConfig(cookie);
+        const endpoints = [{ path: '/whatever', default_backend: 'up' }];
+
+        const r409 = await epPut(cookie, { rev: `${cfg.rev.split('-')[0]}-999`, endpoints });
+        assert.equal(r409.status, 409, 'rev 不符应 409');
+        const b409 = await r409.json();
+        assert.equal(b409.rev, cfg.rev, '409 应携带当前 rev 供前端刷新');
+        assert.match(b409.error, /刷新/);
+
+        const rMiss = await epPut(cookie, { endpoints });
+        assert.equal(rMiss.status, 409, 'rev 缺失应 409');
+
+        const rPlain = await fetch(`${epUrl}/_admin/api/endpoints`, {
+            method: 'PUT',
+            headers: { Cookie: cookie.admin, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ rev: cfg.rev, endpoints }),
+        });
+        assert.equal(rPlain.status, 403, '仅 admin 会话无 sudo → 403');
+        const bPlain = await rPlain.json();
+        assert.match(bPlain.error, /提权/);
+        assert.notEqual(bPlain.error, 'sudo 模式未启用');
+
+        // sudo 过期:测试端用已知口令自签过期 token(key 随口令确定性派生)
+        const expired = adminMod.issueSudo(SUDO_PASS, -10);
+        const rExp = await fetch(`${epUrl}/_admin/api/endpoints`, {
+            method: 'PUT',
+            headers: { Cookie: `${cookie.admin}; admin_sudo=${expired}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ rev: cfg.rev, endpoints }),
+        });
+        assert.equal(rExp.status, 403, '过期 sudo → 403');
+        const bExp = await rExp.json();
+        assert.match(bExp.error, /过期/);
+        assert.notEqual(bExp.error, bPlain.error, '无 cookie 与过期的文案应区分');
+
+        // 未配 ENDPOINTS_FILE:独立实例(主实例已配,无法表达该分支)
+        const port3 = await findFreePort(18649);
+        const miniUrl = `http://127.0.0.1:${port3}`;
+        const mini = spawn('bun', ['impersonator.js'], {
+            env: {
+                ...process.env, LISTEN_HOST: '127.0.0.1', LISTEN_PORT: String(port3),
+                ENV_FILE: '', ENDPOINTS_FILE: '',
+                ADMIN_PASSWORD: PASSWORD, SUDO_PASSWORD: SUDO_PASS,
+                BACKENDS: '{}', ENDPOINTS: '[]',
+            },
+            cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        mini.stdout.resume();
+        mini.stderr.resume();
         try {
             await waitFor(async () => {
-                const r = await fetch(`${url}/_admin`);
+                const r = await fetch(`${miniUrl}/_admin`);
                 if (r.status !== 200) throw new Error(`status ${r.status}`);
-            }, 15000, '第一文件层实例启动');
-            const lr = await fetch(`${url}/_admin/api/login`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+            }, 15000, '未配 ENDPOINTS_FILE 实例启动');
+            const mlr = await fetch(`${miniUrl}/_admin/api/login`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ password: PASSWORD }),
             });
-            assert.equal(lr.status, 200, 'login 应成功');
-            const cr = await fetch(`${url}/_admin/api/config`, { headers: { Cookie: cookieOf(lr) } });
-            assert.equal(cr.status, 200);
-            const cfg = await cr.json();
-            assert.equal(cfg.admin.endpointsFileAvailable, true, '第一文件配置的 ENDPOINTS_FILE 应判定可用（mergedEnv 来源）');
-            assert.ok(cfg.endpoints.some(ep => ep.path === '/file-ep'), '文件端点应已生效（侧面确认启动走的是文件层）');
+            assert.equal(mlr.status, 200);
+            const msr = await fetch(`${miniUrl}/_admin/api/sudo`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ password: SUDO_PASS }),
+            });
+            assert.equal(msr.status, 200);
+            const mcfg = await (await fetch(`${miniUrl}/_admin/api/config`, { headers: { Cookie: cookieOf(mlr) } })).json();
+            assert.equal(mcfg.admin.endpointsFileAvailable, false, '实例应未配 ENDPOINTS_FILE');
+            const rFile = await fetch(`${miniUrl}/_admin/api/endpoints`, {
+                method: 'PUT',
+                headers: { Cookie: `${cookieOf(mlr)}; ${cookieOf(msr)}`, 'Content-Type': 'application/json' },
+                body: JSON.stringify({ rev: mcfg.rev, endpoints: [] }),
+            });
+            assert.equal(rFile.status, 403, '未配 ENDPOINTS_FILE 应 403');
+            assert.equal((await rFile.json()).error, '需先在 env 配置 ENDPOINTS_FILE');
         } finally {
-            c.kill('SIGKILL');
-            fs.rmSync(tmp, { recursive: true, force: true });
+            mini.kill('SIGKILL');
+        }
+    });
+
+    it('PUT 并发: 同 rev 两提交, 先到生效后到 409', async () => {
+        const cookie = await epLogin();
+        const before = await epConfig(cookie);
+        const [ra, rb] = await Promise.all([
+            epPut(cookie, { rev: before.rev, endpoints: [{ path: '/conc-a', default_backend: 'up' }] }),
+            epPut(cookie, { rev: before.rev, endpoints: [{ path: '/conc-b', default_backend: 'up' }] }),
+        ]);
+        const statuses = [ra.status, rb.status].sort();
+        assert.deepEqual(statuses, [200, 409], '同 rev 并发应恰好一成一败');
+
+        const winner = ra.status === 200 ? '/conc-a' : '/conc-b';
+        const loser = ra.status === 200 ? '/conc-b' : '/conc-a';
+        const after = await epConfig(cookie);
+        assert.ok(after.endpoints.some(ep => ep.path === winner), '先到者应生效');
+        assert.ok(!after.endpoints.some(ep => ep.path === loser), '后到者不得落盘');
+        const b409 = await (ra.status === 409 ? ra : rb).json();
+        assert.equal(b409.rev, after.rev, '409 应携带最新 rev');
+    });
+
+    it('PUT: pattern 含引号与 # 的 mapping 保存后 reload 生效且请求正常', async () => {
+        const cookie = await epLogin();
+        const before = await epConfig(cookie);
+        const quoted = [
+            {
+                path: '/quoted-ep', default_backend: 'up', protocol: 'openai',
+                mappings: [{ pattern: '^"q"#.*$', target_backend: 'up', target_model: 'quoted-hit' }],
+            },
+            { path: '/quoted-ep/sub', default_backend: 'up', protocol: 'openai' }, // 前缀重叠 → warnings
+        ];
+        const r = await epPut(cookie, { rev: before.rev, endpoints: quoted });
+        assert.equal(r.status, 200);
+        const out = await r.json();
+        assert.equal(out.ok, true);
+        assert.ok(Array.isArray(out.warnings) && out.warnings.length >= 1, '前缀重叠应返回 warnings');
+        assert.match(out.warnings.join(' '), /前缀重叠/);
+
+        // resolve playground 命中(经 reload 后的新配置)
+        const rr = await fetch(`${epUrl}/_admin/api/resolve`, {
+            method: 'POST',
+            headers: { Cookie: cookie.admin, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ endpointPath: '/quoted-ep', model: '"q"#opus' }),
+        });
+        assert.equal(rr.status, 200);
+        const resolveOut = await rr.json();
+        assert.equal(resolveOut.matched, true, '引号+# pattern 应命中');
+        assert.equal(resolveOut.finalModel, 'quoted-hit');
+
+        // 代理转发路径同样命中
+        const prev = upstreamRecords.length;
+        const pr = await fetch(`${epUrl}/quoted-ep/v1/chat/completions`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model: '"q"#opus', messages: [] }),
+        });
+        assert.notEqual(pr.status, 404);
+        await pr.text();
+        const rec = await waitForUpstreamRecord(prev);
+        assert.equal(JSON.parse(rec.body).model, 'quoted-hit', 'pattern 含引号与 # 应在代理转发命中');
+    });
+
+    it('PUT: 现有 ep.json 预置坏 JSON 后保存仍自愈成功', async () => {
+        const cookie = await epLogin();
+        const before = await epConfig(cookie);
+        fs.writeFileSync(epJsonPath, '{bad');
+        const r = await epPut(cookie, { rev: before.rev, endpoints: [{ path: '/healed', default_backend: 'up' }] });
+        assert.equal(r.status, 200, '坏文件不应阻碍保存（候选完全来自提交数组,自愈）');
+        await r.text();
+        const after = await epConfig(cookie);
+        assert.ok(after.endpoints.some(ep => ep.path === '/healed'), 'reload 应读回新文件并生效');
+        const diskArr = JSON.parse(fs.readFileSync(epJsonPath, 'utf8'));
+        assert.deepEqual(diskArr.map(e => e.path), ['/healed'], '文件应被原子覆盖为合法 JSON');
+    });
+
+    it('PUT: env 文件读取失败 500 且不写盘', { skip: isRoot }, async () => {
+        const cookie = await epLogin();
+        const before = await epConfig(cookie);
+        const fileBefore = fs.readFileSync(epJsonPath, 'utf8');
+        fs.chmodSync(envExtraPath, 0o000); // 第二 env 文件不可读 → 部分失败
+        try {
+            const r = await epPut(cookie, { rev: before.rev, endpoints: [{ path: '/never', default_backend: 'up' }] });
+            assert.equal(r.status, 500, 'env 层读取失败应 500 拒绝保存');
+            const body = await r.json();
+            assert.match(body.error, /拒绝保存/);
+            assert.equal(fs.readFileSync(epJsonPath, 'utf8'), fileBefore, 'env 失败不得写盘');
+            assert.equal((await epConfig(cookie)).rev, before.rev, 'rev 不应推进');
+        } finally {
+            fs.chmodSync(envExtraPath, 0o644);
         }
     });
 });
