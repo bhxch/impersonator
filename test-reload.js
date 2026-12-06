@@ -112,9 +112,23 @@ describe('buildConfig', () => {
         assert.equal(b._port, 443); // URL 无显式端口时回退为数字(原样搬移的现行语义)
         assert.equal(b._basePath, '/v1');
         const ep = cfg.endpoints[0];
-        assert.equal(ep.protocol, 'openai');
+        assert.equal(ep.protocol, 'passthrough'); // 缺省 = 透传（legacy openai 归一后的新值）
         assert.ok(ep.mappings[0].regex instanceof RegExp);
         assert.ok(!('responseModel' in ep), '非法 responseModel 应被移除');
+    });
+
+    it('端点协议值归一:legacy anthropic/openai → 新值;未知 → passthrough', () => {
+        const cfg = config.buildConfig({
+            BACKENDS: JSON.stringify({ api: { target: 'https://api.example.com/v1/' } }),
+            ENDPOINTS: JSON.stringify([
+                { path: '/a', default_backend: 'api', protocol: 'anthropic' },
+                { path: '/b', default_backend: 'api', protocol: 'openai' },
+                { path: '/c', default_backend: 'api', protocol: 'weird' },
+                { path: '/d', default_backend: 'api', protocol: 'anthropic2openai' },
+            ]),
+        });
+        assert.deepEqual(cfg.endpoints.map(e => e.protocol),
+            ['anthropic2openai', 'passthrough', 'passthrough', 'anthropic2openai']);
     });
 
     it('/_admin 冲突警告包含端点 path', () => {

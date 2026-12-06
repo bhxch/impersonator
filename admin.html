@@ -856,7 +856,7 @@ try {
             card.appendChild(el('h3', 'endpoint-path mono', ep.path));
 
             var badges = el('div', 'badge-row');
-            badges.appendChild(badge('protocol: ' + (ep.protocol || 'openai'), 'badge-accent'));
+            badges.appendChild(badge('protocol: ' + (ep.protocol || 'passthrough'), 'badge-accent'));
             badges.appendChild(badge('responseModel: ' + (ep.responseModel || 'upstream')));
             if (ep.stripPathPrefix) badges.appendChild(badge('剥离前缀'));
             if (!isNull(ep.default_backend)) badges.appendChild(badge('default_backend: ' + ep.default_backend));
@@ -944,7 +944,7 @@ try {
             card.appendChild(head);
 
             var badges = el('div', 'badge-row');
-            badges.appendChild(badge('protocol: ' + (ep.protocol || 'openai'), 'badge-accent'));
+            badges.appendChild(badge('protocol: ' + (ep.protocol || 'passthrough'), 'badge-accent'));
             badges.appendChild(badge('responseModel: ' + (ep.responseModel || 'upstream')));
             if (ep.stripPathPrefix) badges.appendChild(badge('剥离前缀'));
             if (!isNull(ep.default_backend)) badges.appendChild(badge('default_backend: ' + ep.default_backend));
@@ -2255,7 +2255,18 @@ try {
         pathInput.setAttribute('aria-label', '端点 path');
         editForm.appendChild(formRow('path', pathInput));
 
-        var protoSel = buildSelect(['openai', 'anthropic'], isNew ? 'openai' : (src.protocol || 'openai'));
+        // 协议处理方式下拉（值语义自文档化）：passthrough=OpenAI 格式原样透传；
+        // anthropic2openai=入站 Anthropic 方言翻译为 OpenAI 发上游（legacy openai/anthropic
+        // 在 config 读取时已归一，此处只见新值）
+        var protoSel = document.createElement('select');
+        [['passthrough', 'passthrough（直通转发，OpenAI 格式原样）'],
+         ['anthropic2openai', 'anthropic2openai（收 Anthropic，翻译为 OpenAI）']].forEach(function (o) {
+            var opt = document.createElement('option');
+            opt.value = o[0];
+            opt.textContent = o[1];
+            protoSel.appendChild(opt);
+        });
+        protoSel.value = isNew ? 'passthrough' : (src.protocol || 'passthrough');
         editForm.appendChild(formRow('protocol', protoSel));
 
         var stripCb = document.createElement('input');

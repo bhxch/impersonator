@@ -189,7 +189,7 @@ function buildSanitizedConfig(BACKENDS, ENDPOINTS) {
         }])),
         endpoints: ENDPOINTS.map(ep => ({
             path: ep.path,
-            protocol: ep.protocol || 'openai',
+            protocol: ep.protocol || 'passthrough',
             stripPathPrefix: !!ep.stripPathPrefix,
             responseModel: ep.responseModel || 'upstream',
             maxRetryAfter: ep.maxRetryAfter ?? null,
@@ -296,7 +296,7 @@ function resolvePlayground(BACKENDS, ENDPOINTS, endpointPath, model, peakCtx) {
         }
     }
     return {
-        endpoint: { path: ep.path, protocol: ep.protocol || 'openai' },
+        endpoint: { path: ep.path, protocol: ep.protocol || 'passthrough' },
         model: model || '',
         matched: !!mapping,
         pattern: mapping ? mapping.pattern : null,
@@ -305,7 +305,7 @@ function resolvePlayground(BACKENDS, ENDPOINTS, endpointPath, model, peakCtx) {
         backendExists: !!backend,
         backendTarget: backend ? backend.target : null,
         finalModel: (mapping && mapping.target_model) ? mapping.target_model : (model || ''),
-        protocolConversion: !!(ep.protocol === 'anthropic' && backendProtocol === 'openai'),
+        protocolConversion: !!(ep.protocol === 'anthropic2openai' && backendProtocol === 'openai'),
         peak: peakVerdict,
     };
 }

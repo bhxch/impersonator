@@ -161,8 +161,17 @@ function buildConfig(env) {
     Object.keys(backends).forEach(id => {
         backends[id].protocol = backends[id].protocol || 'openai';
     });
+    // 端点协议值归一：legacy 'openai'/'anthropic' → 'passthrough'/'anthropic2openai'（读取兼容，
+    // 网页保存落盘即新值）；未知值按 passthrough 处理（与旧「非 anthropic 即透传」行为一致）。
+    // 新语义：passthrough = OpenAI 格式原样透传；anthropic2openai = 入站 Anthropic 翻译为 OpenAI
+    const PROTOCOL_ALIASES = {
+        openai: 'passthrough',
+        anthropic: 'anthropic2openai',
+        passthrough: 'passthrough',
+        'anthropic2openai': 'anthropic2openai',
+    };
     endpoints.forEach(ep => {
-        ep.protocol = ep.protocol || 'openai';
+        ep.protocol = PROTOCOL_ALIASES[ep.protocol] || 'passthrough';
         ep._peak = parsePeakConfig(ep.peak, `端点 [${ep.path}]`);
         if (ep.path === '/_admin' || ep.path.startsWith('/_admin/')) {
             console.warn(`[${new Date().toISOString()}] 端点 [${ep.path}] 与管理页面路径冲突,该端点将被管理分支遮蔽`);
