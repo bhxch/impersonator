@@ -266,26 +266,31 @@ describe('SIGHUP 热重载', () => {
             `ENDPOINTS='${JSON.stringify(PLAIN_AND_EXTRA)}'\n` +
             `HOLIDAY_CN_SOURCE=${dir}\n`);
 
+        // 两阶段断言全部窗口化:标记打在本阶段 SIGHUP 之前,各阶段基于「标记 → 累积后缀」
+        // 窗口断言,消除启动期(env 未配源)jsDelivr 缺省源拉取输出混入窗口。
         // 阶段一:换到 dirA(1 个休息日) → 变更标记 + 立即重拉就绪;次年缺失走 pending info(不告警)
+        const markA = stdoutText.length;
         writeEnvWithSource(dirA);
         hup();
         await waitFor(() => {
-            assert.ok(stdoutText.includes('节假日数据源变更'), '应记录数据源变更标记');
-            assert.ok(stdoutText.includes('节假日日历就绪: 1 个休息日'), 'dirA 应重建并立即重拉出 1 个休息日');
-            assert.ok(stdoutText.includes('未公布,按日历推断(周末放行/工作日照拦)'), '次年未公布应走 pending info 而非告警');
+            const added = stdoutText.slice(markA);
+            assert.ok(added.includes('节假日数据源变更'), '应记录数据源变更标记');
+            assert.ok(added.includes('节假日日历就绪: 1 个休息日'), 'dirA 应重建并立即重拉出 1 个休息日');
+            assert.ok(added.includes('未公布,按日历推断(周末放行/工作日照拦)'), '次年未公布应走 pending info 而非告警');
         }, 10000, 'dirA 换源重建就绪');
 
-        // 阶段二:换到 dirB(2 个休息日)。启动时(env 未配源)jsDelivr 拉取可能留下「拉取失败」
-        // warn(console.warn 走 stderr),「无拉取失败」断言只统计本阶段变更标记之后新增的 stdout 行
-        const mark = stdoutText.length;
+        // 阶段二:换到 dirB(2 个休息日)。「节假日日历拉取失败」warn 走 console.warn → stderr
+        // (原断言查 stdout 恒真),故「无拉取失败」以 stderr 窗口为准;stdout 同样窗口化
+        const markB = stdoutText.length;
+        const errMarkB = stderrText.length;
         writeEnvWithSource(dirB);
         hup();
         await waitFor(() => {
-            const added = stdoutText.slice(mark);
+            const added = stdoutText.slice(markB);
             assert.ok(added.includes('节假日数据源变更'), '应记录数据源变更标记');
             assert.ok(added.includes('节假日日历就绪: 2 个休息日'), 'dirB 应重建并立即重拉出 2 个休息日');
             assert.ok(added.includes('未公布,按日历推断(周末放行/工作日照拦)'), '次年未公布应走 pending info 而非告警');
-            assert.ok(!added.includes('节假日日历拉取失败'), '换源重拉不应产生拉取失败输出(pending 不计错)');
+            assert.ok(!stderrText.slice(errMarkB).includes('节假日日历拉取失败'), '换源重拉不应产生拉取失败告警(pending 不计错,告警走 stderr)');
         }, 10000, 'dirB 换源重建就绪');
     });
 });
