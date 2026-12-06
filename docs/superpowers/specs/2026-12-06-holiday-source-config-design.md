@@ -48,7 +48,8 @@
 - `createHolidayCalendar(source)` 取代现行 `createHolidayCalendar(fetchImpl)` 签名:
   - `source = { type:'network', urlTemplate } | { type:'local', dir }`;可注入 IO 便于测试(现行 test-holidays.js 注入 fetch,签名同步更新)。
   - 拉取:network → `fetch(urlTemplate.replace('{year}', year), 10s 超时)`;local → 读 `<dir>/<year>.json`。
-- **pending 分类**:失败时若 `year > 当前年`(刷新时系统年)且为 404(HTTP)/ENOENT(本地)→ 记入 pending 集合,**不进 lastError**;其余失败照旧 lastError。任一年成功 → 移出 pending 且清 lastError。
+- **缓存不回滚**:`years` 里已有的数据任何失败都不动——拉取成功才 set;失败(网络/5xx/解析/404/ENOENT)一律沿用上次成功版本,只记状态。只有进程重启或换源重建才清缓存。告警含义是「数据陈旧化、跟进不到年中调整」,不是「数据没了」。
+- **pending 分类**:失败时若 `year > 当前年`(刷新时系统年)、为 404(HTTP)/ENOENT(本地)、**且该年无缓存数据**(未公布过的年份)→ 记入 pending 集合,**不进 lastError**;其余失败(含已有缓存年份的 404/ENOENT——已发布数据又消失属异常,要告警)照旧 lastError。任一年成功 → 移出 pending 且清 lastError。
   - 年份翻转即语义翻转:2028-01-01 起 2028 成为当前年,其 404 从 pending 转错误告警——此时仍缺数据确属该响。
   - pending 与 lastError 可并存:pending 年份遇网络故障(非 404)→ lastError 照记(网络问题要告警),pending 不清除。
 - `status()` 增 `pending: [年...]` 与 `source`(type + urlTemplate/dir);`offDays`/`ready`/`isOffDay` 语义不变。
