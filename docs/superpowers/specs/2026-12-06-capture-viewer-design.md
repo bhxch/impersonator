@@ -81,33 +81,57 @@
 - 影响面:每条记录多约 60 字节;`META_FIELDS`(capture.js:93)加 `captureFile`(有值才带)→ 抓包流元数据里也会带上,列表页可据此拼出归档页深链。
 - `pushMem` 的内存估算(`JSON.stringify(rec)` 字节数)自动包含新字段,无需额外处理。
 - **记录永不跨文件**:滚动判定发生在写入之前(capture.js:370-377),整条记录进新文件,哪怕它自己就超过 `CAPTURE_MAX_FILE_SIZE`(`prev.bytes > 0` 防死循环)。`CAPTURE_MAX_BODY` 的截断是**内容层面**的(只留 body 前缀 + 截断标记),与文件切分无关。
-- **同时新增 `requestBodyBytes` / `responseBodyBytes` 两个字段**(body 字符串的 UTF-8 字节数,capture 时已知),放在**元数据段**(即 `requestHeaders` 之前)——这是 §7.2"元数据前缀快路径"成立的前提(否则快路径拿不到字节数,只能整行 parse)。
+- **同时新增 `requestBodyBytes` / `responseBodyBytes` / `upstreamRequestBodyBytes` 三个字段**(body 字符串的 UTF-8 字节数,capture 时已知),放在**元数据段**(即 `requestHeaders` 之前)——这是 §7.2"元数据前缀快路径"成立的前提(否则快路径拿不到字节数,只能整行 parse)。
+  - **上游请求体从不截断**:`upstreamRequestBody` 存的是转换后的完整 body(`bodyData`,impersonator.js:1043),请求侧上限是 `readBody` 的 100MB → 它**没有**截断标记,只有字节数。三侧的"是否截断"分别取 `requestBodyTruncated` / `responseBodyTruncated` / (上游恒 false)。
+- **活动抓包文件名的反推**:`state.files` 的文件对象不含文件名(`{day, seq, bytes, stream, zstd, poisoned, closed}`,capture.js:244)→ 归档侧判断"是否活动文件"要用 `makeName(day, seq)` 反推(§7.2 的三态判据要用)。
 - **已知的"内存有、磁盘无"记录**:`enqueue` 在写队列满(64)时返回 false(capture.js:299),记录**不落盘**,但 `pushMem` 照旧把它塞进内存缓冲(impersonator.js:1046)→ 这条记录的 `captureFile` 指向一个**不含它的文件**。磁盘回落时按 (file, id) 查不到 → 404(内存命中不受影响)。这是既有语义(队列满即丢新记录并告警),本设计不改变它,只是明确:大包页在这种情况下会 404,文案要说清"该记录未落盘(写队列满时丢弃)"。
 
 ### 7.2 归档读取模块(新增 `src/capture-archive.js`)
 
 独立于 `capture.js`(后者是写入流水线,本模块是只读检索),职责:
 
+**硬约束:只有已收尾的抓包文件可读**
+
+实测(Node 26.14 与 Bun 1.4.5 行为一致):`src/capture.js` 用 `zstd.pipe(stream)` 挂**长驻压缩器**,`ingest` 只 `file.zstd.write(buf)`,压缩器**从不 flush**,只有 `closeCurrent → zstd.end()`(capture.js:282)才把整帧刷盘。
+
+| | 未收尾 | 收尾后 |
+|---|---|---|
+| 盘上字节 | **0**(数据未达内部块大小时) | 完整帧 |
+| 解压产出 | **0** 或(数据量大时)不完整帧 → Node 抛 `Z_BUF_ERROR` / Bun 静默给部分数据 | 全部内容 |
+
+- 仓库自己的单测也印证:`tests/unit/test-capture.js:299` 读盘前必须先 `await capture.closeCurrent(s)`。
+- **结论**:归档页是**事后工具**——只能读**已收尾**的文件(窗口停止 / 文件滚动 / 进程退出之后)。当前正在写的那个文件读不出内容。
+- 由此:
+  - 归档页对活动文件显示"**该文件仍在写入,内容将在窗口停止后完整**",不假装有内容;
+  - `/body` 的磁盘回落**只对已收尾文件有效**;活动文件里的记录走内存路径(§7.3);
+  - **测试夹具策略**:造完抓包后必须**先停止抓包让文件收尾**,再扫描(见 §测试);
+  - `state.files` 的文件对象**不含文件名**(`{day, seq, bytes, stream, zstd, poisoned, closed}`,capture.js:244)→ 判断"是否活动文件"要用 `makeName(day, seq)` 反推(§7.1 的改动清单要带上这一条)。
+
 **文件枚举**
 - 目录取 `cfg.capture.dir`,路径解析与写入侧同源但**只读**(见 §7.11:归档侧不得 mkdir)。
 - 只列 `capture-*.zst`(日期段用**放宽后**的 `fileDateOf` 解析,见 §7.11),按日期倒序、同日按 seq 升序。
-- 每项:`{ name, bytes, mtimeMs, day, seq }`。**记录数不在列表期给出**(要扫描才知道),未打开过的文件显示 `—`。
+- 每项:`{ name, bytes, mtimeMs, day, seq, active }`。`active` = 是否当前正在写的文件(`makeName` 反推比对)。
+- **记录数不在列表期给出**(要扫描才知道),未打开过的文件显示 `—`。
 
 **扫描器(单文件)——不得阻塞事件循环**
 - 流式解压 zstd(`zlib.createZstdDecompress()` → 逐行切分),**异步分片推进**:每处理 N 行(建议 200 行)或每累积 256KB 就 `await` 让出事件循环一次(`await new Promise(setImmediate)`)。
   - 理由:100MB 压缩文件按真实压缩比解开是 0.5–1.5GB 的 JSON 行,纯 `JSON.parse` 要 5–15s 纯 CPU。**同步跑会整体卡住代理主链路与在途 SSE 流**,与反目标"服务端被归档扫描打爆"直接冲突。分片让出后,扫描期间代理仍可正常服务(只是 CPU 争抢)。
   - 同一文件**并发扫描去重**:第二个请求等待第一个的同一个 Promise,不重复扫。
 - **元数据前缀快路径**:记录是固定 key 顺序的字面量对象(impersonator.js:1021),元数据全部排在 body 之前。因此:
-  - 写路径把 `requestBodyBytes` / `responseBodyBytes` 也放进**元数据段**(在 `requestHeaders` 之前),使"元数据全部位于行首"成立。
+  - 写路径把 `requestBodyBytes` / `responseBodyBytes` / `upstreamRequestBodyBytes` 也放进**元数据段**(在 `requestHeaders` 之前),使"元数据全部位于行首"成立。
   - 扫描时取行首到 `,"requestHeaders"` 之前的片段 + `}` → `JSON.parse` 得元数据;**解析失败则回退整行 `JSON.parse`**(路径等字段里若含该字面量会被误切,回退保证正确)。
   - 收益:1MB 的 body 行只解析几百字节而不是整行,扫描耗时从"解压+全量 parse"降到接近"解压"量级。
 - **容错**:
   - 单行 JSON 解析失败 → 该行跳过并计入 `badLines`,不中断整文件扫描。
-  - **"文件正在写入"必须用运行时无关的判据**(实测:Node 26 的 `createZstdDecompress` 遇截断帧抛 `Z_BUF_ERROR`,而**生产运行时 Bun 1.4.5 静默 end、只给部分数据、不报错** → 靠异常判断 `partial` 在生产永不置位)。改用两个信号:
-    1. **扫描前后 `stat` 文件大小**:变大了 → 该文件在被追加 → 标 `partial: true`;
-    2. **是否为当前活跃抓包文件**:抓包运行态持有当前写盘文件名(`state.files`),命中即标 `writing: true`。
-    - 二者任一成立 → 页面提示"该文件仍在写入,内容可能不完整"。
-- 每行抽取**轻量元数据**:`line, t, id, method, path, endpoint, backend, modelRequested, modelFinal, status, protocolConverted, stream, durationMs, requestBodyBytes, responseBodyBytes, requestBodyTruncated, responseBodyTruncated, requestContentType, responseContentType`。
+  - **文件级状态三态**(取代原先的 `partial` 二态):
+    | 状态 | 判据 | 页面文案 |
+    |---|---|---|
+    | `active` | 该文件是当前活跃抓包文件(`makeName` 反推比对) | "该文件仍在写入,内容将在窗口停止后完整" |
+    | `unreadable` | 解压产出为空但文件非空,或解压流报错(Node `Z_BUF_ERROR` / Bun 静默 end) | "该文件压缩帧未收尾,暂不可读" |
+    | `ok` | 正常解压出内容 | — |
+    - **不能用"扫描前后 stat 大小变化"判写入中**:未收尾文件盘上恒为 0 字节(见上表),该信号永不触发。
+    - Node 与 Bun 的差异(报错 vs 静默)必须归一:两者都映射到 `unreadable`。
+- 每行抽取**轻量元数据**:`line, t, id, method, path, endpoint, backend, modelRequested, modelFinal, status, protocolConverted, stream, durationMs, requestBodyBytes, responseBodyBytes, upstreamRequestBodyBytes, requestBodyTruncated, responseBodyTruncated, requestContentType, responseContentType`。
   - 索引同时维护 `id → line` 映射(供 §7.1 的 (file, id) 定位);`id` 在文件内唯一。
   - `requestContentType` / `responseContentType`:从 `requestHeaders` / `responseHeaders` 扁平数组里找 `content-type`(大小写不敏感)——前端据此判断是否 SSE。这两个字段在快路径下**取不到**(位于 cut 点之后)→ 快路径缺失时以整行 parse 补齐,或退而用 `responseBodyTruncated` 等已有字段;实现取其一即可,不影响功能。
 - **索引缓存**:键 = `name|size|mtimeMs`(文件变了自动失效),进程内 LRU,最多 8 个文件索引;单文件索引条目上限 50 万条(超出只索引前 50 万并标 `truncated`)。
@@ -120,7 +144,7 @@
 - 扫描器在重扫时是**一次性**的(不建索引),只取目标行——前面的行只做字节跳过,不 JSON.parse。
 
 **搜索**
-- `search(file, q, side)`:全量扫描,`side` ∈ `both|request|response`,body 子串匹配(大小写不敏感)。同样异步分片。
+- `search(file, q, side)`:全量扫描,`side` ∈ `both|request|upstreamRequest|response`,body 子串匹配(大小写不敏感)。同样异步分片。
 - 返回命中行号 + 每处命中的上下文片段(命中位置前后各 120 字符,同一行多处命中取前 3 处),命中总数上限 200(超出标 `truncated`)。
 - **不缓存搜索结果**(每次独立,避免缓存膨胀)。
 
@@ -139,7 +163,8 @@
 | GET | `/archive/search?file=&q=&side=&limit=` | sudo | 正文关键词搜索 |
 | GET | `/body?id=[&file=][&side=]` | sudo | body 原文(text/plain) |
 
-> `side` ∈ `response`(默认)/ `request` / `upstreamRequest`(协议转换后的上游请求体,仅 `protocolConverted` 记录有)。三侧 body 在抓包详情里各占一段(admin.html:3829-3833),大包页必须三侧都能寻址,否则"转换后的上游请求体"这类大内容没有出口。
+> `side` ∈ `response`(默认)/ `request` / `upstreamRequest`(协议转换后的上游请求体,仅 `protocolConverted` 记录有)。**三侧口径全文档统一**(§7.3 表、§7.7.3 的三条链接、§7.2 的 `search(side)` 都是这三个值)。三侧 body 在抓包详情里各占一段(admin.html:3829-3833),大包页必须三侧都能寻址,否则"转换后的上游请求体"这类大内容没有出口。
+> `upstreamRequest` 侧**从不截断**(见 §7.1),其"是否截断"恒为 false。
 
 **`GET /files`** → `{ available, dir, files: [{name, bytes, mtimeMs, day, seq}] }`
 - `available=false` 表示未配置 `CAPTURE_DIR`(页面显示空态引导,与抓包页空态两支同风格)。
@@ -162,7 +187,15 @@
   2. 未命中且给了 `file` → 按 (file, id) 查该文件索引(必要时先建索引,大文件数秒)→ line → 取行 → 返回对应侧 body;
   3. 未命中且没给 `file`(旧格式记录)→ 404 + `{ error: 'record not locatable on disk（缺少 captureFile）' }`。
 - `Content-Length` 随实际长度给出,前端据此显示进度与体积。
+- **响应头带元信息**(截断标记必须有传递通道,否则大 body 页拿不到"已截断"状态):
+  - `X-Capture-Truncated: 1|0`(该侧是否被 `CAPTURE_MAX_BODY` 截断)
+  - `X-Capture-Bytes: <字节数>`
+  - `X-Capture-Side: response|request|upstreamRequest`
 - body 缺失或为空 → 404 + `{ error: 'body unavailable' }`。
+- **404 的三种语义**(页面文案要分开,见 §7.8):
+  1. `record not in memory and file not finalized` —— 记录在**未收尾的活动文件**里(压缩帧未落盘,§7.2)→ "该记录所在的抓包文件尚未收尾,暂不可读";
+  2. `record not written` —— 写队列满时丢弃(内存有、磁盘无)→ "该记录未落盘";
+  3. `captureFile missing` —— 旧格式记录 → "该记录为旧格式,无法定位落盘位置"。
 - 二进制 body(非法 UTF-8)按现状口径:落盘时已是字符串,直接原样输出。
 
 ### 7.4 前端:通用虚拟滚动文本视图
@@ -326,9 +359,10 @@ opts = {
   - 页面顶部显示"扫描中(已扫 N%)"进度。
   - 纯文本与 SSE 原始流不需要这套(逐行着色天然局部)。
 - 无 `id` → 显示"缺少定位参数"空态。
-- 服务端 404 的两种语义要分开显示:
-  - 该记录**未落盘**(写队列满时丢弃,impersonator.js:1046 仍入内存缓冲)→ "该记录未落盘(抓包写队列满时丢弃),只能看内存中的内容";
-  - 旧格式记录缺 `captureFile` → "该记录为旧格式,无法定位落盘位置,请到归档页手动查找"。
+- 服务端 404 的**三种语义**要分开显示(对应 §7.3 的三种 404):
+  - **文件未收尾**(记录在活动文件里,压缩帧未落盘)→ "该记录所在的抓包文件尚未收尾,窗口停止后即可查看";
+  - **未落盘**(写队列满时丢弃,impersonator.js:1046 仍入内存缓冲)→ "该记录未落盘(抓包写队列满时丢弃),只能看内存中的内容";
+  - **旧格式缺 `captureFile`** → "该记录为旧格式,无法定位落盘位置,请到归档页手动查找"。
 
 ### 7.9 前端:归档页 `/_admin/archive`
 
@@ -365,11 +399,14 @@ opts = {
 归档页与大 body 页的核心价值(记录详情 / 搜索 / body)全在 sudo 门禁之后,新模式必须自己把门禁状态灌起来,否则用户只会看到一个"403"的死胡同:
 
 - **sudo 状态来源**:只有 `/_admin/api/config` 的响应带 `sudoActive` / `sudoExpiresAtMs`(admin.html:1196-1214 的 `applyAdminState`)。因此两个新模式都要起 `startConfigPoller`(5s),首拉拿门禁态。
-  - `applyAdminState` 会顺带写 config 页的控件(config 模式专属 DOM),新模式无这些节点 → 必须确认写入路径对缺失节点是**空操作**(现状用 `show()/hide()`/`setText()` 直接操作节点,新模式要么复用 `if (node)` 保护,要么让 `applyAdminState` 对缺失节点静默)。**这一条是硬前提**,否则新模式一启动就抛错。
+  - **(builder 检查纠正了原设计的错误假设)**:`applyAdminState`(admin.html:1196)**只改 `state.*`,不碰 DOM**;`startConfigPoller` 只调 `applyAdminState + renderBadge()`,而 `renderBadge` 只写 `#sudo-badge`——该节点在所有模式的 DOM 里都在(log 模式只是 CSS 隐藏)。**所以新模式不需要为"空节点"加防护**。
+  - 但**新模式不要调 `renderAdminState()`**(它会碰 capture/peak/config 的 DOM 节点——它们虽然都在 DOM 里、只是被 CSS 隐藏,但语义上不该在归档页触发)。
 - **未提权时的形态**(与抓包页一致):归档页**照常显示文件列表与记录元数据**(这两级只要登录会话),只是"查看详情 / 搜索 / 导出"按钮禁用并带 `title` 说明(抓包页的展开钮即此模式,admin.html:3931-3932);点禁用外的入口若服务端返 403 → 调 `openSudoModal()` 提权(GET 型 403 不会被 `fetchJSON` 自动弹窗接住,须手写,同 admin.html:3863-3870 的现状做法)。
 - **顶栏提权按钮**:现状 `body:not([data-mode="config"])` 只隐藏了观测页链接(#link-log / #link-capture),提权按钮 #btn-sudo 的显隐由 `renderSudo` 驱动 → 新模式同样能显示提权入口,提权成功后重试原动作。
 - **401 统一落点**:新模式的轮询/详情请求遇 401 → 走既有的 `captureEnterLogin()` 同款落点(停双表 + 出共享登录卡),登录成功后 `bootCurrentMode()` 原地恢复。
-- **页面测试钩子**:admin.html 全部代码在一个 IIFE 里且**没有任何 window 导出**(admin.html:4482),Playwright 无法直调页面内纯函数。为此显式开一个测试钩子:`window.__captureViewer = { assembleSse, parseSseEvents, buildHighlightedPre, mountVirtualText }`(仅暴露纯函数与只读句柄,不暴露内部状态)。生产环境无害(仅多几个全局引用)。
+- **页面测试钩子**:admin.html 全部代码在一个 IIFE 里且**没有任何 window 导出**(admin.html:4482),Playwright 无法直调页面内纯函数。为此显式开一个测试钩子,暴露**全部**可测纯函数:
+  `window.__captureViewer = { assembleSse, parseSseEvents, detectFamily, parseRequestFamily, parseResponseFamily, scanJsonLines, buildHighlightedPre, mountVirtualText }`
+  (仅暴露纯函数与只读句柄,不暴露内部状态;生产环境无害。)
 
 ### 7.10 部署与文档
 
@@ -409,6 +446,14 @@ opts = {
 
 **关键复用点**:V4/V5/V6 吃的是**该族的规范对象**,来源既可以是"非流式响应体",也可以是"SSE 组装结果"——两者本就是同一种对象。于是**流式与非流式共用同一个族渲染器**,不必做两套。SSE 侧因此不需要独立的"事件时间线",事件 → 规范对象的组装已在 §7.6 定义。
 
+**响应侧口径:抓的是"上游形态",不是"客户端收到的形态"**
+
+抓包记录的是**上游原始字节**(转换前):流式走 `wireResTee` tee 的是 `proxyRes`,非流式走 `captureBufferedBody(rawBuf)`(impersonator.js:1220 注释明写"抓原始上游响应体,非转换产物")。因此:
+
+- 在 `anthropic-compat → openai` 部署(impersonator.env.example 的默认形态)下:`responseBody` 是 **OpenAI** → 非流式与 SSE 组装都判为 **V5**;**客户端真正收到的 Anthropic 响应不在抓包里**。
+- **V4/V6 在转换部署下不可达**,但在**直连 Anthropic / 直连 Responses 上游**的部署下可达 → 不是死代码。
+- 因此 §7.6 的验收口径"与官方 SDK 对齐"要改为"**与上游 SDK 对齐**"(即上游模型实际吐出的结构);客户端侧形态若也要看,需另行决定(见 §7.15 待定项)。
+
 **顺带的好处**:协议转换场景下,`requestBody` 是 Anthropic 形态(V1)、`upstreamRequestBody` 是 OpenAI chat 形态(V2)——两个专用视图并排,能直接看出**转换改了什么**(模型名、system 怎么搬、tools 怎么转)。
 
 #### 7.12.2 统一中间表示(IR)与"解析各异、渲染唯一"
@@ -435,6 +480,27 @@ TimelineIR = {
 - **一个渲染器**:IR → DOM(这是共性所在)。
 - "大体相同略有差异"由此成立:骨架、间距、卡片样式共用;差异体现在**字段口径、段落类型、结束标记、usage 别名、主题色**。
 
+#### 7.12.2a IR 改为**增量构建**(不构造完整对象树)
+
+**族解析器不做全量 `JSON.parse`**(需求方纠正:流式解析即可)。它订阅 §7.13.3 的**增量 JSON 扫描器**吐出的 SAX 事件流,边扫边往 IR 里塞块:
+
+```
+IRBuilder = {
+  pushSummary(entry),        // 摘要卡条目
+  pushBlock(block),          // 开始一条消息块(role + meta)
+  pushSegment(blockIdx, seg),// 往某块追加一段
+  pushTool(tool),            // 工具清单
+  notice(msg),               // 告警
+  finish(truncated)          // 扫描结束(truncated=true 表示撞上截断)
+}
+```
+
+- **IR 是增量产物**:解析器产出多少,渲染器就渲染多少;不必等全文扫完。
+- **截断的 body 照样能出结构化视图**:扫描器停在截断处,已产出的消息块照常显示,末尾加一条"内容被截断"标记。
+  - 这推翻了原方案里"截断 body 无法结构化"的限制——而截断体正是需求里"超大被截断的包"的主力场景。
+- **内存从 O(全文对象树) 降到 O(已产出的段)**。
+- 嵌套对象(如 `tool_use.input`)用**子收集器**处理:靠事件的 `start`/`end` 偏移从原文切出那一小段,单独 `JSON.parse` —— 只对这一小段做全量 parse。
+
 #### 7.12.3 族描述表(声明式)
 
 每族一份描述,驱动字段命名与口径:
@@ -457,11 +523,24 @@ TimelineIR = {
 
 #### 7.12.4 族识别判据
 
-**请求侧**(三族都含 `messages`,必须能区分):
-1. **Responses**:顶层有 `input`(数组或字符串)或 `instructions` → V3。
-2. **Anthropic**:有 `messages` 且命中任一 → `tools[].input_schema` 存在 / `messages[].content` 是数组且块 `type ∈ {thinking, tool_use, tool_result, image}` / 顶层有 `system` 且 `max_tokens` 必填 → V1。
-3. **Chat**:有 `messages` 且其余情况(`tools[].function.parameters`、`stream_options`、content 为字符串或 `input_text` 块) → V2。
-4. 都不命中 → V7 通用 JSON(**不猜**)。
+**权威信号优先:端点协议**(配置接口已暴露,`buildSanitizedConfig` admin.js:183-206:`endpoints[].protocol` 与 `backends[id].protocol`;页面本来就在拉这个接口)
+
+- 端点 `protocol === 'anthropic-compat'` → **入站请求必是 Anthropic 形态** → V1,**无需猜**。
+- 端点 `protocol === 'passthrough'` → 入站形态由客户端决定,**不可由端点断定** → 落到结构判据。
+- **上游请求体**(`upstreamRequestBody`)的形态由**后端协议**决定(`backends[id].protocol`):`'anthropic'` → V1;`'openai'`(默认)→ V2。转换场景下后端是 openai → 上游请求体必是 Chat 形态,**确定**。
+
+**结构判据(仅用"区分性字段",不用"可能同时出现"的字段)**
+
+| 族 | 区分性字段(命中任一即判定) |
+|---|---|
+| Responses | 顶层 `input`(数组或字符串)或 `instructions` |
+| Anthropic | `tools[].input_schema`;顶层 `system`;顶层 `thinking`;`stop_sequences`;`metadata`;content 块 `type ∈ {thinking, tool_use, tool_result, image}` |
+| Chat | `tools[].function` 或 `tools[].type==='function'`;`messages[].role==='system'`;`response_format`;`stream_options`;`parallel_tool_calls`;`max_completion_tokens`;`n`;`seed`;content 为字符串 |
+
+- **`text` 块不是区分性字段**:Anthropic 与 OpenAI Chat 都用 `{type:'text', text}` → 不能拿它单独判族(builder 检查发现原判据漏了 `text`,导致最典型的 Anthropic 请求反而识别不出)。
+- **`max_tokens` 不是区分性字段**:Anthropic 强制要求它,但 OpenAI Chat 请求也常带 → 不作为判据。
+- **歧义处理(既不猜、又不把用户堵死)**:结构判据不唯一命中时 → 落 **V7 通用 JSON**,但「结构化」tab 位置给一个**「按 X 族查看」的手动切换**(Anthropic / Chat / Responses 三选一)→ 用户可自行纠正,不由程序替他猜。
+  - 例:`{model, max_tokens, messages:[{role:'user',content:[{type:'text',text:'hi'}]}]}`(无 system / tools)——Anthropic 与 Chat 结构上不可区分 → 落 V7 + 手动切换。
 
 **响应侧(非流式)**:
 - `type === 'message'` 且 `content` 是数组 → V4。
@@ -471,26 +550,29 @@ TimelineIR = {
 
 **响应侧(SSE)**:沿用 §7.6 的事件结构判据(`message_start` → Anthropic;`choices[0].delta` → OpenAI chat;`type` 以 `response.` 开头 → Responses)。
 
-#### 7.12.5 六个解析器的映射细则
+#### 7.12.5 六个解析器的映射细则(SAX 事件处理器,流式)
+
+各族解析器 = **订阅 SAX 事件流的处理器**,规则是"遇到什么事件 → 往 IR 塞什么"。以下用"键路径"描述触发条件:
 
 **V1 Anthropic Messages 请求**
-- `system`(顶层,string 或 block[])→ 一个 `role:'system'` 块,块内多段 text。
-- `messages[]` → 每条一块,`role` 取原值;`content` 为 string → 单个 text 段;为数组 → 逐块映射:
-  - `text` → text 段;`thinking` → thinking 段;`tool_use` → tool_use 段(name + `input`);`tool_result` → tool_result 段(`tool_use_id` + content);`image` → image 段(只记类型与来源,不渲染二进制)。
-- `tools[]` → 工具清单(name + description + `input_schema`)。
+- 顶层 `system`(string 或 block[])→ 一个 `role:'system'` 块,块内多段 text。
+- 顶层 `messages[]` → 每个元素开始一条消息块;块内 `role` → 块角色;块内 `content`:
+  - string → 单个 text 段;
+  - 数组 → 逐块按 `type` 分派:`text` → text 段;`thinking` → thinking 段;`tool_use` → tool_use 段(`name` + `input` 子对象走子收集器);`tool_result` → tool_result 段(`tool_use_id` + content);`image` → image 段(只记类型与来源,不渲染二进制)。
+- 顶层 `tools[]` → 工具清单(name / description / `input_schema`)。
 - 参数徽标:`temperature` / `max_tokens` / `top_p` / `stream`。
 
 **V2 OpenAI Chat 请求**
-- `messages[]` → 每条一块;`role` ∈ system/user/assistant/tool。
+- 顶层 `messages[]` → 每条一块;`role` ∈ system/user/assistant/tool。
 - `content` string → text 段;数组 → 块 `type ∈ {text, input_text}` → text 段,`{type:'image_url'}` → image 段。
-- assistant 的 `tool_calls[]` → tool_use 段(`function.name` + `function.arguments` 字符串,尝试 `JSON.parse` 成 `input`)。
+- assistant 的 `tool_calls[]` → tool_use 段(`function.name` + `function.arguments` 字符串 → 子收集器切出来单独 parse)。
 - `role:'tool'` 的消息 → tool_result 段(`tool_call_id` + `content`)。
 - `tools[]`(`{type:'function', function:{name, description, parameters}}`)→ 工具清单。
 - 参数徽标:`temperature` / `max_tokens` / `stream` / `response_format`。
 
 **V3 OpenAI Responses 请求**
-- `instructions`(顶层 string)→ system 块。
-- `input` string → 单个 user 块;数组 → 逐项映射:
+- 顶层 `instructions`(string)→ system 块。
+- 顶层 `input`(string 或数组)→ 逐项映射:
   - `{type:'message', role, content:[{type:'input_text'|'output_text', text}]}` → 消息块 + text 段;
   - `{type:'function_call', name, arguments}` → tool_use 段;
   - `{type:'function_call_output', call_id, output}` → tool_result 段。
@@ -499,7 +581,7 @@ TimelineIR = {
 
 **V4 Anthropic 响应对象**(非流式与 SSE 组装共用)
 - 摘要卡:`id` / `model` / `stop_reason` / `stop_sequence` / `usage.input_tokens` / `usage.output_tokens`。
-- `content[]` → 单一 assistant 块,块内按序:text / thinking / tool_use(tool_use 的 `input` 是对象,直接渲染)。
+- `content[]` → 单一 assistant 块,块内按序:text / thinking / tool_use(`input` 是对象,子收集器处理)。
 
 **V5 OpenAI Chat 响应对象**
 - 摘要卡:`id` / `model` / `choices[0].finish_reason` / `usage.prompt_tokens` / `usage.completion_tokens` / `usage.total_tokens`。
@@ -512,24 +594,33 @@ TimelineIR = {
   - `{type:'reasoning', summary:[{type:'summary_text', text}]}` → reasoning 段;
   - `{type:'function_call', name, arguments}` → tool_use 段。
 
+**字段级口径必须钉死**(猜错的表现是"组装成功但内容错",最危险的一类):
+
+- **Anthropic 工具入参增量**:`delta.type === 'input_json_delta'` 的载荷字段是 **`partial_json`**(本仓库 `converter.js:397` 实证)→ 拼接后 `JSON.parse` 成 `tool_use.input`;解析失败则保留原始串。
+- **OpenAI Responses**:`response.output_text.delta` 的载荷含 `item_id` / `output_index` / **`content_index`** → 必须按 `output_index` 定位输出项、按 `content_index` 定位该项内的内容块(多内容块时按 `content[0]` 追加会**并错位**);`response.output_item.added` 的载荷是 `{output_index, item}` → **取 `item` 字段**作为输出项。
+- **上游末块的 `choices` 是空数组**(只带 `usage`)→ 族识别与组装都必须**容忍空 `choices`**,否则末块会误判族或抛错。
+
 #### 7.12.6 渲染细节
 
-- **摘要卡**:一行徽标组——模型名、id、结束原因、token 数(输入→输出)。字段标签按族显示(`input_tokens` vs `prompt_tokens`)。
+- **摘要卡**:一行徽标组——模型名、id、结束原因、token 数(输入→输出)。字段标签按族显示(`input_tokens` vs `prompt_tokens`)。摘要卡在扫描到对应字段时**逐项补齐**(流式)。
 - **消息卡**:左侧 role 徽标(每族配色:system 灰 / user 蓝 / assistant 绿 / tool 紫),右侧内容。
   - text 段:保留换行,等宽字体。
   - thinking / reasoning 段:默认**折叠**,标题写"思考过程(N 字)",展开看全文——避免长思考淹没主线。
   - tool_use 段:一张"工具调用"卡,函数名 + 参数(参数是 JSON 时用高亮 + 折叠)。
   - tool_result 段:一张"工具返回"卡,内容长时折叠。
 - **工具清单**:折叠区,列出函数名 + 描述摘要,`schema` 折叠高亮。
+- **增量渲染**:IR 是边扫边产出的,渲染器**边收边追加**(消息卡逐条插入),不必等扫描结束;扫描未完时末尾显示"解析中…"。
 - **空/异常**:
-  - 解析器抛错 → `notices` 里记原因,「结构化」tab 显示"无法解析为已知格式" + 提示切到 `JSON` tab。
-  - 截断的 body 解析必然失败(截断处 JSON 不完整)→ 明确提示"内容被截断,结构化视图不可用,请看 `原文` tab"——**这是截断场景的常态**,文案要写对。
+  - 族识别失败 → 「结构化」tab 不出现(落 V7 通用 JSON)。
+  - 解析器中途出错 → `notices` 记原因,已渲染的部分保留,末尾提示"解析中断:原因"。
+  - **截断的 body → 结构化视图仍然可用**(流式的直接收益):已扫出的消息块照常显示,末尾一条"内容被截断(已显示前 N 条)"标记,并给"在原文 tab 查看完整字节"入口。
 
 #### 7.12.7 工作量与测试
 
-- 这块是本次改动**最大的前端增量**:6 个解析器 + 1 个渲染器 + 族描述表 + 检测层,估计 800–1200 行。
-- **解析器必须是纯函数**(输入 JSON 字符串 → IR),无 DOM 依赖 → 可进 `src/` 供 `node --test` 覆盖(与 §测试 里 SSE 组装的两份实现取舍同源,一并定)。
+- 这块是本次改动**最大的前端增量**:1 个扫描器 + 6 个族解析器(SAX 事件处理器)+ 1 个渲染器 + 族描述表 + 检测层,估计 900–1300 行。
+- **族解析器不是"JSON 字符串 → IR"的纯函数**,而是**事件处理器**(`handle(event) -> void`,往 IRBuilder 里塞)→ 仍然可单测:喂一串事件(可由扫描器从夹具文本生成)→ 断言 IR。
 - 测试:每族至少 2 个夹具(典型 + 变体:多轮 / 带工具调用 / 带思考 / usage 缺失);断言 IR 的 blocks/segments/摘要卡字段,而不是 DOM 结构。
+- **截断夹具**:截断的 JSON → 断言扫描器置 `truncated`、族解析器产出**部分** IR、渲染器显示"已截断"标记(不再断言"无法结构化")。
 - e2e:断言"结构化"tab 出现、消息卡数量与角色正确、切换 tab 后 `JSON`/`原文` 内容与抓包一致。
 
 ### 7.13 增量 JSON 处理(渲染局部不必先处理全文)
@@ -556,21 +647,37 @@ JSON.parse(全文) → JSON.stringify(parsed, null, 2)(全文缩进) → split('
 | P2 **增量扫描** | 大 JSON(超过 P1) | **增量 JSON 词法扫描器**(§7.13.3),只处理需要的部分 | 与可见窗口量级相关,与全文大小基本无关 |
 | P3 纯文本 | 非 JSON body | 逐行惰性着色(无 JSON 处理) | 与窗口量级相关 |
 
-> 族专用查看器(§7.12)确实需要**全量 parse**(它要读全部消息才能画时间线),但那是**切到"结构化" tab 时的一次性语义解析**,与渲染路径解耦;渲染只吃 IR。且它有块数护栏(§7.5)。这条不能省——省了就不是"族专用"了。
+> 族专用查看器(§7.12)**同样不需要全量 parse**(需求方纠正:流式解析即可)——它消费同一个 SAX 事件流(消费者 B),边扫边往 IR 里塞块、边渲染。因此它与 JSON tab **共用一个扫描器**,没有两套解析逻辑。族视图另有块数护栏(§7.5)与"截断可部分呈现"(§7.12.6)。
 
-#### 7.13.3 增量 JSON 词法扫描器(新增组件)
+#### 7.13.3 增量 JSON 扫描器(新增组件,SAX 事件流)
 
-**核心思想**:用一个字符级状态机**边扫边产出"逻辑行"**,不构造对象树、不做全量 parse;扫到哪儿就产出到哪儿,可随时停止,也可从已记录的偏移续扫。
+**核心思想**:用一个字符级状态机**边扫边产出 SAX 事件**,不构造对象树、不做全量 parse;扫到哪儿就产出到哪儿,可随时停止,也可从已记录的偏移续扫。
 
-- **输入**:JSON 文本 + 起始偏移 + 期望产出的行数上限。
-- **输出**:`{ lines: [{ text, tokens, depth }], nextOffset, done }`
-  - `text`:该逻辑行的缩进后文本(模仿 `JSON.stringify(_, null, 2)` 的排版);
-  - `tokens`:该行的 token 片段(键/串/数字/字面量/标点)——**直接就是高亮素材,不必再走一次 `tokenizeJsonLine`**;
-  - `depth`:该行的嵌套深度(seek 回来时需要它算缩进)。
-- **状态机**:只需一个栈(容器类型 + 深度)、字符串态、转义态。
-- **排版规则对齐 `JSON.stringify(_, null, 2)`**:对象成员与数组元素各占一行;空对象 `{}`、空数组 `[]` 不换行;字符串转义与 `JSON.stringify` 一致;**数字字面量在扫描时局部归一化**(`Number(tok)` → `String(...)`),保证与 P1 路径输出等价。
-- **不构造对象树** → 没有 `__proto__` 键污染面(P1 的 `JSON.parse` 虽在现代 V8 上安全,但少一条攻击面更稳)。
-- **可提前停止**:扫够 N 行就返回 `nextOffset`;下次从 `nextOffset` 续扫 → **这就是"只处理部分 JSON"的落点**。
+- **输入**:JSON 文本 + 起始偏移。
+- **输出**:**事件流**(生成器):
+  ```
+  { type: 'beginObject'|'endObject'|'beginArray'|'endArray'|'key'|'string'|'number'|'bool'|'null',
+    value?, start, end }     // start/end = 原文字节偏移
+  ```
+  - 每个事件带**原文偏移** → 消费者可按需回原文取片段(如嵌套对象的 `input`),不必在事件里塞整棵子树。
+  - 状态机只需一个栈(容器类型 + 深度)、字符串态、转义态。
+  - **不构造对象树** → 没有 `__proto__` 键污染面(P1 的 `JSON.parse` 虽在现代 V8 上安全,但少一条攻击面更稳)。
+  - **可提前停止**:消费方拿到足够事件就 `return`,生成器随之结束 → **这就是"只处理部分 JSON"的落点**。
+  - **撞上截断**:扫到输入末尾但结构未闭合 → 正常结束事件流并置 `truncated` 标志(不抛错)。
+
+**两个消费者,一套扫描器**:
+
+```
+                    ┌─→ 消费者 A:事件流 → 逻辑行 + token(§7.5 的 JSON tab / 原文 tab)
+增量 JSON 扫描器 ────┤
+                    └─→ 消费者 B:事件流 → TimelineIR(§7.12 的族专用结构化视图)
+```
+
+- 消费者 A 自行维护缩进栈,把事件流转成"逻辑行 + token 片段",排版规则对齐 `JSON.stringify(_, null, 2)`:
+  - 对象成员与数组元素各占一行;空对象 `{}`、空数组 `[]` 不换行;字符串转义与 `JSON.stringify` 一致;
+  - **数字字面量在扫描时局部归一化**(`Number(tok)` → `String(...)`),保证与 P1 路径输出等价。
+- 消费者 B 就是 §7.12.2a 的族解析器(IR 增量构建)。
+- **两侧共用同一个扫描器 → 不会出现"两套解析逻辑给出不同结果"的漂移**。
 
 #### 7.13.4 大 JSON 的工作流(局部优先)
 
@@ -595,15 +702,36 @@ JSON.parse(全文) → JSON.stringify(parsed, null, 2)(全文缩进) → split('
 #### 7.13.6 一致性保证与测试
 
 - **P1 与 P2 的输出必须等价**:同一份 JSON,两条路径产出的逻辑行文本逐行相同(数字归一化已对齐)。单测:一组夹具(含嵌套数组/对象、字符串转义、unicode、数字各种写法、空容器)→ 两条路径逐行对比。
-- 扫描器单测:提前停止后从 `nextOffset` 续扫,结果与一次性扫完相同;`depth` 正确;坏 JSON(截断)不抛未捕获异常,返回已完成部分 + `done:false`。
+- **扫描器单测**:
+  - 事件流正确性:每种 JSON 值类型产出正确事件;`start`/`end` 偏移能切回原文对应片段。
+  - 提前停止:消费方提前 `return` → 生成器随之结束,已产出事件不丢失;从 `nextOffset` 续扫,拼接结果与一次性扫完相同。
+  - **截断/非法 JSON** → 正常结束事件流 + `truncated` 标志,**不抛未捕获异常**。
+  - 深度正确:嵌套深度与 `JSON.stringify` 缩进层级一致。
+  - 性能护栏:10MB 夹具下"只扫前 100 行"的耗时与"扫完全文"耗时之比应显著更小(粗断言,如 < 1/10)。
+- **族解析器单测**:喂事件流 → 断言 IR(见 §7.12.7)。
 - e2e:10MB 级 body 打开 → 断言首屏渲染延迟可控、可视窗 DOM 行数远小于总行数、滚动到中部内容正确(证明不是全文处理)。
 
 #### 7.13.7 取舍与边界
-
-- 增量扫描器是**新写的 JSON 词法分析器**(约 300–400 行),必须严格对齐 `JSON.stringify` 的排版与转义规则 → 有实现风险,靠 §7.13.6 的等价性单测兜住。
-- **只在"JSON tab / 原文 tab"的大 JSON 路径启用**;族专用查看器仍走全量 parse(语义需要)。
+- 增量扫描器是**新写的 JSON 词法分析器**(约 350–450 行),必须严格对齐 `JSON.stringify` 的排版与转义规则 → 有实现风险,靠 §7.13.6 的等价性单测兜住。
+- **JSON tab / 原文 tab / 族专用结构化视图三者共用这一个扫描器**——不存在"两套解析逻辑给出不同结果"的漂移。
 - 纯文本与 SSE 原始流**不需要**这套(逐行着色天然局部)。
 - 若实现中 P2 的等价性单测过不了,退路是:P2 只在**原文 tab**(不缩进)使用,`JSON` tab 在超限时统一提示"内容过大,请用原文 tab 查看"。
+
+### 7.15 待定项(需需求方拍板,其余部分已定稿)
+
+**待定 1:响应侧要不要一并抓"客户端侧(转换后)"字节?**
+- 现状:抓的是**上游原始字节**。转换部署(`anthropic-compat → openai`)下,客户端收到的是 Anthropic 形态,而抓包里是 OpenAI 形态 → 结构化视图给的是上游对象,V4 不可达。
+- 选项 A(**本设计默认**):只展示上游形态,验收口径改为"与**上游** SDK 对齐";抓包体积与写路径不变。
+- 选项 B:写路径增加一道 tee,把**转换后**的响应字节也落盘(新增字段)→ 能看到 SDK 真正收到的对象;代价:响应侧抓包体积接近翻倍、写路径改动更大、需重跑既有抓包测试。
+
+**待定 2:CSP 取舍——三处纯逻辑是"两份实现"还是"放宽 CSP 外链"?**
+- 涉及三处:SSE 组装器(§7.6)、族解析器(§7.12)、增量 JSON 扫描器(§7.13)。
+- 选项 A(**本设计默认**):不放宽 CSP → 三处各写两份(一份在 `src/` 供 `node --test`,一份内联在 admin.html)→ 工作量与漂移面翻倍,需要"同夹具双侧一致性"断言兜住。
+- 选项 B(**推荐**):把 CSP 放宽到 `script-src 'unsafe-inline' 'self'`,服务端新增一条静态路由把 `src/` 下的纯逻辑模块直接发给浏览器 → **三处各一份实现**,node 单测与页面跑同一个文件,漂移防线与对拍用例全部删除;代价:多一个部署文件目录(`public/js/`),CSP 放宽一档('self' 表示同源任意脚本可执行;本服务不提供用户可控脚本路径,风险可控)。
+
+**待定 3:族识别歧义时的"手动指定族"切换要不要做?**
+- 选项 A:不做 → 歧义时一律落 V7 通用 JSON,用户自己看原始 JSON。
+- 选项 B(**推荐**):做 → 「结构化」tab 位置给一个"按 Anthropic / Chat / Responses 查看"的小切换,用户可自行纠正。成本很低(一个下拉 + 切换解析器),收益是"不猜"不等于"不能用"。
 
 ## 测试
 
@@ -643,6 +771,7 @@ JSON.parse(全文) → JSON.stringify(parsed, null, 2)(全文缩进) → split('
 
 **集成(`tests/integration`)**
 - 新增 `test-capture-archive-integration.js`:起服务 → 造一个含若干记录的 zstd 抓包文件 → 依次调 `/files`、`/archive`、`/archive/record`、`/archive/search`、`/body`,断言状态码与内容;未提权时 sudo 接口 403。
+  - **夹具关键**:抓包文件必须**先收尾**才能扫出内容(§7.2:未收尾文件盘上 0 字节)→ 造完记录后**先停止抓包**(`disable()` / `closeCurrent()`)再扫描。不收尾直接扫会扫出 0 条(仓库既有单测 `tests/unit/test-capture.js:299` 也是先 `await capture.closeCurrent(s)` 才读盘)。
 - **扫描期间代理不卡**:发起 `/archive` 扫描的同时并发打代理接口,断言代理响应延迟不因扫描而显著劣化(粗阈值:扫描期间代理请求仍能在秒级返回),证明分片让出生效。
 
 **e2e(Playwright)**
@@ -681,6 +810,10 @@ JSON.parse(全文) → JSON.stringify(parsed, null, 2)(全文缩进) → split('
 | **截断 body 无法结构化** | 截断处 JSON 不完整是常态 → `结构化` tab 明确提示"内容被截断,请看 `原文` tab",不静默空白 |
 | **自写 JSON 词法扫描器可能与 `JSON.stringify` 排版不一致** | 增量路径与现状路径的**逐行等价性单测**(§7.13.6)兜底;过不了就退:增量路径只服务 `原文` tab,`JSON` tab 超限时提示改看原文 |
 | **大 JSON 首屏仍需扫描前缀**(无法随机跳) | 扫描是纯字符级(不 parse),比现状便宜一个量级;后台分片进行,已扫部分可先看;索建成后可任意跳转 |
+| **归档页只能读"已收尾"文件**(实测:未收尾文件盘上 0 字节) | 归档页定位为**事后工具**;活动文件显示"仍在写入,窗口停止后完整";`/body` 的磁盘回落对活动文件无效(走内存路径) |
+| **抓的是上游字节,客户端收到的形态不在抓包里** | 响应侧口径统一为"上游形态";§7.15 待定项 1 决定是否一并抓客户端侧字节 |
+| **族识别在结构歧义时可能落 V7** | 端点协议作权威信号(配置接口已暴露);歧义时提供"按 X 族查看"手动切换,不猜也不堵死 |
+| **CSP 若不放宽 → 三处纯逻辑各两份实现**(SSE 组装 / 族解析器 / 扫描器) | §7.15 待定项 2:建议放宽 CSP 到 `script-src 'unsafe-inline' 'self'`,三处共用 `src/` 一份实现,单测与页面同源 |
 | **时间线 DOM 量**(长对话) | 块数护栏(消息 ≤500、段 ≤5000),超出截断显示 + 给"在新页面查看" |
 | 落盘格式新增字段影响旧文件 | 旧文件缺 `captureFile` 不影响读取(归档按扫描器实际行号);缺字段时大包按钮降级为 id 路径,查不到磁盘位置则明确提示去归档页手找 |
 | 页面体积继续膨胀(admin.html 已 231KB) | 新代码集中在一段,不再拆文件(拆了要改 CSP + 部署) |
