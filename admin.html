@@ -148,7 +148,7 @@ button:disabled { opacity: 0.6; cursor: default; }
 .ep-toolbar > p { flex-basis: 100%; margin: 0; }
 .warn-banner { color: var(--warn-fg); font-size: 13px; margin: 10px 0 0; }
 .flex-spacer { flex: 1 1 auto; }
-.btn-sm { padding: 3px 10px; font-size: 12px; border-radius: 6px; }
+.btn-sm { padding: 3px 10px; font-size: 12px; border-radius: 6px; min-height: 28px; } /* min-height:纯图标钮（↑/↓）触控命中区保底 */
 .btn-danger { background: transparent; color: var(--danger-fg); border: 1px solid var(--danger-fg); }
 .btn-plain { background: var(--badge-bg); color: var(--badge-fg); }
 input[type="checkbox"], input[type="radio"] {
@@ -160,6 +160,8 @@ input[type="checkbox"], input[type="radio"] {
 .cell-check { width: 30px; text-align: center; }
 .cell-ops { white-space: nowrap; }
 .cell-ops .btn-sm { margin-left: 4px; }
+/* 映射表 pattern/target_model 列换行：长正则/长模型名不断行会撑爆横向滚动（全局 th,td nowrap 不动） */
+.cell-wrap { white-space: normal; word-break: break-all; }
 .row-match td { background: var(--accent-bg); }
 .regex-flag { color: var(--danger-fg); font-size: 12px; margin-left: 6px; }
 /* 端点/映射编辑模态 */
@@ -348,7 +350,7 @@ body[data-mode="log"] .container { padding: 0; }
         <!-- 编辑工具栏：sudoEnabled && endpointsFileAvailable 才显示（驱动显隐见 renderEditGate） -->
         <div id="ep-toolbar" class="card ep-toolbar hidden">
             <button type="button" id="ep-add">＋新增端点</button>
-            <input type="text" id="ep-filter" placeholder="筛选 pattern / target_model…" aria-label="筛选映射行">
+            <input type="text" id="ep-filter" placeholder="筛选 path / pattern / target_model…" aria-label="筛选映射行">
             <button type="button" id="ep-select-matches" class="btn-sm hidden">全选匹配项</button>
             <span id="ep-filter-count" class="ctrl-note"></span>
             <span class="flex-spacer"></span>
@@ -711,9 +713,9 @@ body[data-mode="log"] .container { padding: 0; }
         var tbody = document.createElement('tbody');
         mappings.forEach(function (m) {
             var tr = document.createElement('tr');
-            tr.appendChild(el('td', 'mono', m.pattern));
+            tr.appendChild(el('td', 'mono cell-wrap', m.pattern));
             tr.appendChild(el('td', 'mono', isNull(m.target_backend) ? '-' : m.target_backend));
-            var modelTd = document.createElement('td');
+            var modelTd = el('td', 'cell-wrap');
             if (isNull(m.target_model)) {
                 modelTd.appendChild(el('span', 'muted', '保留原名'));
             } else {
@@ -765,10 +767,11 @@ body[data-mode="log"] .container { padding: 0; }
     }
 
     // —— 编辑模式渲染（sudoEnabled && endpointsFileAvailable 时启用） ——
-    function actionBtn(label, title, disabled, onClick) {
+    function actionBtn(label, title, disabled, onClick, ariaLabel) {
         var b = el('button', 'btn-sm', label);
         b.type = 'button';
         b.title = title;
+        if (ariaLabel) b.setAttribute('aria-label', ariaLabel); // 纯图标钮（↑/↓）无可见文本，读屏/测试走 aria-label
         if (disabled) b.disabled = true;
         b.addEventListener('click', function () { onClick(); });
         return b;
@@ -781,6 +784,14 @@ body[data-mode="log"] .container { padding: 0; }
         if (!ft) return false;
         var hay = (isNull(m.pattern) ? '' : m.pattern) + '\n' + (isNull(m.target_model) ? '' : m.target_model);
         return hay.toLowerCase().indexOf(ft) !== -1;
+    }
+
+    // 卡片命中：path 或任一映射行（pattern/target_model）含子串（大小写不敏感）；
+    // 只决定卡片可见性与命中计数——「全选匹配项」仍按 rowMatches 逐行选中（path 命中不卷入行）
+    function cardMatches(ep, ft) {
+        if (!ft) return false;
+        if ((isNull(ep.path) ? '' : ep.path).toLowerCase().indexOf(ft) !== -1) return true;
+        return (Array.isArray(ep.mappings) ? ep.mappings : []).some(function (m) { return rowMatches(m, ft); });
     }
 
     // 凭据展示（编辑模式）：只显示服务端基线掩码，绝不渲染 working 中用户新输入的明文；
@@ -809,17 +820,16 @@ body[data-mode="log"] .container { padding: 0; }
         var shownCards = 0, shownRows = 0;
         list.forEach(function (ep, i) {
             var rows = Array.isArray(ep.mappings) ? ep.mappings : [];
-            var hit = rows.map(function (m) { return rowMatches(m, ft); });
-            if (ft && !hit.some(Boolean)) return; // 筛选无命中行的卡片整体隐藏
+            if (ft && !cardMatches(ep, ft)) return; // 筛选（path/行均）无命中的卡片整体隐藏
             shownCards++;
-            shownRows += hit.filter(Boolean).length;
+            shownRows += rows.filter(function (m) { return rowMatches(m, ft); }).length; // 行高亮/计数仍按行级命中
             var card = el('div', 'card endpoint-card');
 
             var head = el('div', 'ep-head');
             head.appendChild(el('h3', 'endpoint-path mono', ep.path));
             var acts = el('div', 'ep-actions');
-            acts.appendChild(actionBtn('↑', '上移该端点（顺序敏感，首中生效）', i === 0, function () { moveEndpoint(i, -1); }));
-            acts.appendChild(actionBtn('↓', '下移该端点', i === list.length - 1, function () { moveEndpoint(i, 1); }));
+            acts.appendChild(actionBtn('↑', '上移该端点（顺序敏感，首中生效）', i === 0, function () { moveEndpoint(i, -1); }, '上移该端点'));
+            acts.appendChild(actionBtn('↓', '下移该端点', i === list.length - 1, function () { moveEndpoint(i, 1); }, '下移该端点'));
             acts.appendChild(actionBtn('编辑', '编辑端点', false, function () { openEndpointEditor(i); }));
             acts.appendChild(actionBtn('复制', '复制端点（凭据三态“保持不变”将继承被复制源现值）', false, function () { copyEndpoint(i); }));
             acts.appendChild(actionBtn('删除', '删除端点', false, function () { deleteEndpoint(i); }));
@@ -906,11 +916,11 @@ body[data-mode="log"] .container { padding: 0; }
             });
             tdSel.appendChild(cb);
             tr.appendChild(tdSel);
-            var patTd = el('td', 'mono', m.pattern);
+            var patTd = el('td', 'mono cell-wrap', m.pattern);
             try { new RegExp(m.pattern); } catch (e) { patTd.appendChild(el('span', 'regex-flag', '正则无效')); }
             tr.appendChild(patTd);
             tr.appendChild(el('td', 'mono', isNull(m.target_backend) ? '-' : m.target_backend));
-            var modelTd = document.createElement('td');
+            var modelTd = el('td', 'cell-wrap');
             if (isNull(m.target_model)) {
                 modelTd.appendChild(el('span', 'muted', '保留原名'));
             } else {
@@ -920,8 +930,8 @@ body[data-mode="log"] .container { padding: 0; }
             var opsTd = el('td', 'cell-ops');
             opsTd.appendChild(actionBtn('编辑', '编辑映射', false, function () { openMappingEditor(i, mi); }));
             opsTd.appendChild(actionBtn('删除', '删除映射', false, function () { deleteMapping(i, mi); }));
-            opsTd.appendChild(actionBtn('↑', '上移该映射（首中语义靠前优先）', mi === 0, function () { moveMapping(i, mi, -1); }));
-            opsTd.appendChild(actionBtn('↓', '下移该映射', mi === rows.length - 1, function () { moveMapping(i, mi, 1); }));
+            opsTd.appendChild(actionBtn('↑', '上移该映射（首中语义靠前优先）', mi === 0, function () { moveMapping(i, mi, -1); }, '上移该映射'));
+            opsTd.appendChild(actionBtn('↓', '下移该映射', mi === rows.length - 1, function () { moveMapping(i, mi, 1); }, '下移该映射'));
             tr.appendChild(opsTd);
             tbody.appendChild(tr);
         });
@@ -2171,10 +2181,31 @@ body[data-mode="log"] .container { padding: 0; }
         setHidden(bulkNote, !text);
     }
 
+    // 批量栏显示时容器底 padding = 栏实高 + 余量（末尾内容不被盖住）；隐藏恢复静态 110px。
+    // 栏高随窄屏换行/注记行出现而变——ResizeObserver（单例，创建后复用）监听尺寸变化实时重算；
+    // 观察器不可用（老旧环境/构造抛错）则退化为显示/隐藏时刻的单次静态避让。
+    var bulkBarRO = null;
+    function applyBulkPad(h) {
+        var c = document.querySelector('.container');
+        if (c) c.style.paddingBottom = h == null ? '110px' : (h + 24) + 'px';
+    }
+    function syncBulkPad(barVisible) {
+        applyBulkPad(barVisible ? bulkBar.offsetHeight : null);
+        if (barVisible && !bulkBarRO && typeof ResizeObserver === 'function') {
+            try {
+                bulkBarRO = new ResizeObserver(function () {
+                    if (!bulkBar.classList.contains('hidden')) applyBulkPad(bulkBar.offsetHeight);
+                });
+                bulkBarRO.observe(bulkBar);
+            } catch (e) { bulkBarRO = null; }
+        }
+    }
+
     function renderBulkBar() {
-        if (!canEdit() || selected.size === 0) { hide(bulkBar); return; }
+        if (!canEdit() || selected.size === 0) { hide(bulkBar); syncBulkPad(false); return; }
         bulkCount.textContent = '已选 ' + selected.size + ' 项映射';
         show(bulkBar);
+        syncBulkPad(true);
     }
 
     function fillBulkBackend() {

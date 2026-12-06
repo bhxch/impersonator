@@ -235,3 +235,30 @@ test('Playground 模态:打开现拉端点、解析映射生效', async ({ page 
     await page.keyboard.press('Escape');                                 // 无脏 → 直关
     await expect(page.locator('#playground-modal')).not.toBeVisible();
 });
+
+// Task 11:筛选扩为 path/pattern/target_model——path 命中只显卡不选行（全选匹配项仍按行级
+// rowMatches），行级命中才卷入批量。serial 尾态:/mock/e2e 存在（映射 target_model=tmp-model，
+// 不含 path 串）→ path 筛选零行命中;/mock/v1 行含 renamed-model（批量换名波及双端点）→ 行级命中。
+test('path 筛选:整卡可见且全选匹配项不卷入行', async ({ page }) => {
+    await loginAndSudo(page, creds);  // 简报笔误省 creds 参数:helpers/ui.js 的 loginAndSudo 必传
+    await page.locator('#ep-filter').fill('/mock/e2e');
+    await expect(page.locator('#endpoints-list .endpoint-card', { hasText: '/mock/e2e' })).toBeVisible();
+    await page.locator('#ep-select-matches').click();
+    await expect(page.locator('#bulk-bar')).toBeHidden();          // path 命中零行选中
+    await page.locator('#ep-filter').fill('renamed-model');        // 行级命中 → 选中生效
+    await page.locator('#ep-select-matches').click();
+    await expect(page.locator('#bulk-bar')).toBeVisible();
+});
+test('箭头按钮 a11y 与 bulk-bar 动态避让', async ({ page, browser }) => {
+    await loginAndSudo(page, creds);  // 同上:简报省 creds 参数,按 helpers 签名补齐
+    const up = page.locator('#endpoints-list .endpoint-card button[title*="上移"]').first();
+    await expect(up).toHaveAttribute('aria-label', /.+/);
+    const ctx = await browser.newContext({ viewport: { width: 375, height: 667 } });
+    const p2 = await ctx.newPage();
+    await loginAndSudo(p2, creds);
+    await p2.locator('#ep-filter').fill('renamed-model');
+    await p2.locator('#ep-select-matches').click();
+    const pad = await p2.evaluate(() => parseFloat(getComputedStyle(document.querySelector('.container')).paddingBottom));
+    const barH = await p2.evaluate(() => document.querySelector('#bulk-bar').offsetHeight);
+    expect(pad, '容器底 padding 须 ≥ bulk-bar 实高+余量').toBeGreaterThanOrEqual(barH);
+});
