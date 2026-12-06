@@ -27,6 +27,14 @@ fs.writeFileSync(endpointsFile, JSON.stringify([
 ], null, 2));
 
 const envFile = path.join(tmp, 'imp.env');
+// 节假日数据源指本地夹具目录(当年/次年各一份),服务启动即读本地不再打 jsDelivr,e2e 全程离线
+const holidayDir = path.join(tmp, 'holiday-cn');
+fs.mkdirSync(holidayDir, { recursive: true });
+const Y = new Date().getFullYear();
+for (const y of [Y, Y + 1]) {
+    fs.writeFileSync(path.join(holidayDir, `${y}.json`),
+        JSON.stringify({ days: [{ name: 'e2e-off', date: `${y}-05-01`, isOffDay: true }] }));
+}
 fs.writeFileSync(envFile, [
     `LISTEN_PORT=${LISTEN_PORT}`,
     `ADMIN_PASSWORD=${ADMIN_PASSWORD}`,
@@ -35,6 +43,7 @@ fs.writeFileSync(envFile, [
     `ENDPOINTS_FILE=${endpointsFile}`,
     `CAPTURE_DIR=${captureDir}`,
     'CAPTURE_MAX_BODY=1048576',
+    `HOLIDAY_CN_SOURCE=${holidayDir}`,
     `BACKENDS=${JSON.stringify({ mock: { target: `http://127.0.0.1:${MOCK_PORT}`, protocol: 'openai' } })}`,
 ].join('\n'));
 
