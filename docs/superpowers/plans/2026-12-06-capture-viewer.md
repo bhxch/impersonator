@@ -484,7 +484,12 @@ what: scan() 生成器产出 begin/end/key/string/number/bool/null 事件，事�
 **Interfaces:**
 - Consumes: Task 3 的 `scan` / `scanAll`
 - Produces: `src/viewer/json-scan.js` 新增导出
-  - `toLogicalLines(text)` → `{ lines: [ { text, tokens, srcStart, srcEnd, indent } ], truncated }`
+  - `toLogicalLines(text, options)` → `{ lines: [ { text, tokens, srcStart, srcEnd, indent } ], truncated, partial }`
+    - `truncated` = **只表示"输入本身非法/未闭合"**（与 `scanAll` 同义）。**早停时为 false**（"未证明非法"）。
+    - `partial` = **因 `options.maxLines` 早停,未覆盖全文**。
+    - 两个字段必须可区分:下游要判断"body 内容被截断"不能看 `truncated`（那是 JSON 文本自身的合法性),
+      要看抓包侧的 `X-Capture-Truncated` 响应头。
+    - `options.maxLines`:可选;`undefined`/非数值 = 不限;`0` = 零行(不是"不限")。
     - `text` = 该逻辑行的完整文本(缩进 + 内容),对齐 `JSON.stringify(_, null, 2)`。
     - `tokens` = `[{ cls, text }]`,`cls ∈ 'jv-key'|'jv-str'|'jv-num'|'jv-lit'|'jv-pun'|null`;`null` 表示纯文本片段。
     - **`srcStart` / `srcEnd` = 该逻辑行覆盖的原文区间**(不含缩进),`indent` = 该行缩进层数。
@@ -1923,9 +1928,16 @@ Expected: FAIL —— 页面与 tab 不存在。
 
 - `/_admin/capture/body` 模式:读 `?id=&file=&side=` → `GET /api/capture/body?id=&file=&side=` → `resp.text()` 取正文;读 `X-Capture-Truncated` / `X-Capture-Bytes` 决定文案与体量展示。
 - 文本按行起点偏移数组(`Uint32Array`)索引,可视窗惰性切行;**不预切全量行数组**。
-- **大 JSON 的随机访问靠"行区间索引",不靠字节偏移续扫**:用 `toLogicalLines` 产出的每行
-  `srcStart`/`srcEnd`/`indent` 建索引 → 渲染第 k 行 = 取原文切片 + 缩进 + 着色。
-  （扫描器不支持从任意偏移续扫——那需要恢复容器栈,不在其接口内。）
+- **大 JSON 的随机访问靠"行索引",不靠字节偏移续扫**（扫描器不支持从任意偏移续扫——那需要恢复
+  容器栈,不在其接口内）。两种模式:
+  - **行索引存每行的 pretty `text`**（内存与 body 同量级）→ 可拖动滚动条随机跳到任意 pretty 位置,
+    渲染与全量路径**逐字一致**;
+  - **总量超预算**（建议 64MB pretty 文本）→ 只存行号不存 text,**降级为顺序增量加载**
+    （滚到哪里扫到哪里,不支持拖动跳转),页面明示"内容过大,已切换为顺序加载"。
+- **原文 tab** 始终按原文换行位置精确切片（原文即原文,不存在 pretty/原文不一致问题）。
+- **不要用 `srcStart`/`srcEnd` 切片重拼 pretty 行**:原文切片保留 `1.0`（pretty 是 `1`）、缺 `: ` 后的
+  空格,与全量路径不等价。`srcStart`/`srcEnd`/`indent` 保留为"每行覆盖的原文区间 + 缩进"元数据,
+  不是任何渲染路径的前置条件。
 - JSON tab 用 `ViewerJsonScan.toLogicalLines` 的增量路径(大文本时只扫到可视窗)。
 - 无 `id` → "缺少定位参数"空态;404 → 按服务端返回的 error 区分三种文案(未收尾 / 未落盘 / 旧格式)。
 
