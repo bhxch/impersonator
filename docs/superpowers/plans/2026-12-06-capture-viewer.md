@@ -484,9 +484,12 @@ what: scan() 生成器产出 begin/end/key/string/number/bool/null 事件，事�
 **Interfaces:**
 - Consumes: Task 3 的 `scan` / `scanAll`
 - Produces: `src/viewer/json-scan.js` 新增导出
-  - `toLogicalLines(text)` → `{ lines: [ { text, tokens } ], truncated }`
+  - `toLogicalLines(text)` → `{ lines: [ { text, tokens, srcStart, srcEnd, indent } ], truncated }`
     - `text` = 该逻辑行的完整文本(缩进 + 内容),对齐 `JSON.stringify(_, null, 2)`。
     - `tokens` = `[{ cls, text }]`,`cls ∈ 'jv-key'|'jv-str'|'jv-num'|'jv-lit'|'jv-pun'|null`;`null` 表示纯文本片段。
+    - **`srcStart` / `srcEnd` = 该逻辑行覆盖的原文区间**(不含缩进),`indent` = 该行缩进层数。
+      → 大 body 页的行索引存这三项即可**随机渲染任意行**,**不需要"从字节偏移续扫"**
+      （续扫需要恢复容器栈,扫描器接口不承载该状态;见 ledger Ruling 5）。
   - `formatScalar(event)` → `{ cls, text }`:字符串 → `{cls:'jv-str', text: JSON.stringify(value)}`;数字 → `{cls:'jv-num', text: JSON.stringify(Number(raw))}`;bool/null → `{cls:'jv-lit', text: String(value)}`。
 
 - [ ] **Step 1: 写失败的测试**
@@ -1920,6 +1923,9 @@ Expected: FAIL —— 页面与 tab 不存在。
 
 - `/_admin/capture/body` 模式:读 `?id=&file=&side=` → `GET /api/capture/body?id=&file=&side=` → `resp.text()` 取正文;读 `X-Capture-Truncated` / `X-Capture-Bytes` 决定文案与体量展示。
 - 文本按行起点偏移数组(`Uint32Array`)索引,可视窗惰性切行;**不预切全量行数组**。
+- **大 JSON 的随机访问靠"行区间索引",不靠字节偏移续扫**:用 `toLogicalLines` 产出的每行
+  `srcStart`/`srcEnd`/`indent` 建索引 → 渲染第 k 行 = 取原文切片 + 缩进 + 着色。
+  （扫描器不支持从任意偏移续扫——那需要恢复容器栈,不在其接口内。）
 - JSON tab 用 `ViewerJsonScan.toLogicalLines` 的增量路径(大文本时只扫到可视窗)。
 - 无 `id` → "缺少定位参数"空态;404 → 按服务端返回的 error 区分三种文案(未收尾 / 未落盘 / 旧格式)。
 
