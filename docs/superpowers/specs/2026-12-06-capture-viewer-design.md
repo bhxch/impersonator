@@ -1,4 +1,4 @@
-# 抓包观测增强：body 高亮 / SSE 双视图 / 大包独立页 / 落盘归档浏览页(全设计)
+# 抓包观测增强：body 高亮与族专用查看器 / SSE 三视图 / 大包独立页 / 落盘归档浏览页(全设计)
 
 日期:2026-12-06
 状态:待批准(方案已与需求方对齐:归档读取=A 顺序扫描+内存环形缓冲;SSE 自动识别协议;大包内存优先回落磁盘)
@@ -11,11 +11,13 @@
 2. **SSE 响应没有组装结果**。抓的是上游原始字节(OpenAI chunk 流或 Anthropic 事件流都可能是;协议转换场景抓的是转换前的上游流),页面只给一个 `stream` 徽标,body 原样当文本显示。想看"这条流最终说了什么"必须自己读几百个 `content_block_delta`。
 3. **大体量只能下载**。超限 body 给的是下载按钮,没有"就地细看"的出口;而且现有 `mountJsonViewer` 只服务 JSON,非 JSON 大文本、SSE 原始流都没有虚拟滚动视图。
 4. **落盘抓包结果完全无法在网页上看**。`src/capture.js` 把记录以 JSON 行写进 `capture-YYYYMMDD-NNN.zst`(zstd 单流),但**没有任何读取接口**——出了事只能 SSH 上机器手工 `zstd -dc` 翻文件。
+5. **报文没有"专门设计"的呈现**。AI 网关的报文有明确的协议族(Anthropic Messages / OpenAI Chat / OpenAI Responses),需求方要求能识别出的请求值与返回值给出**针对性设计**的样式,"大体相同略有差异",且**有别于普通 JSON 和普通文本**——共八种查看器(§7.12)。
 
 ## 目标
 
 - G1 抓包详情内 body 默认带语法高亮(JSON 着色;SSE 原始流按行着色;非 JSON 纯文本不着色)。
-- G2 SSE 响应提供两种视图:**原始事件流** 与 **组装后的完整 JSON**(自动识别 Anthropic / OpenAI chat / OpenAI responses 三族,组装结果含 usage 等结构信息,与官方 SDK 最终收到的结构对齐)。
+- G1b **族专用查看器**:能识别出的请求值/返回值给出针对性设计的**结构化时间线**(Anthropic Messages / OpenAI Chat / OpenAI Responses 六种样式),与通用 JSON、纯文本共八种查看器(§7.12)。
+- G2 SSE 响应提供三个视图:**结构化**(族专用时间线)/ **组装后的完整 JSON** / **原始事件流**(自动识别 Anthropic / OpenAI chat / OpenAI responses 三族,组装结果含 usage 等结构信息,与官方 SDK 最终收到的结构对齐)。
 - G3 所有大体量文本走虚拟滚动:body 内联全文、SSE 两视图、大 body 独立页、归档记录列表。
 - G4 被截断或超大的 body / SSE 提供"在新页面查看"按钮(与就地虚拟滚动并存),新页面用虚拟滚动渲染。
 - G5 新增归档浏览页:选 zstd 文件 → 顺序浏览记录 → 筛选(状态码/时间/是否截断)→ 正文关键词搜索 → 导出单条记录。
@@ -58,6 +60,8 @@
 - B(否)**会话级临时明文文件**:全量解压到同目录临时 `.jsonl`(0600)建行偏移索引,随机访问 O(1)。否的原因:明文报文落盘(违反反目标)+ 磁盘占用翻倍(解压后可达 GB 级)+ 需写清理逻辑。
 - C(否)**改落盘格式为每记录一 zstd 帧**:写盘时每条独立压帧并记 (帧偏移,帧长),读时单帧解压 → O(1) 随机访问且无明文。否的原因:动生产写路径(需大范围回归)、旧单帧文件要降级顺序扫、每条独立压缩压缩率略降;A 已能满足需求,C 留作将来升级路径。
 - **SSE 组装:自动识别事件族**(需求方明确:不需要外部指定协议)。识别 Anthropic messages / OpenAI chat completions / OpenAI responses 三族,任一族匹配即按该族口径组装;认不出则退回"事件列表 + 文本拼接",不硬猜。
+- **族专用查看器:纯结构化时间线 + 三个 tab**(需求方选定)。三档 tab 固定为 `结构化 | JSON | 原文`;`结构化` 是该族的消息时间线(卡片式,最像聊天界面、最好读),`JSON` 保留原始 JSON 高亮供核对,`原文` 是原始字节。共八种查看器 = 六个族专用 + 通用 JSON + 纯文本(§7.12)。
+  - 否掉的替代:**只换主题色与字段分组的 JSON 高亮**(改动最小,但达不到"更美观、专门设计"的要求);**摘要卡 + 字段感知 JSON 树**(比纯时间线保守,不够"有别于普通 JSON")。
 - **大 body 来源:内存优先、回落磁盘**(需求方选定)。
 - **新页面形态:单 HTML 多模式**。新增 `/_admin/archive`(归档浏览)与 `/_admin/capture/body`(大包查看)两个模式,不新增 HTML 文件、不改部署流程。
 - **页面内纯逻辑靠 Playwright `page.evaluate` 测**,不引入外链脚本(避免放宽 CSP)。
@@ -179,11 +183,27 @@ opts = {
 - **行高恒定**的前提保持:所有行一律 `height/line-height: 20px`;超长行横向溢出由 `.jv-line` 的 `overflow-x` 承担(现状行为,不改)。
 - 现有 `mountJsonViewer` 保留为该通用实现的一个薄封装(`getLine = i => lines[i]`,`highlight = tokenizeJsonLine`),行为不变。
 
-### 7.5 前端:body 渲染分级(高亮 + 虚拟滚动 + 新页面出口)
+### 7.5 前端:body 呈现(tab 组 + 分级渲染)
 
-现状内联 body 是 `buildBodyPre`(admin.html:3718)→ 纯文本 `<pre>`。改为**分级呈现**,依据是**渲染成本**(行数与字节数),不是 `CAPTURE_MAX_BODY`:
+现状内联 body 是 `buildBodyPre`(admin.html:3718)→ 纯文本 `<pre>`。改为**两级结构**:
+- **外层:tab 组**——每个 body 段下面一排 tab,决定"用哪种视图看这份内容"。
+- **内层:分级渲染**——决定"这份内容怎么画出来才不卡"(内联直渲 / 虚拟滚动 / 跳新页面)。
 
-| 呈现 | 条件 | 方式 |
+**外层:tab 组**
+
+| tab | 语义 | 请求侧 | 响应侧(SSE) | 响应侧(非 SSE) |
+|---|---|---|---|---|
+| `结构化` | **族专用时间线**(§7.12);未识别出族则该 tab 不出现 | 请求体解析出的消息时间线 | 事件组装出的族专用时间线 | 族专用对象视图 |
+| `JSON` | JSON 形态,语法高亮 + 虚拟滚动 | 原始请求体 pretty | **组装结果**(高亮),标注"由 N 个事件组装" | 原始响应体 pretty |
+| `原文` | 原始字节,逐行(不 pretty) | 原始请求体文本 | **原始事件流**(行级着色) | 原始响应体文本 |
+
+- 三档固定顺序 `结构化 | JSON | 原文`;`结构化` 仅在识别成功时出现(其余两档永远有)。
+- 切 tab 不重新取数(内容已在内存),只切换渲染。
+- `原文` 档是"所见即所抓"的锚点:截断的 body 在这里能看到截断边界。
+
+**内层:分级渲染**(依据渲染成本,行数与字节数,不是 `CAPTURE_MAX_BODY`)
+
+| 档 | 条件 | 方式 |
 |---|---|---|
 | ① 内联直渲 | 字节 ≤ `CAP_INLINE_BYTES`(定 64KB)**且** 行数 ≤ `CAP_INLINE_LINES`(定 2000) | pretty(若合法 JSON)+ **高亮** `<pre>` |
 | ② 预览 + 就地虚拟滚动 | 超出 ① 且字节 ≤ `CAP_SCROLL_MAX`(定 8MB) | 64KB 高亮预览 + "查看全文"按钮 → 点击后**虚拟滚动查看器**(泛化版)+ 高亮 |
@@ -192,6 +212,8 @@ opts = {
 
 - ② 与 ③ 不互斥:一个被截断的 1MB body **既有**就地虚拟滚动**也有**新页面两个出口。
 - 字节 > `CAP_SCROLL_MAX`(8MB)时不给 ②(就地渲染代价过高),只留 ③ + ④。
+- **`结构化` tab 另设块数护栏**:消息块 ≤ 500、段 ≤ 5000;超出只渲染前 N 条并提示"内容过多,已截断显示" + 给"在新页面查看"按钮(否则一个 5000 条消息的请求会建出上万个 DOM 节点)。
+- **`结构化` tab 的产物是 DOM 树,不是文本**,故不受"字节/行数"口径约束,但受块数护栏约束。
 
 **必须修掉的既有卡顿路径**:现状点击"查看全文"时,非 JSON 且 ≤2MB 的分支会走 `buildBodyPre(full, true)` —— 把**整份 1MB 纯文本塞进一个 `<pre>`**(admin.html:3792)。默认 `CAPTURE_MAX_BODY=1MB` 时,一个 3MB JSON 被截到 1MB → 截断后不是合法 JSON → 正好落进这条路径 → 一次建 1MB 文本节点,页面明显卡顿。**本设计把该分支改为一律走虚拟滚动查看器**(②),任何体量都不再整份进 `<pre>`。
 
@@ -219,8 +241,9 @@ opts = {
 - 判据用记录里的 `responseContentType`(归档元数据投影)或详情记录里的 `responseHeaders`。
 
 **视图切换**
-- 详情区顶部出现两个 tab:`原始事件流` / `组装结果`。
-- 默认停在**原始事件流**(忠实呈现上游字节);组装失败或认不出协议时,组装 tab 显示明确原因并禁用/降级。
+- SSE 响应的 tab 编排沿用 §7.5 的统一三档:`结构化`(族专用时间线,认不出族时降级为事件列表)/ `JSON`(**组装结果**,标注"由 N 个事件组装")/ `原文`(原始事件流)。
+- 默认停在**`结构化`**——用户多数时候想看的是"这条流最终说了什么";要核对字节时切 `原文`。
+- 组装失败或认不出协议时,`结构化` tab 显示明确原因(事件列表 / 原因),`JSON` tab 同步禁用。
 
 **原始事件流视图**
 - 按行拆,逐行着色:
@@ -310,7 +333,7 @@ opts = {
 **记录列表**:
 - 固定行高虚拟滚动(§7.4),行内容:`[时间] 状态 方法 路径 → 端点@后端 模型 耗时 大小 截断标记`。
 - 数据按需分页拉取(`offset`/`limit`),未加载的行显示占位骨架。
-- 点击行 → 右下详情面板(与抓包页详情同构:headers 三段 + body 段 + SSE 双视图),详情走 `/archive/record`。
+- 点击行 → 右下详情面板(与抓包页详情同构:headers 三段 + body 段 + body 的三档 tab 组),详情走 `/archive/record`。
 - 选中行给"导出 JSON"按钮 → `/archive/record?…&download=1`。
 
 **空态/错误态**:
@@ -356,6 +379,148 @@ opts = {
   - 修法:抽出**纯路径解析**函数(只算路径、不做 IO),`resolveCaptureDir` 改为"纯解析 + mkdir";归档模块用纯解析版,目录不存在时返回空列表 + `available` 标志。
 - **归档扫描不得阻塞事件循环**:见 §7.2(异步分片)。
 
+### 7.12 族专用查看器(八种样式)
+
+需求:能识别出的返回值/请求值要有**针对性设计**的样式,"大体相同略有差异",且**有别于普通 JSON 和普通文本**。
+
+#### 7.12.1 八种查看器
+
+| # | 查看器 | 载体 | 识别对象 |
+|---|---|---|---|
+| V1 | Anthropic Messages 请求体 | `requestBody` | `{model, messages[], system, tools[]}` |
+| V2 | OpenAI Chat 请求体 | `requestBody` / `upstreamRequestBody` | `{model, messages[], tools[], stream_options}` |
+| V3 | OpenAI Responses 请求体 | `requestBody` / `upstreamRequestBody` | `{model, input[], instructions, tools[]}` |
+| V4 | Anthropic 响应对象 | `responseBody`(非流式)/ SSE 组装结果 | message 对象 `{type:'message', content[]}` |
+| V5 | OpenAI Chat 响应对象 | `responseBody`(非流式)/ SSE 组装结果 | `{object:'chat.completion', choices[]}` |
+| V6 | OpenAI Responses 响应对象 | `responseBody`(非流式)/ SSE 组装结果 | `{object:'response', output[]}` |
+| V7 | 通用 JSON | 任何未识别为上述的 JSON body | 高亮 + 虚拟滚动(§7.5 ①/②) |
+| V8 | 纯文本 | 任何非 JSON body | 逐行,不着色 |
+
+**关键复用点**:V4/V5/V6 吃的是**该族的规范对象**,来源既可以是"非流式响应体",也可以是"SSE 组装结果"——两者本就是同一种对象。于是**流式与非流式共用同一个族渲染器**,不必做两套。SSE 侧因此不需要独立的"事件时间线",事件 → 规范对象的组装已在 §7.6 定义。
+
+**顺带的好处**:协议转换场景下,`requestBody` 是 Anthropic 形态(V1)、`upstreamRequestBody` 是 OpenAI chat 形态(V2)——两个专用视图并排,能直接看出**转换改了什么**(模型名、system 怎么搬、tools 怎么转)。
+
+#### 7.12.2 统一中间表示(IR)与"解析各异、渲染唯一"
+
+**不要写六套渲染逻辑**。各族解析器把各自的 JSON 映射到同一个 IR,渲染器只认 IR:
+
+```
+TimelineIR = {
+  family: 'anthropic' | 'openai-chat' | 'openai-responses',
+  title: 'Anthropic Messages' | ...,
+  summary: [ { label, value, kind } ],     // 摘要卡条目(kind: model|id|stop|usage|param)
+  blocks: [ {                              // 消息时间线
+      role: 'system' | 'user' | 'assistant' | 'tool',
+      segments: [ { kind: 'text'|'thinking'|'reasoning'|'tool_use'|'tool_result'|'image',
+                    text?, name?, input?, toolUseId?, content? } ],
+      meta: { id?, model?, finishReason? }
+  } ],
+  tools: [ { name, description, schema } ], // 工具清单(仅请求侧)
+  notices: [ '解析告警' ]
+}
+```
+
+- **六个解析器**:各自的 JSON → IR(这是差异所在)。
+- **一个渲染器**:IR → DOM(这是共性所在)。
+- "大体相同略有差异"由此成立:骨架、间距、卡片样式共用;差异体现在**字段口径、段落类型、结束标记、usage 别名、主题色**。
+
+#### 7.12.3 族描述表(声明式)
+
+每族一份描述,驱动字段命名与口径:
+
+```
+{
+  id: 'anthropic',
+  label: 'Anthropic Messages',
+  accent: 'var(--accent)',
+  fields: { model:'model', system:'system', messages:'messages', tools:'tools' },
+  usage:  { input:'input_tokens', output:'output_tokens' },
+  stop:   'stop_reason',
+  endEvent: 'message_stop',
+  request:  { system:'system', messages:'messages', tools:'tools', params:['temperature','max_tokens','top_p','stream'] },
+  response: { id:'id', model:'model', content:'content', stop:'stop_reason', usage:['input_tokens','output_tokens'] }
+}
+```
+- 解析器按描述表取字段,渲染器按描述表显示标签与口径。
+- 加第四个族 = 加一份描述 + 一个解析器,渲染器不动。
+
+#### 7.12.4 族识别判据
+
+**请求侧**(三族都含 `messages`,必须能区分):
+1. **Responses**:顶层有 `input`(数组或字符串)或 `instructions` → V3。
+2. **Anthropic**:有 `messages` 且命中任一 → `tools[].input_schema` 存在 / `messages[].content` 是数组且块 `type ∈ {thinking, tool_use, tool_result, image}` / 顶层有 `system` 且 `max_tokens` 必填 → V1。
+3. **Chat**:有 `messages` 且其余情况(`tools[].function.parameters`、`stream_options`、content 为字符串或 `input_text` 块) → V2。
+4. 都不命中 → V7 通用 JSON(**不猜**)。
+
+**响应侧(非流式)**:
+- `type === 'message'` 且 `content` 是数组 → V4。
+- `object === 'chat.completion'` 或有 `choices[].message` → V5。
+- `object === 'response'` 或 `type === 'response'` 且 `output` 是数组 → V6。
+- 否则 V7。
+
+**响应侧(SSE)**:沿用 §7.6 的事件结构判据(`message_start` → Anthropic;`choices[0].delta` → OpenAI chat;`type` 以 `response.` 开头 → Responses)。
+
+#### 7.12.5 六个解析器的映射细则
+
+**V1 Anthropic Messages 请求**
+- `system`(顶层,string 或 block[])→ 一个 `role:'system'` 块,块内多段 text。
+- `messages[]` → 每条一块,`role` 取原值;`content` 为 string → 单个 text 段;为数组 → 逐块映射:
+  - `text` → text 段;`thinking` → thinking 段;`tool_use` → tool_use 段(name + `input`);`tool_result` → tool_result 段(`tool_use_id` + content);`image` → image 段(只记类型与来源,不渲染二进制)。
+- `tools[]` → 工具清单(name + description + `input_schema`)。
+- 参数徽标:`temperature` / `max_tokens` / `top_p` / `stream`。
+
+**V2 OpenAI Chat 请求**
+- `messages[]` → 每条一块;`role` ∈ system/user/assistant/tool。
+- `content` string → text 段;数组 → 块 `type ∈ {text, input_text}` → text 段,`{type:'image_url'}` → image 段。
+- assistant 的 `tool_calls[]` → tool_use 段(`function.name` + `function.arguments` 字符串,尝试 `JSON.parse` 成 `input`)。
+- `role:'tool'` 的消息 → tool_result 段(`tool_call_id` + `content`)。
+- `tools[]`(`{type:'function', function:{name, description, parameters}}`)→ 工具清单。
+- 参数徽标:`temperature` / `max_tokens` / `stream` / `response_format`。
+
+**V3 OpenAI Responses 请求**
+- `instructions`(顶层 string)→ system 块。
+- `input` string → 单个 user 块;数组 → 逐项映射:
+  - `{type:'message', role, content:[{type:'input_text'|'output_text', text}]}` → 消息块 + text 段;
+  - `{type:'function_call', name, arguments}` → tool_use 段;
+  - `{type:'function_call_output', call_id, output}` → tool_result 段。
+- `tools[]`(`{type:'function', name, description, parameters}`)→ 工具清单。
+- 参数徽标:`temperature` / `max_output_tokens` / `store` / `stream`。
+
+**V4 Anthropic 响应对象**(非流式与 SSE 组装共用)
+- 摘要卡:`id` / `model` / `stop_reason` / `stop_sequence` / `usage.input_tokens` / `usage.output_tokens`。
+- `content[]` → 单一 assistant 块,块内按序:text / thinking / tool_use(tool_use 的 `input` 是对象,直接渲染)。
+
+**V5 OpenAI Chat 响应对象**
+- 摘要卡:`id` / `model` / `choices[0].finish_reason` / `usage.prompt_tokens` / `usage.completion_tokens` / `usage.total_tokens`。
+- `choices[0].message` → assistant 块:`content` → text 段;`reasoning_content`(部分厂商的思考字段)→ reasoning 段;`tool_calls[]` → tool_use 段。
+
+**V6 OpenAI Responses 响应对象**
+- 摘要卡:`id` / `model` / `status` / `incomplete_details` / `usage.input_tokens` / `usage.output_tokens`。
+- `output[]` → 逐项:
+  - `{type:'message', content:[{type:'output_text', text}]}` → assistant 块 + text 段;
+  - `{type:'reasoning', summary:[{type:'summary_text', text}]}` → reasoning 段;
+  - `{type:'function_call', name, arguments}` → tool_use 段。
+
+#### 7.12.6 渲染细节
+
+- **摘要卡**:一行徽标组——模型名、id、结束原因、token 数(输入→输出)。字段标签按族显示(`input_tokens` vs `prompt_tokens`)。
+- **消息卡**:左侧 role 徽标(每族配色:system 灰 / user 蓝 / assistant 绿 / tool 紫),右侧内容。
+  - text 段:保留换行,等宽字体。
+  - thinking / reasoning 段:默认**折叠**,标题写"思考过程(N 字)",展开看全文——避免长思考淹没主线。
+  - tool_use 段:一张"工具调用"卡,函数名 + 参数(参数是 JSON 时用高亮 + 折叠)。
+  - tool_result 段:一张"工具返回"卡,内容长时折叠。
+- **工具清单**:折叠区,列出函数名 + 描述摘要,`schema` 折叠高亮。
+- **空/异常**:
+  - 解析器抛错 → `notices` 里记原因,「结构化」tab 显示"无法解析为已知格式" + 提示切到 `JSON` tab。
+  - 截断的 body 解析必然失败(截断处 JSON 不完整)→ 明确提示"内容被截断,结构化视图不可用,请看 `原文` tab"——**这是截断场景的常态**,文案要写对。
+
+#### 7.12.7 工作量与测试
+
+- 这块是本次改动**最大的前端增量**:6 个解析器 + 1 个渲染器 + 族描述表 + 检测层,估计 800–1200 行。
+- **解析器必须是纯函数**(输入 JSON 字符串 → IR),无 DOM 依赖 → 可进 `src/` 供 `node --test` 覆盖(与 §测试 里 SSE 组装的两份实现取舍同源,一并定)。
+- 测试:每族至少 2 个夹具(典型 + 变体:多轮 / 带工具调用 / 带思考 / usage 缺失);断言 IR 的 blocks/segments/摘要卡字段,而不是 DOM 结构。
+- e2e:断言"结构化"tab 出现、消息卡数量与角色正确、切换 tab 后 `JSON`/`原文` 内容与抓包一致。
+
 ## 测试
 
 **单元(`node --test`)**
@@ -379,6 +544,11 @@ opts = {
     - 等价性风险:两份实现可能漂 → **单测里对同一组夹具断言两边的输出结构一致**(node 侧跑 `src/capture-sse.js`,e2e 侧 `page.evaluate` 跑页面内实现,断言关键字段一致)。
     - 备选(若评审认为两份实现不可接受):改为把 CSP 放宽到 `script-src 'unsafe-inline' 'self'` 并让 admin.html 外链 `/\_admin/js/capture-sse.js`(服务端新增一条静态路由)。**本设计默认取前者**(不放宽 CSP),把取舍写进实施计划由实现者确认。
   - 覆盖:Anthropic 族(message_start/content_block_delta/message_delta)、OpenAI chat 族(choices[].delta + usage)、OpenAI responses 族(response.* 事件)、unknown 族降级为事件列表、坏 data 行的容错、截断标志透传。
+- 新增 `tests/unit/test-capture-families.js`:**族专用查看器的解析器单测**(纯函数,JSON 字符串 → TimelineIR):
+  - 每族 ≥2 个夹具:典型(单轮)+ 变体(多轮 / 带工具调用 / 带思考块 / usage 缺失 / 空 content)。
+  - 断言 **IR 的 blocks / segments / 摘要卡字段**(不断言 DOM 结构):角色顺序、段类型映射、usage 别名映射、工具调用与工具返回的对应。
+  - **识别判据单测**:Anthropic 与 OpenAI chat 都含 `messages` → 用带 `tool_use` 块的请求体必须判成 Anthropic;带 `tools[].function.parameters` 的判成 Chat;带 `input`/`instructions` 的判成 Responses;都不匹配判成 unknown(不猜)。
+  - 截断 JSON(解析失败)→ 解析器返回带 `notices` 的结果,不死循环、不抛未捕获异常。
 - **事件循环不被阻塞**(集成级断言):扫描一个大文件期间,代理仍能正常响应请求(见集成用例)。
 
 **集成(`tests/integration`)**
@@ -388,9 +558,11 @@ opts = {
 **e2e(Playwright)**
 - **mock 后端要能发"真形态"SSE**:现有 `tools/mock-backend.js` 的 SSE 只发 `data: {"chunk":"预置","n":i}` + `data: [DONE]`(mock-rules.json),**不属于任何一族的协议形态** → 族识别只会落 unknown 降级支路,测不到组装。
   - 修法:扩 `tools/mock-backend.js` 的 `sendSse` 支持"协议形态"规则(至少 Anthropic 形态:`message_start` + `content_block_delta` × N + `message_delta`(带 usage)+ `message_stop`),并在 `tests/e2e/mock-rules.json` 加一条对应规则。**这是 e2e 的必要前置改动,不是可选优化。**
-- 抓包页(body 高亮 + SSE 双视图 + 大包按钮):
+- 抓包页(body 高亮 + SSE 三视图 + 大包按钮):
   - 开窗 → 造一条 JSON 请求 → 展开详情 → 断言 `.cap-pre` 内存在 `.jv-key` span(高亮生效)。
-  - 造一条 SSE 响应 → 展开 → 切到"组装结果" → 断言页面出现组装后的 usage 字段(依赖上面的 mock 扩展)。
+  - **tab 组**:断言 body 段下有 `JSON` / `原文` 两档;识别出族时多出 `结构化` 一档。
+  - **结构化视图**:造一条 Anthropic 形态请求(带 `messages` + `tool_use` 块)→ 断言消息卡数量与角色徽标正确、思考/工具段存在、摘要卡显示 usage。
+  - 造一条 SSE 响应 → 展开 → 断言 `结构化` tab 显示族专用时间线、`JSON` tab 显示组装后的 usage 字段(依赖上面的 mock 扩展)、`原文` tab 是原始事件流。
   - **截断体 → 断言"在新页面查看"按钮存在且 href 指向 `/_admin/capture/body`**:
     - 现有 e2e 已有 3MB body 夹具(`__big?kb=3072`,在 `CAPTURE_MAX_BODY=1048576` 下被截断)→ 直接复用,**不必调高 `CAPTURE_MAX_BODY`**(调高会让既有"3MB > 1MB → 截断标记"断言回归失败)。
     - 断言文案是"已截断"口径而非"完整内容"。
@@ -414,6 +586,10 @@ opts = {
 | 组装口径与 SDK 不一致 | 三族口径逐条对齐官方事件序列;单测 + e2e 各覆盖一族 |
 | **截断流组装出的结果"看起来完整"但缺尾** | 组装结果带 `truncated` 标志,页面显著警示"尾部可能缺失(usage / stop_reason 可能不全)" |
 | **SSE 组装逻辑两份实现漂移**(node 侧模块 + 页面内联) | 单测对同一夹具断言两边输出一致;若评审不接受两份实现,改为放宽 CSP 外链脚本(取舍在实施计划里定) |
+| **族专用查看器工作量大**(6 解析器 + 1 渲染器 + 描述表,约 800–1200 行) | 解析器与组装器都是纯函数(无 DOM),可单测;渲染器只认 IR,族差异全在描述表;按族分批交付,先做 V4/V5(响应侧,最常用)再做 V1/V2/V3 |
+| **族识别误判**(Anthropic 与 OpenAI chat 都含 `messages`) | 判据取自结构特征(`input_schema` / `thinking`/`tool_use` 块 / `stream_options`),不靠声明;判据不唯一命中时**不猜**,落到通用 JSON |
+| **截断 body 无法结构化** | 截断处 JSON 不完整是常态 → `结构化` tab 明确提示"内容被截断,请看 `原文` tab",不静默空白 |
+| **时间线 DOM 量**(长对话) | 块数护栏(消息 ≤500、段 ≤5000),超出截断显示 + 给"在新页面查看" |
 | 落盘格式新增字段影响旧文件 | 旧文件缺 `captureFile` 不影响读取(归档按扫描器实际行号);缺字段时大包按钮降级为 id 路径,查不到磁盘位置则明确提示去归档页手找 |
 | 页面体积继续膨胀(admin.html 已 231KB) | 新代码集中在一段,不再拆文件(拆了要改 CSP + 部署) |
 
@@ -424,6 +600,8 @@ opts = {
 - 环形缓冲条数(建议 64)与字节上限(建议 16MB)的最终取值。
 - 归档索引 LRU 的文件数上限(建议 8)与单文件条目上限(建议 50 万)。
 - 扫描分片的粒度(建议 200 行 / 256KB)、让出事件循环的机制(`setImmediate`)。
-- **SSE 组装是"两份实现"(node 模块 + 页面内联)还是"放宽 CSP 外链脚本"**——这是本设计留给实现者的最大取舍点,需在实施计划里明确。
+- **SSE 组装与族解析器是"两份实现"(node 模块 + 页面内联)还是"放宽 CSP 外链脚本"**——这是本设计留给实现者的最大取舍点,需在实施计划里明确。若取两份实现,单测需对同一夹具断言两侧输出一致。
+- 族专用查看器的**交付顺序**(建议先 V4/V5/V6 响应侧,再 V1/V2/V3 请求侧)。
+- 摘要卡与消息卡的具体视觉(配色、间距、图标)。
 - 行高以外的字号/间距微调。
 - 单元测试文件名与夹具组织方式(沿用既有 `tests/unit/test-*.js` 约定)。
