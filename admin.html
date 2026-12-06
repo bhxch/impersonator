@@ -440,6 +440,9 @@ try {
                 </div>
                 <p id="peak-empty" class="empty-note hidden">当前无高峰绑定（在后端/端点/映射编辑器中配置 peak 后出现）</p>
                 <p id="peak-error" class="error-line hidden"></p>
+                <!-- 节假日数据源注记与陈旧化告警：config.holiday 驱动（renderHolidayNote 见区块 13） -->
+                <p id="holiday-src-note" class="empty-note"></p>
+                <p id="holiday-error" class="error-line hidden"></p>
             </div>
         </div>
 
@@ -2608,6 +2611,7 @@ try {
             state.peakBindings = res.data.peak && Array.isArray(res.data.peak.bindings) ? res.data.peak.bindings : [];
             holidayOffDays = res.data.holiday && Array.isArray(res.data.holiday.offDays)
                 ? new Set(res.data.holiday.offDays) : null; // 快照随 loadConfig 刷新；缺失=面板不判节假日(照拦)
+            renderHolidayNote(res.data.holiday); // 数据源注记/未公布提示/陈旧化告警随 config 刷新（区块 13）
             serverTzName = typeof res.data.serverTz === 'string' && res.data.serverTz ? res.data.serverTz : null;
             if (typeof res.data.rev === 'string') savedRev = res.data.rev;
             // 有未保存编辑时保留 working（避免重拉静默丢弃用户输入，如提权成功后的重拉）；
@@ -4063,6 +4067,8 @@ try {
     var peakTbody = document.getElementById('peak-tbody');
     var peakEmpty = document.getElementById('peak-empty');
     var peakError = document.getElementById('peak-error');
+    var holidaySrcNote = document.getElementById('holiday-src-note'); // 节假日数据源注记行（config.holiday.sources）
+    var holidayErrorLine = document.getElementById('holiday-error');  // 数据陈旧化告警行（config.holiday.lastError）
     var peakRenderKey = null; // 上次全量重建的输入指纹
     var peakStatusNodes = []; // [{node, b}] 状态单元格引用，refreshPeakStatuses 每 tick 更新
     var holidayOffDays = null; // Set<'YYYY-MM-DD'> 休息日集合（config.holiday.offDays 快照；面板本地判定用）
@@ -4274,6 +4280,32 @@ try {
             rebuildPeakTable(bindings);
         }
         refreshPeakStatuses();
+    }
+
+    // 节假日数据源注记 + 陈旧化告警行：config.holiday 驱动（loadConfig 调用）。
+    // 源列表来自配置本身，与拉取成败无关——缺省单源也显示；pending 为「未公布」年份的
+    // 中性提示，追加在源链尾部不亮告警；lastError 维持告警语义（数据陈旧化要看见）。
+    // 节假日过滤仅在有 peak 绑定时有意义，两行随 peak-section 显隐（有意行为）。
+    function renderHolidayNote(h) {
+        if (!h || !Array.isArray(h.sources) || h.sources.length === 0) {
+            setText(holidaySrcNote, '');
+            setText(holidayErrorLine, '');
+            hide(holidayErrorLine);
+            return;
+        }
+        var text = '节假日数据源: ' + h.sources.map(function (s, i) {
+            return (i + 1) + '. ' + (s.type === 'local' ? s.dir + '(本地)' : s.urlTemplate + '(网络)');
+        }).join(' → ');
+        if (Array.isArray(h.pending) && h.pending.length > 0) {
+            text += ' · ' + h.pending.join('/') + ' 未公布(按日历推断)';
+        }
+        setText(holidaySrcNote, text);
+        if (h.lastError) {
+            setText(holidayErrorLine, h.lastError.message);
+            show(holidayErrorLine);
+        } else {
+            hide(holidayErrorLine);
+        }
     }
 
     // 单行：目标（level 徽标 + label）/ 来源（file|env）/ 时段（复用 Task 6 peakSummary 摘要）/

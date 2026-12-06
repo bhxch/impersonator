@@ -359,3 +359,12 @@ test('高峰编辑器:非节假日模式与 DeepSeek 模式往返', async ({ pag
     await page.locator('#ep-save').click();
     await expect(page.locator('#peak-tbody tr', { hasText: '/mock/v1' })).toHaveCount(0, { timeout: 15_000 });
 });
+
+// 节假日数据源注记(数据源可配置特性):env 固定 /mock/peak 绑定 → peak-section 常显,
+// 注记随面板可见。源列表来自 config.holiday.sources(与拉取成败无关)——缺省单网络源
+// 也必须显示;e2e 环境无外网 lastError 可能为真,#holiday-error 显隐不作确定性断言
+test('节假日数据源注记随高峰面板展示', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const note = page.locator('#holiday-src-note');
+    await expect(note).toContainText('节假日数据源'); // 缺省单源也显示(源列表来自配置,与拉取成败无关)
+});
