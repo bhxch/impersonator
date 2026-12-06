@@ -150,7 +150,7 @@
 ## 6. 新增路由与 API 字段汇总
 
 - 路由：`GET /_admin/log`、`GET /_admin/capture` → 返回 ADMIN_HTML（与 `/_admin` 同体）。
-- `GET /_admin/api/capture/stream` 响应体新增：`enabled: boolean`、`expiresAt: number|null`（毫秒，语义与 config.capture.expiresAt 一致）。旧字段不动，config 接口不变。
+- `GET /_admin/api/capture/stream` 响应体新增：`enabled: boolean`、`expiresAt: number`（毫秒；关闭态 0，与 impersonator.js 实现一致）。旧字段不动，config 接口不变。
 
 ## 7. 测试影响与计划
 

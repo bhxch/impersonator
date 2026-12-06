@@ -57,6 +57,8 @@ body {
     font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
 }
 .container { max-width: 1100px; margin: 0 auto; padding: 24px 16px 110px; }
+/* capture 页无需底部 110px 预留（内联批量栏只挂 config 页）：收为常规 16px（final fix wave） */
+body[data-mode="capture"] .container { padding-bottom: 16px; }
 header { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
 h1 { font-size: 18px; margin: 0; font-weight: 600; }
 h2 { font-size: 14px; margin: 30px 0 10px; color: var(--muted); font-weight: 600; letter-spacing: 0.08em; }
@@ -179,6 +181,9 @@ input[type="checkbox"], input[type="radio"] {
 }
 /* 通用确认模态（confirmDialog）：z-index 高 10 保证叠于编辑模态之上 */
 #confirm-modal { z-index: 50; }
+/* 提权模态（final fix wave）：403 钩子可能在抓包模态开着时叠弹（DOM 末位会盖住它），
+   抬到 45 高于其余 overlay(40)、低于 confirm(50) */
+#sudo-modal { z-index: 45; }
 .confirm-body { margin: 0 0 4px; word-break: break-all; }
 .edit-card { width: 100%; max-width: 560px; }
 .edit-title { margin: 0 0 12px; font-size: 15px; }
@@ -232,14 +237,15 @@ input[type="checkbox"], input[type="radio"] {
 .log-lv-warn .log-level { color: var(--warn-fg); }
 .log-lv-error .log-level { color: var(--danger-fg); }
 .log-line strong { font-weight: 700; }
-/* 日志页全高布局（Task 9）：#log-block 自身接管 container 观感（1100px 居中 + 24/16 留白），
-   log 模式下 container 让出 padding，height:100vh 恰满视口、页面不生滚动。
+/* 日志页全高布局（Task 9，final fix wave 调整）：container 升为全高 flex 列——header 自然占位、
+   #log-block 占剩余高度（flex:1 + min-height:0），页面零滚动（原 #log-block height:100vh
+   叠加同容器 header 恒溢出约一个 header 高）。padding 回归 container（12/16），
+   修复原 padding:0 导致 header/登录卡贴边。1100px 居中由 container 既有规则承担。
    区块仅 log 模式显示（顶部 mode 门控 display:none!important 压制），故 display:flex 直接写 */
-body[data-mode="log"] .container { padding: 0; }
-#log-block {
-    display: flex; flex-direction: column; height: 100vh;
-    padding: 24px 16px; max-width: 1100px; margin: 0 auto; box-sizing: border-box;
+body[data-mode="log"] .container {
+    display: flex; flex-direction: column; height: 100vh; padding: 12px 16px;
 }
+#log-block { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 #log-block .card { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 #log-block .log-stream { flex: 1; max-height: none; }
 #log-search { width: 180px; padding: 3px 10px; font-size: 12px; }
@@ -289,7 +295,7 @@ body[data-mode="log"] .container { padding: 0; }
 <body>
 <div class="container">
     <header>
-        <h1>Impersonator 配置查看</h1>
+        <h1 id="page-h1">Impersonator 控制台</h1>
         <!-- 初始占位省略号防首载闪「只读」：首次 renderBadge（config 落地或 401 登录页）即覆写 -->
         <span id="sudo-badge" class="badge badge-accent">…</span>
         <!-- Playground 顶栏入口（Task 7）：点击开 #playground-modal；仅 config 模式可见（mode CSS 门控） -->
@@ -546,6 +552,9 @@ body[data-mode="log"] .container { padding: 0; }
     var ADMIN_MODE = location.pathname === '/_admin/log' ? 'log'
         : location.pathname === '/_admin/capture' ? 'capture' : 'config';
     document.title = 'Impersonator 控制台 · '
+        + ({ config: '配置', log: '日志', capture: '请求流' })[ADMIN_MODE];
+    // h1 与 title 同源设置（三页共用 header，静态基准只写「控制台」，首帧前即被覆写）
+    document.getElementById('page-h1').textContent = 'Impersonator 控制台 · '
         + ({ config: '配置', log: '日志', capture: '请求流' })[ADMIN_MODE];
     document.body.dataset.mode = ADMIN_MODE;
 
@@ -2393,6 +2402,8 @@ body[data-mode="log"] .container { padding: 0; }
             hide(captureBadge);
             closeModal(sudoModal);
             closeModal(captureModal);
+            closeModal(playgroundModal); // 401 收尾对称：playground 与确认模态一并收（未入栈仅确保隐藏）
+            closeModal(confirmModal);
             hide(bulkBar);
             stopLogPoller(); // 回到登录页即停日志轮询，避免 401 空转
             stopCapPoller(); // 请求流轮询同理停表
@@ -2516,8 +2527,8 @@ body[data-mode="log"] .container { padding: 0; }
 
     // --- 共享 config 慢轮询（命名总表 startConfigPoller）：boot 首拉承担登录态检查
     //（401 → 停表出共享登录卡，登录成功经 wireLoginCard(onAuthed) 原地恢复；200 →
-    // applyAdminState + renderBadge + onUpdate），随后 setInterval 慢频重拉；非 200 与
-    // 网络异常一律静默跳过（下轮自愈，命名总表「连续失败静默重试」）。inFlight 防重入
+    // applyAdminState + renderBadge + onUpdate），随后 setInterval 慢频重拉；非 200（401
+    // 除外）出错误行、网络异常仍静默跳过（下轮自愈，命名总表「连续失败静默重试」）。inFlight 防重入
     //（慢响应不堆叠请求）；refreshNow 供提权成功等需即时刷新的场景复用。
     // Task 10 capture 页唯一消费者，签名按命名总表保持通用
     function startConfigPoller(intervalMs, onUpdate) {
@@ -2535,9 +2546,12 @@ body[data-mode="log"] .container { padding: 0; }
                     return;
                 }
                 if (res.status === 200 && res.data) {
+                    hide(globalError);
                     applyAdminState(res.data);
                     renderBadge();
                     onUpdate(res.data);
+                } else if (res.status !== 200) { // 非 200（401 除外）：出错误行，下轮成功即清
+                    setError(globalError, '加载配置失败（HTTP ' + res.status + '）', res.data);
                 }
             } catch (e) { /* 静默重试：下轮自愈 */ } finally {
                 inFlight = false;
