@@ -18,7 +18,13 @@ For concrete endpoint and mapping configuration, see `impersonator.env.example`.
 
 ## Admin Page
 
-Open `http://<host>:<port>/_admin` in a browser:
+Open `http://<host>:<port>/_admin` in a browser. The console has three entries:
+
+- **`/_admin` — configuration management**: masked inspection plus web editing, with escalation / capture / Playground in the top bar (see below)
+- **`/_admin/log` — live log stream**: a scrolling view of admin runtime logs with search and per-category filters
+- **`/_admin/capture` — request stream**: a read-only observation page for capture records
+
+**Configuration management** (`/_admin`):
 
 - **Config inspection**: backends table and endpoint cards; all token fields (`apiKey` / `inboundBearer` / `inboundApiKey`) are masked and complete values never leave the server; credentials embedded in `backend.target` are stripped as well
 - **Playground**: pick an endpoint, type a model name, and preview the mapping resolution (matched pattern, target backend, final model name, protocol conversion) without sending real requests — resolution mirrors proxy behavior

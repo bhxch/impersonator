@@ -260,5 +260,21 @@ test('箭头按钮 a11y 与 bulk-bar 动态避让', async ({ page, browser }) =>
     await p2.locator('#ep-select-matches').click();
     const pad = await p2.evaluate(() => parseFloat(getComputedStyle(document.querySelector('.container')).paddingBottom));
     const barH = await p2.evaluate(() => document.querySelector('#bulk-bar').offsetHeight);
-    expect(pad, '容器底 padding 须 ≥ bulk-bar 实高+余量').toBeGreaterThanOrEqual(barH);
+    // 不变量:应用底 padding ≥ 栏实高 + 24px 余量(实现公式 padding = barH + 24,恰等号成立)
+    expect(pad, '容器底 padding 须 ≥ bulk-bar 实高+24px 余量').toBeGreaterThanOrEqual(barH + 24);
+});
+
+// Task 12 收尾:区块标题层级(§5.8,仅 #page-content 内三处;auth-card h2 自有覆写不受影响)
+// 与 JSON 字面量配色(jv-lit true/false/null 由 danger 红改中性 muted,红色只留给真错误)。
+// jv-lit 简化为断言 CSS 规则存在(经 CSSOM 读回,声明值 var(--muted) 为确定性形态)
+test('区块标题层级与 JSON 字面量配色', async ({ page }) => {
+    await loginAndSudo(page, creds);  // 简报省 creds 参数,按 helpers 签名补齐;config 模式下断言 h2
+    const fs = await page.locator('#page-content h2').first().evaluate(el => getComputedStyle(el).fontSize);
+    expect(parseInt(fs, 10)).toBeGreaterThanOrEqual(16);
+    const lit = await page.evaluate(() => {
+        for (const sheet of document.styleSheets) {
+            for (const r of sheet.cssRules) if (r.selectorText === '.jv-lit') return r.style.color;
+        }
+    });
+    expect(lit).toBe('var(--muted)');
 });

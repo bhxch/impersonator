@@ -19,7 +19,13 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 
 ## 管理页面
 
-浏览器访问 `http://<host>:<port>/_admin`：
+浏览器访问 `http://<host>:<port>/_admin`。管理页共三个入口：
+
+- **`/_admin` — 配置管理**：脱敏查看 + 网页编辑，顶栏含提权/抓包/Playground 入口（见下）
+- **`/_admin/log` — 日志实时流**：管理页运行日志的滚动视图，支持搜索与按类过滤
+- **`/_admin/capture` — 请求流**：抓包记录的只读观测页
+
+**配置管理**（`/_admin`）：
 
 - **配置查看**：后端表格与端点卡片，所有 token 类字段（`apiKey` / `inboundBearer` / `inboundApiKey`）脱敏展示，完整值永不出服务端；`backend.target` 中的内嵌凭据同样被剥离
 - **Playground**：选择端点、输入模型名，预览映射解析结果（命中的 pattern、目标后端、最终模型名、是否协议转换），不发真实请求，解析逻辑与代理行为一致

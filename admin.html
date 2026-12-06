@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Impersonator 配置查看</title>
+<title>Impersonator 控制台</title>
 <style>
 :root {
     color-scheme: light dark;
@@ -60,6 +60,9 @@ body {
 header { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
 h1 { font-size: 18px; margin: 0; font-weight: 600; }
 h2 { font-size: 14px; margin: 30px 0 10px; color: var(--muted); font-weight: 600; letter-spacing: 0.08em; }
+/* #page-content 内的区块标题（后端/高峰时段/端点）升为正文级（Task 12 §5.8）：
+   16px 前景色、去字距；auth-card h2（登录卡）与 log/capture 页标题各有形态，不受本规则影响 */
+#page-content h2 { font-size: 16px; color: var(--fg); letter-spacing: normal; }
 .hidden { display: none !important; }
 /* 页面分派（body[data-mode]）显隐：只对「不属于本模式」的区块补 display:none，
    不强制显示、不碰现有 .hidden 门控。三区块终态各模式独占（均为 container 直下）：
@@ -140,6 +143,7 @@ button:disabled { opacity: 0.6; cursor: default; }
 .capture-ctrl input[type="number"] { width: 84px; padding: 8px; }
 .ctrl-label { color: var(--muted); font-size: 12px; }
 .ctrl-note { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
+.ctrl-note-ok { color: var(--ok-fg); } /* 成功反馈注记（#save-ok） */
 /* 顶栏观测链接（log/capture 页新开）：静态文本，弱化为弱色小字 */
 .hdr-link { color: var(--muted); font-size: 12px; }
 /* 端点编辑工具栏 */
@@ -278,7 +282,7 @@ body[data-mode="log"] .container { padding: 0; }
 .jv-key { color: var(--accent-fg); }
 .jv-str { color: var(--ok-fg); }
 .jv-num { color: var(--warn-fg); }
-.jv-lit { color: var(--danger-fg); }
+.jv-lit { color: var(--muted); } /* true/false/null 中性色：红色只留给真错误（Task 12 §5.8） */
 .jv-pun { color: var(--muted); }
 </style>
 </head>
@@ -359,7 +363,7 @@ body[data-mode="log"] .container { padding: 0; }
             <button type="button" id="ep-discard" class="btn-sm btn-danger hidden">放弃更改</button>
             <p id="ep-save-banner" class="warn-banner hidden"></p>
             <p id="ep-save-error" class="error-line hidden"></p>
-            <p id="save-ok" class="ctrl-note hidden"></p>
+            <p id="save-ok" class="ctrl-note ctrl-note-ok hidden"></p>
         </div>
         <div id="endpoints-list"></div>
         <p id="endpoints-empty" class="empty-note hidden">无端点配置</p>
@@ -856,7 +860,7 @@ body[data-mode="log"] .container { padding: 0; }
             epFilterCount.textContent = '命中 ' + shownCards + ' 个端点 / ' + shownRows + ' 行映射';
             show(epFilterCount);
             show(epSelectMatches);
-            if (shownCards === 0) endpointsList.appendChild(el('p', 'empty-note', '无匹配映射行'));
+            if (shownCards === 0) endpointsList.appendChild(el('p', 'empty-note', '无匹配端点 / 映射行'));
         } else {
             epFilterCount.textContent = '';
             hide(epFilterCount);
@@ -4077,10 +4081,13 @@ body[data-mode="log"] .container { padding: 0; }
 
     if (ADMIN_MODE === 'config') {
         initConfigPage();
-    } else if (ADMIN_MODE === 'log') {
-        initLogPage();
     } else {
-        initCapturePage();
+        // 泄漏防御（Task 12 清理）：log/capture 页无批量栏，清掉容器可能残留的内联底
+        // padding（内联值会压过 log 页全高布局的 `padding: 0`），交还样式表控制
+        var pc = document.querySelector('.container');
+        if (pc) pc.style.paddingBottom = '';
+        if (ADMIN_MODE === 'log') initLogPage();
+        else initCapturePage();
     }
 })();
 </script>
