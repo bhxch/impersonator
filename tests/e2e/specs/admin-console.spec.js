@@ -26,8 +26,12 @@ test('登录 → 提权,徽标三态', async ({ page }) => {
     await page.locator('#login-btn').click();
     await expect(page.locator('#sudo-badge')).toHaveText(BADGE.EDITABLE);
 
+    // 提权走顶栏按钮 → #sudo-modal(Task 8 模态化),成功后模态自动关闭
+    await page.locator('#btn-sudo').click();
+    await expect(page.locator('#sudo-modal')).toBeVisible();
     await page.locator('#sudo-password').fill(creds.sudoPassword);
     await page.locator('#sudo-submit').click();
+    await expect(page.locator('#sudo-modal')).not.toBeVisible();
     await expect(page.locator('#sudo-badge')).toContainText(BADGE.SUDO);
 });
 
@@ -126,9 +130,16 @@ test('日志条目流渲染映射日志', async ({ page }) => {
 
 test('抓包开窗 → 代理请求 → 页 B 卡片/懒加载详情/JSON 查看器', async ({ page }) => {
     await loginAndSudo(page, creds);
+    // 抓包控制走顶栏按钮 → #capture-modal(Task 8 模态化);状态行在模态内,顶栏徽标同步出现
+    await page.locator('#btn-capture').click();
+    await expect(page.locator('#capture-modal')).toBeVisible();
     await page.locator('#capture-minutes').fill('1');
     await page.locator('#capture-start').click();
     await expect(page.locator('#capture-status')).toContainText('运行中', { timeout: 10_000 });
+    await expect(page.locator('#capture-badge')).toContainText('抓包中');
+    // Esc 关模态(无脏直关),后续用例需与 #cap-list 交互
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#capture-modal')).not.toBeVisible();
 
     // 三类请求:小 JSON(完整)、中 JSON 300KB(<1MB 不截断 → 查看器路径)、超大 3MB(截断标记)
     await api.post(`${PROXY}/mock/e2e/chat`, {
@@ -258,7 +269,8 @@ test('模态按钮叫「应用」且注记未落盘;保存后出成功反馈', a
     await loginAndSudo(page, creds);
     await page.locator('#ep-add').click();
     await expect(page.locator('#edit-form button[type=submit]')).toHaveText('应用');
-    await expect(page.locator('.edit-card .ctrl-note')).toContainText('需点工具栏「保存」');
+    // Task 8 起抓包模态复用 .edit-card 且内含 .ctrl-note,断言收窄到 #edit-overlay 作用域
+    await expect(page.locator('#edit-overlay .ctrl-note')).toContainText('需点工具栏「保存」');
     // 空表单是干净态 Esc 直关(无确认层);按 Task 4 舞步先制造脏快照再 Esc → confirm-ok 放弃
     await page.locator('#edit-form input[placeholder="/api/v1"]').fill('/dirty/e2e');
     await page.keyboard.press('Escape');

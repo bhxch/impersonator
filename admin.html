@@ -129,11 +129,7 @@ button:disabled { opacity: 0.6; cursor: default; }
 .pg-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; margin: 8px 0; }
 .pg-label { color: var(--muted); font-size: 12px; min-width: 72px; }
 .final-model { font-size: 20px; font-weight: 700; word-break: break-all; white-space: normal; }
-/* sudo 提权 / 抓包控制区 */
-.toolbar-card {
-    display: flex; flex-wrap: wrap; gap: 10px 28px;
-    align-items: flex-start; margin: 14px 0 0;
-}
+/* sudo 提权 / 抓包控制模态（Task 8：内联工具卡迁入模态，顶栏只留按钮+徽标+观测链接） */
 .sudo-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .sudo-form input[type="password"] { width: 190px; }
 .capture-ctrl { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
@@ -141,7 +137,8 @@ button:disabled { opacity: 0.6; cursor: default; }
 .capture-ctrl input[type="number"] { width: 84px; padding: 8px; }
 .ctrl-label { color: var(--muted); font-size: 12px; }
 .ctrl-note { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
-.sudo-wrap .error-line, .capture-wrap .error-line { margin: 6px 0 0; }
+/* 顶栏观测链接（log/capture 页新开）：静态文本，弱化为弱色小字 */
+.hdr-link { color: var(--muted); font-size: 12px; }
 /* 端点编辑工具栏 */
 .ep-toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .ep-toolbar input[type="text"] { flex: 0 1 240px; }
@@ -165,7 +162,7 @@ input[type="checkbox"], input[type="radio"] {
 /* 端点/映射编辑模态 */
 /* 遮罩层基座：编辑模态与确认模态共用（独立类名保证 .edit-overlay 选择器唯一，
    e2e 深色遮罩用例按该类取样式）；深色模式遮罩 0.65 可辨（浅色 0.45 经 --overlay-bg 分档） */
-.edit-overlay, .confirm-overlay, .playground-overlay {
+.edit-overlay, .confirm-overlay, .playground-overlay, .sudo-overlay, .capture-overlay {
     position: fixed; inset: 0; z-index: 40;
     background: var(--overlay-bg);
     display: flex; align-items: flex-start; justify-content: center;
@@ -277,32 +274,19 @@ input[type="checkbox"], input[type="radio"] {
         <span id="sudo-badge" class="badge badge-accent">…</span>
         <!-- Playground 顶栏入口（Task 7）：点击开 #playground-modal；仅 config 模式可见（mode CSS 门控） -->
         <button type="button" id="btn-playground">Playground</button>
+        <!-- 提权/抓包顶栏入口（Task 8）：显隐由 renderSudo/renderCapture 按能力开关驱动
+             （state.sudoEnabled / state.captureAvailable），模态承担原 #sudo-card 的表单与控制 -->
+        <button type="button" id="btn-sudo" class="hidden">提权</button>
+        <button type="button" id="btn-capture" class="hidden">抓包</button>
+        <!-- 抓包运行徽标：仅运行中显示（renderCapture 每 tick 写「抓包中·剩余 mm:ss」），停止即隐藏 -->
+        <span id="capture-badge" class="badge badge-warn hidden"></span>
+        <span class="flex-spacer"></span>
+        <!-- 观测页直链（log/capture 模式页面 Task 9/10 落地前先给入口） -->
+        <a id="link-log" class="hdr-link" href="/_admin/log" target="_blank">日志</a>
+        <a id="link-capture" class="hdr-link" href="/_admin/capture" target="_blank">请求流</a>
     </header>
 
     <p id="global-error" class="error-line hidden"></p>
-
-    <!-- sudo 提权 + 抓包定时开关（登录后由 config 驱动显隐） -->
-    <div id="sudo-card" class="card toolbar-card hidden">
-        <div class="sudo-wrap">
-            <form id="sudo-form" class="sudo-form hidden">
-                <input type="password" id="sudo-password" placeholder="sudo 口令" autocomplete="current-password" aria-label="sudo 提权口令">
-                <button type="submit" id="sudo-submit">提权</button>
-            </form>
-            <p id="sudo-error" class="error-line hidden"></p>
-        </div>
-        <div class="capture-wrap">
-            <div id="capture-ctrl" class="capture-ctrl">
-                <span class="ctrl-label">抓包</span>
-                <span id="capture-status" class="mono">已停止</span>
-                <input type="number" id="capture-minutes" min="1" step="1" value="15" aria-label="抓包时长（分钟）">
-                <span class="ctrl-label">分钟</span>
-                <button type="button" id="capture-start">开启</button>
-                <button type="button" id="capture-stop">立即停止</button>
-            </div>
-            <p id="capture-note" class="ctrl-note"></p>
-            <p id="capture-error" class="error-line hidden"></p>
-        </div>
-    </div>
 
     <div id="auth-card" class="card auth-card hidden">
         <h2>需要访问口令</h2>
@@ -475,6 +459,43 @@ input[type="checkbox"], input[type="radio"] {
     </div>
 </div>
 
+<!-- sudo 提权模态（Task 8，spec §5.2）：顶栏 #btn-sudo 或全局 403-sudo 挂钩触发
+     （fetchJSON 写接口 403 文案含 sudo / loadCapDetail GET 403），原 #sudo-card 内联表单迁入
+     （#sudo-form/#sudo-password/#sudo-submit/#sudo-error ID 与 aria 原样）。遮罩取独立类
+     .sudo-overlay（共用遮罩基座，同 .confirm-overlay 先例——保持 .edit-overlay 选择器唯一）。
+     无脏概念，Esc/遮罩直关；提权成功由 doSudo 关闭模态（徽标承担状态展示） -->
+<div id="sudo-modal" class="sudo-overlay hidden">
+    <div class="card edit-card">
+        <h3 id="sudo-modal-title" class="edit-title">提权</h3>
+        <form id="sudo-form" class="sudo-form">
+            <input type="password" id="sudo-password" placeholder="sudo 口令" autocomplete="current-password" aria-label="sudo 提权口令">
+            <button type="submit" id="sudo-submit">提权</button>
+        </form>
+        <p id="sudo-error" class="error-line hidden"></p>
+    </div>
+</div>
+
+<!-- 抓包控制模态（Task 8，spec §5.2）：顶栏 #btn-capture 触发（capture 能力可用即显示按钮，
+     停止态也可开模态——「开启」正是目的）。原 #sudo-card 内 #capture-ctrl 控制块整体迁入，
+     全部 ID（#capture-status/#capture-minutes/#capture-start/#capture-stop/#capture-note/
+     #capture-error）与 aria-label 原样。状态行由 renderCapture 同步写模态内 #capture-status
+     与顶栏 #capture-badge 徽标。遮罩独立类 .capture-overlay -->
+<div id="capture-modal" class="capture-overlay hidden">
+    <div class="card edit-card">
+        <h3 id="capture-modal-title" class="edit-title">抓包</h3>
+        <div id="capture-ctrl" class="capture-ctrl">
+            <span class="ctrl-label">抓包</span>
+            <span id="capture-status" class="mono">已停止</span>
+            <input type="number" id="capture-minutes" min="1" step="1" value="15" aria-label="抓包时长（分钟）">
+            <span class="ctrl-label">分钟</span>
+            <button type="button" id="capture-start">开启</button>
+            <button type="button" id="capture-stop">立即停止</button>
+        </div>
+        <p id="capture-note" class="ctrl-note"></p>
+        <p id="capture-error" class="error-line hidden"></p>
+    </div>
+</div>
+
 <!-- 批量操作底栏：选中 ≥1 行映射时常驻 -->
 <div id="bulk-bar" class="bulk-bar hidden">
     <span id="bulk-count" class="badge badge-accent">已选 0 项</span>
@@ -543,12 +564,12 @@ input[type="checkbox"], input[type="radio"] {
         }
         var data = null;
         try { data = await resp.json(); } catch (e) { data = null; }
-        // 全局包装增强：写接口 403 且文案含 sudo（未提权/已过期）→ 自动弹出提权表单。
+        // 全局包装增强：写接口 403 且文案含 sudo（未提权/已过期）→ 自动弹出提权模态。
         // 401 → 登录的处理保留在各调用方（loadConfig 等）原模式分派
         var method = options && options.method ? String(options.method).toUpperCase() : 'GET';
         if (resp.status === 403 && method !== 'GET' && method !== 'HEAD'
             && data && typeof data.error === 'string' && data.error.indexOf('sudo') !== -1) {
-            showSudoForm();
+            openSudoModal();
         }
         return { status: resp.status, data: data };
     }
@@ -584,11 +605,15 @@ input[type="checkbox"], input[type="radio"] {
 
     var sudoBadge = document.getElementById('sudo-badge');
     var btnPlayground = document.getElementById('btn-playground');
-    var sudoCard = document.getElementById('sudo-card');
+    var btnSudo = document.getElementById('btn-sudo');
+    var btnCapture = document.getElementById('btn-capture');
+    var captureBadge = document.getElementById('capture-badge');
+    var sudoModal = document.getElementById('sudo-modal');
     var sudoForm = document.getElementById('sudo-form');
     var sudoPassword = document.getElementById('sudo-password');
     var sudoSubmit = document.getElementById('sudo-submit');
     var sudoError = document.getElementById('sudo-error');
+    var captureModal = document.getElementById('capture-modal');
     var captureCtrl = document.getElementById('capture-ctrl');
     var captureStatus = document.getElementById('capture-status');
     var captureMinutes = document.getElementById('capture-minutes');
@@ -1062,16 +1087,24 @@ input[type="checkbox"], input[type="radio"] {
         }
     }
 
+    // 模态化后只管顶栏 #btn-sudo 显隐：表单展示/收起由模态开关承担，状态展示由徽标承担；
+    // 已提权降级（sudoExpired）按钮照常显示——表单必须重新可达
     function renderSudo() {
-        // 卡片只在具备 sudo 或抓包能力其一时才有意义，最小部署保持原页面观感；
-        // 已提权时收起表单（徽标承担状态展示），降级后自动重新出现
-        if (state.sudoEnabled || state.captureAvailable) show(sudoCard); else hide(sudoCard);
-        if (sudoLive()) hide(sudoForm); else if (state.sudoEnabled) show(sudoForm);
+        if (state.sudoEnabled) show(btnSudo); else hide(btnSudo);
     }
 
     function renderCapture() {
         var canOperate = sudoLive();
         var running = state.captureEnabled && state.captureExpiresAtMs > Date.now();
+        // 顶栏 #btn-capture 显隐：capture 能力可用即可达（停止态也可开模态，开启即目的）
+        if (state.captureAvailable) show(btnCapture); else hide(btnCapture);
+        // 顶栏运行徽标：仅运行中显示，停止/未配置即隐藏（每 tick 重算倒计时文案）
+        if (running) {
+            setText(captureBadge, '抓包中·剩余 ' + fmtMMSS(state.captureExpiresAtMs - Date.now()));
+            show(captureBadge);
+        } else {
+            hide(captureBadge);
+        }
         if (!state.captureAvailable) {
             setText(captureStatus, '未配置目录');
             setText(captureNote, '需在 env 配置 CAPTURE_DIR');
@@ -1102,12 +1135,25 @@ input[type="checkbox"], input[type="radio"] {
         renderPeakPanel(); // 高峰状态面板（区块 13）：每 tick 重算状态本地判定
     }
 
-    // 写接口 403 且文案含 sudo 时由 fetchJSON 全局挂钩调用：弹出提权表单并聚焦输入框
-    function showSudoForm() {
+    // 写接口 403 且文案含 sudo 时由 fetchJSON 全局挂钩调用（loadCapDetail GET 403 同）：
+    // 弹出提权模态并聚焦输入框；已在栈顶（重复 403）只重聚焦，不重复入栈
+    function openSudoModal() {
         if (!state.sudoEnabled) return; // “sudo 模式未启用”时无表单可弹，错误文案由调用方自行展示
-        show(sudoCard);
-        show(sudoForm);
-        sudoPassword.focus();
+        for (var i = 0; i < modalStack.length; i++) {
+            if (modalStack[i].overlay === sudoModal) { sudoPassword.focus(); return; }
+        }
+        hide(sudoError); // 每次打开重置上次错误（openPlayground 同款语义）
+        openModal(sudoModal, { initialFocus: sudoPassword, labelledBy: 'sudo-modal-title' });
+    }
+
+    // 顶栏 #btn-capture 触发：模态停止态也可开（「开启」正是目的）；
+    // initialFocus 取分钟输入（未提权时 disabled，焦点落空由基建容忍）
+    function openCaptureModal() {
+        for (var i = 0; i < modalStack.length; i++) {
+            if (modalStack[i].overlay === captureModal) { captureMinutes.focus(); return; }
+        }
+        hide(captureError);
+        openModal(captureModal, { initialFocus: captureMinutes, labelledBy: 'capture-modal-title' });
     }
 
     async function doSudo() {
@@ -1122,6 +1168,7 @@ input[type="checkbox"], input[type="radio"] {
             });
             if (res.status === 200 && res.data && res.data.ok) {
                 sudoPassword.value = '';
+                closeModal(sudoModal); // 提权成功即收模态（徽标承担状态展示）；未入栈时仅确保隐藏
                 await loadConfig(); // 立即重拉 config：徽标倒计时 + 抓包区解除只读
             } else if (res.status === 401) {
                 setError(sudoError, '口令错误');
@@ -1175,7 +1222,7 @@ input[type="checkbox"], input[type="radio"] {
             } else if (res.status === 400) {
                 setError(captureError, '参数错误', res.data);
             } else if (res.status === 403) {
-                // 文案含 sudo 时 fetchJSON 已自动弹出提权表单
+                // 文案含 sudo 时 fetchJSON 已自动弹出提权模态（叠于抓包模态之上）
                 setError(captureError, '无法操作', res.data);
             } else {
                 setError(captureError, '操作失败（HTTP ' + res.status + '）', res.data);
@@ -2280,7 +2327,11 @@ input[type="checkbox"], input[type="radio"] {
         }
         if (res.status === 401) {
             hide(pageContent);
-            hide(sudoCard);
+            hide(btnSudo); // 回登录页：顶栏能力按钮/徽标与模态一并收起（无 config 数据支撑）
+            hide(btnCapture);
+            hide(captureBadge);
+            closeModal(sudoModal);
+            closeModal(captureModal);
             hide(bulkBar);
             stopLogPoller(); // 回到登录页即停日志轮询，避免 401 空转
             stopCapPoller(); // 请求流轮询同理停表
@@ -2372,6 +2423,8 @@ input[type="checkbox"], input[type="radio"] {
         if (ev.key === 'Enter') doResolve();
     });
     btnPlayground.addEventListener('click', function () { openPlayground(); });
+    btnSudo.addEventListener('click', function () { openSudoModal(); });
+    btnCapture.addEventListener('click', function () { openCaptureModal(); });
 
     sudoForm.addEventListener('submit', function (ev) {
         ev.preventDefault();
@@ -3241,8 +3294,8 @@ input[type="checkbox"], input[type="radio"] {
                 }
                 return;
             }
-            if (res.status === 403) { // 未提权/已过期：弹表单 + 明示受限
-                showSudoForm();
+            if (res.status === 403) { // 未提权/已过期：弹提权模态 + 明示受限
+                openSudoModal();
                 if (detail.isConnected) {
                     detail.textContent = '';
                     detail.appendChild(el('p', 'muted', '需要 sudo 提权后查看完整报文'));

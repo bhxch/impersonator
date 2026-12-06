@@ -6,14 +6,18 @@ const { expect } = require('@playwright/test');
 // 徽标三态:只读(未启用 sudo 或 ENDPOINTS_FILE 不可用)/ 可编辑·未提权 / 已提权
 const BADGE = { RO: '只读', EDITABLE: '可编辑·未提权', SUDO: '已提权' };
 
-// 直填内联表单的登录+提权流程(升级为模态后仅此处需要改)
+// 登录 + 顶栏「提权」按钮开模态填口令(Task 8 模态化:表单迁入 #sudo-modal,
+// 提交成功模态自动关闭)
 async function loginAndSudo(page, creds) {
     await page.goto('/_admin');
     await page.locator('#password-input').fill(creds.adminPassword);
     await page.locator('#login-btn').click();
     await expect(page.locator('#sudo-badge')).toContainText(BADGE.EDITABLE);
+    await page.locator('#btn-sudo').click();
+    await expect(page.locator('#sudo-modal')).toBeVisible();
     await page.locator('#sudo-password').fill(creds.sudoPassword);
-    await page.locator('#sudo-submit').click();
+    await page.locator('#sudo-modal button[type=submit]').click();
+    await expect(page.locator('#sudo-modal')).not.toBeVisible();
     await expect(page.locator('#sudo-badge')).toContainText(BADGE.SUDO);
 }
 
