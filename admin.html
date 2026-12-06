@@ -44,6 +44,50 @@
         --bar-shadow: 0 -2px 10px rgba(0, 0, 0, 0.5);
     }
 }
+/* 手动主题挡（header 按钮轮换 + localStorage 持久化 + <head> 预载防闪）：
+   html[data-theme] 特异性高于媒体查询内 :root，手动挡稳定覆盖自动挡。
+   dark 块与上方 prefers-color-scheme 块同源，改其一须同步另一个 */
+html[data-theme="light"] {
+    color-scheme: light;
+}
+html[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #0d1117;
+    --fg: #e6edf3;
+    --muted: #8b949e;
+    --border: #30363d;
+    --card-bg: #161b22;
+    --badge-bg: #21262d;
+    --badge-fg: #c9d1d9;
+    --accent-bg: #12233b;
+    --accent-fg: #58a6ff;
+    --ok-bg: #12261a;
+    --ok-fg: #3fb950;
+    --warn-bg: #2a2117;
+    --warn-fg: #d29922;
+    --danger-fg: #f85149;
+    --overlay-bg: rgba(0, 0, 0, 0.65);
+    --bar-shadow: 0 -2px 10px rgba(0, 0, 0, 0.5);
+}
+html[data-theme="black"] {
+    color-scheme: dark;
+    --bg: #000000;
+    --fg: #e6edf3;
+    --muted: #9ea7b3; /* 纯黑底上比 dark 档略提亮保对比 */
+    --border: #262c36;
+    --card-bg: #10151c;
+    --badge-bg: #1a1f27;
+    --badge-fg: #c9d1d9;
+    --accent-bg: #10233c;
+    --accent-fg: #58a6ff;
+    --ok-bg: #0f2417;
+    --ok-fg: #3fb950;
+    --warn-bg: #271f14;
+    --warn-fg: #d29922;
+    --danger-fg: #f85149;
+    --overlay-bg: rgba(0, 0, 0, 0.72);
+    --bar-shadow: 0 -2px 10px rgba(0, 0, 0, 0.6);
+}
 * { box-sizing: border-box; }
 body {
     margin: 0;
@@ -303,6 +347,16 @@ body[data-mode="log"] .container {
 .jv-lit { color: var(--muted); } /* true/false/null 中性色：红色只留给真错误（Task 12 §5.8） */
 .jv-pun { color: var(--muted); }
 </style>
+<script>
+/* 主题预载（防闪）：手动挡先于首帧落到 <html data-theme>；自动挡不设属性走媒体查询。
+   存储不可用/未设置时保持自动。完整轮换逻辑见页面主脚本 header 按钮接线 */
+try {
+    var __theme = localStorage.getItem('impersonator.theme');
+    if (__theme === 'light' || __theme === 'dark' || __theme === 'black') {
+        document.documentElement.dataset.theme = __theme;
+    }
+} catch (e) { /* 存储不可用：自动挡 */ }
+</script>
 </head>
 <body>
 <div class="container">
@@ -322,6 +376,7 @@ body[data-mode="log"] .container {
         <!-- 观测页直链（config 页通往观测页的入口；log/capture 模式自身即目标页，经 body[data-mode] 门控隐藏） -->
         <a id="link-log" class="hdr-link" href="/_admin/log" target="_blank">日志</a>
         <a id="link-capture" class="hdr-link" href="/_admin/capture" target="_blank">请求流</a>
+        <button type="button" id="theme-toggle" class="btn-sm btn-plain" title="轮换主题：自动 → 浅色 → 深色 → 纯黑">主题·自动</button>
     </header>
 
     <p id="global-error" class="error-line hidden"></p>
@@ -4145,6 +4200,30 @@ body[data-mode="log"] .container {
         }
         await loadConfig();
     }
+
+    // --- 主题四挡（auto/light/dark/black，三页共享 header 按钮）：localStorage
+    // impersonator.theme 持久化，<head> 预载脚本先于首帧应用手动挡防闪；按钮轮换
+    // 并在文案上回显当前挡位。自动挡移除 data-theme 属性交还媒体查询
+    var THEMES = ['auto', 'light', 'dark', 'black'];
+    var THEME_LABELS = { auto: '主题·自动', light: '主题·浅色', dark: '主题·深色', black: '主题·纯黑' };
+    var themeBtn = document.getElementById('theme-toggle');
+    function currentTheme() {
+        try {
+            var t = localStorage.getItem('impersonator.theme');
+            return THEMES.indexOf(t) !== -1 ? t : 'auto';
+        } catch (e) { return 'auto'; }
+    }
+    function applyTheme(t) {
+        if (t === 'auto') delete document.documentElement.dataset.theme;
+        else document.documentElement.dataset.theme = t;
+        setText(themeBtn, THEME_LABELS[t]);
+    }
+    themeBtn.addEventListener('click', function () {
+        var next = THEMES[(THEMES.indexOf(currentTheme()) + 1) % THEMES.length];
+        try { localStorage.setItem('impersonator.theme', next); } catch (e) { /* 存储不可用：仅本次会话生效 */ }
+        applyTheme(next);
+    });
+    applyTheme(currentTheme());
 
     if (ADMIN_MODE === 'config') {
         initConfigPage();
