@@ -27,14 +27,17 @@ fs.writeFileSync(endpointsFile, JSON.stringify([
 ], null, 2));
 
 const envFile = path.join(tmp, 'imp.env');
-// 节假日数据源指本地夹具目录(当年/次年各一份),服务启动即读本地不再打 jsDelivr,e2e 全程离线
+// 节假日数据源夹具:双本地源 + 仅当年文件——当年在源 1 命中;次年源 1/源 2 双 ENOENT
+// (皆 notFound)→ 确定性 pending(「未公布」预期态,不记 lastError),与网络无关,
+// e2e 全程离线不变。admin-console spec 据此断言面板多源链次序(「1. …(本地) → 2. …(本地)」)
+// 与未公布注记。
 const holidayDir = path.join(tmp, 'holiday-cn');
 fs.mkdirSync(holidayDir, { recursive: true });
+const holidayDirNext = path.join(tmp, 'holiday-cn-next'); // 空目录:次年源 2 亦 ENOENT → pending
+fs.mkdirSync(holidayDirNext, { recursive: true });
 const Y = new Date().getFullYear();
-for (const y of [Y, Y + 1]) {
-    fs.writeFileSync(path.join(holidayDir, `${y}.json`),
-        JSON.stringify({ days: [{ name: 'e2e-off', date: `${y}-05-01`, isOffDay: true }] }));
-}
+fs.writeFileSync(path.join(holidayDir, `${Y}.json`),
+    JSON.stringify({ days: [{ name: 'e2e-off', date: `${Y}-05-01`, isOffDay: true }] }));
 fs.writeFileSync(envFile, [
     `LISTEN_PORT=${LISTEN_PORT}`,
     `ADMIN_PASSWORD=${ADMIN_PASSWORD}`,
@@ -43,7 +46,7 @@ fs.writeFileSync(envFile, [
     `ENDPOINTS_FILE=${endpointsFile}`,
     `CAPTURE_DIR=${captureDir}`,
     'CAPTURE_MAX_BODY=1048576',
-    `HOLIDAY_CN_SOURCE=${holidayDir}`,
+    `HOLIDAY_CN_SOURCE=${holidayDir},${holidayDirNext}`,
     `BACKENDS=${JSON.stringify({ mock: { target: `http://127.0.0.1:${MOCK_PORT}`, protocol: 'openai' } })}`,
 ].join('\n'));
 

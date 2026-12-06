@@ -361,10 +361,14 @@ test('高峰编辑器:非节假日模式与 DeepSeek 模式往返', async ({ pag
 });
 
 // 节假日数据源注记(数据源可配置特性):env 固定 /mock/peak 绑定 → peak-section 常显,
-// 注记随面板可见。源列表来自 config.holiday.sources(与拉取成败无关)——缺省单网络源
-// 也必须显示;e2e 环境无外网 lastError 可能为真,#holiday-error 显隐不作确定性断言
+// 注记随面板可见。启动器夹具为「双本地源 + 仅当年文件」:面板应展示多源链次序;次年
+// 两源皆 ENOENT(notFound)→ 确定性 pending(未公布注记),属预期态不记 lastError。
+// pending 年份动态(Y+1),断言用固定子串不带年份数字
 test('节假日数据源注记随高峰面板展示', async ({ page }) => {
     await loginAndSudo(page, creds);
     const note = page.locator('#holiday-src-note');
-    await expect(note).toContainText('节假日数据源'); // 缺省单源也显示(源列表来自配置,与拉取成败无关)
+    await expect(note).toContainText('节假日数据源'); // 源列表来自配置,与拉取成败无关
+    await expect(note).toContainText('(本地) → '); // 多源链按序展示(源1 → 源2)
+    await expect(note).toContainText('未公布(按日历推断)'); // 次年双源 ENOENT → pending 中性注记
+    await expect(page.locator('#holiday-error')).toBeHidden(); // 无 lastError(未公布属预期态不告警)
 });
