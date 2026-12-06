@@ -11,3 +11,6 @@ tests/e2e/.playwright/
 
 # 根目录遗留的 Playwright 产物
 /test-results/
+
+# SDD 工作区（计划执行产物，git-ignored）
+.superpowers/

@@ -288,19 +288,47 @@ const m = /^capture-(\d{8})-\d{3,}\./.exec(name);
 
 （`openFile` 的 seq 不封顶,序号到 1000 会产出 `capture-20261206-1000.zst`;原正则既让归档枚举漏文件,也让过期清理永不删它。）
 
-- [ ] **Step 5: 在 `ingest` 里回填新字段**
+- [ ] **Step 5: 在 `ingest` 里回填新字段（注意循环依赖）**
 
-在 `src/capture.js` 的 `ingest` 中,选定文件之后、`JSON.stringify(record)` 之前插入:
+**循环依赖**:`captureFile` 的值取决于"写到哪个文件",而文件由滚动判定决定,滚动判定又依赖"序列化后的长度"——而 `captureFile` 必须在序列化**之前**写进记录。故**滚动判定不能用含 `captureFile` 的最终长度**。
+
+**解法:滚动判定改用体积预估**,序列化只做一次:
 
 ```js
+// 体积预估（仅用于滚动判定）：body 字节 + 元数据常数开销。
+// 与真实 size 相差 captureFile 字段长度（约 40 字节），对 maxFileSize 判定无实质影响。
+// （captureFile 必须在序列化前写入，而文件名依赖滚动判定 → 只能预估）
+const estSize = Buffer.byteLength(String(record.requestBody || ''), 'utf8')
+    + Buffer.byteLength(String(record.responseBody || ''), 'utf8')
+    + Buffer.byteLength(String(record.upstreamRequestBody || ''), 'utf8')
+    + 512;
+
+const day = dayStr();
+const prev = state.files;
+// 滚动：跨天 / 上文件标毒 / 已有内容且放不下本条（用预估体积判定）
+if (!prev || prev.poisoned || prev.day !== day
+    || (prev.bytes > 0 && cap.maxFileSize > 0 && prev.bytes + estSize > cap.maxFileSize)) {
+    if (prev) closeCurrent(state);
+    const startSeq = prev && prev.day === day ? prev.seq + 1 : 1;
+    state.files = openFile(state, day, startSeq);
+    if (prev && prev.day !== day) cleanupOld(state, cap).catch(() => {});
+}
+const file = state.files;
+
 // 回填定位字段与各侧字节数（captureFile 供归档页定位；字节数供前缀快路径读取）
-record.captureFile = makeName(day, file.seq);
+record.captureFile = makeName(file.day, file.seq);
 record.requestBodyBytes = Buffer.byteLength(String(record.requestBody || ''), 'utf8');
 record.responseBodyBytes = Buffer.byteLength(String(record.responseBody || ''), 'utf8');
 record.upstreamRequestBodyBytes = Buffer.byteLength(String(record.upstreamRequestBody || ''), 'utf8');
+
+let line;
+try { line = JSON.stringify(record); } catch { return; }   // 循环引用等坏记录：丢本条
+const size = Buffer.byteLength(line) + 1;                   // 含换行的未压缩字节（精确值，仅用于记账）
 ```
 
-注意:`file` 变量在该函数中于滚动判定之后才存在,故这几行**必须放在 `const file = state.files;` 之后、`const buf = ...` 之前**。
+- 现有 `ingest` 里 `JSON.stringify(record)` 与 `size` 的计算在滚动判定**之前**,本步骤要把这两行**下移**到滚动判定之后(上面已给出目标形态)。
+- `file.bytes += size` 仍用**精确** `size` 记账;滚动判定用 `estSize`,两者误差 ≤ 约 40 字节。
+- `estSize` 的常数 512 覆盖元数据与 header 数组的体积;宁可略高估(提前滚动)也不要低估。
 
 - [ ] **Step 6: 实现 `flushCurrent`**
 
@@ -1673,7 +1701,20 @@ test('直连未改写时不产生 clientResponseBody', async () => {
 Run: `node --test tests/integration/test-capture-archive-integration.js`
 Expected: FAIL —— `clientResponseBody` 不存在。
 
-- [ ] **Step 3: 实现客户端侧采集**
+- [ ] **Step 3: 准备 anthropic-compat 端点夹具（前置）**
+
+现有 e2e 端点全是 `protocol: 'openai'`(经 `PROTOCOL_ALIASES` 映射为 `passthrough`),**没有 anthropic-compat 端点**,而"客户端侧字节"只在协议转换场景存在。
+
+在 `tests/e2e/start-impersonator.js` 的 `endpointsFile` 初始端点数组里追加:
+
+```js
+{ path: '/mock/anthropic', protocol: 'anthropic', default_backend: 'mock',
+  mappings: [{ pattern: '^claude-', target_backend: 'mock', target_model: 'mock-model' }] },
+```
+
+（`protocol: 'anthropic'` 经 `PROTOCOL_ALIASES`(config.js:208)映射为 `anthropic-compat`;后端 `mock` 的 protocol 是 `openai` → 构成"anthropic-compat → openai"转换部署。）
+
+- [ ] **Step 4: 实现客户端侧采集**
 
 在 `src/impersonator.js`:
 
@@ -1714,15 +1755,15 @@ Expected: FAIL —— `clientResponseBody` 不存在。
   ```
   （字段不存在即表示"客户端字节 == 上游字节"。）
 
-- [ ] **Step 4: 运行测试确认通过**
+- [ ] **Step 5: 运行测试确认通过**
 
 Run: `node --test tests/integration/test-capture-archive-integration.js && node --test tests/unit tests/integration`
 Expected: PASS。
 
-- [ ] **Step 5: 提交**
+- [ ] **Step 6: 提交**
 
 ```bash
-git add src/impersonator.js tests/integration/test-capture-archive-integration.js
+git add src/impersonator.js tests/integration/test-capture-archive-integration.js tests/e2e/start-impersonator.js
 git commit -m "feat(capture): 记录客户端侧响应字节
 
 why: 抓的是上游原始字节，客户端真正收到的形态（转换后的 Anthropic）不在
@@ -1755,7 +1796,9 @@ Truncated/Bytes；直连未改写时不抓（客户端字节等于上游字节�
 
 ```js
 test('归档页：选文件 → 浏览记录 → 筛选 → 搜索 → 详情 → 导出', async ({ page }) => {
-    // 1. sudo 提权 + 开抓包 + 打请求 + flush（造出可读文件）
+    // 0. 前置：用 helpers/ui.js 的 loginAndSudo(page, creds) 完成登录 + 提权
+    //    （const { loginAndSudo } = require('../helpers/ui');）
+    // 1. 开抓包（POST /_admin/api/capture {durationMin}）+ 打请求 + flush（造出可读文件）
     // 2. goto /_admin/archive
     // 3. 断言文件列表出现 capture-*.zst
     // 4. 点击文件 → 记录列表出现
@@ -1772,6 +1815,10 @@ Run: `cd tests/e2e && npx playwright test specs/admin-capture-archive.spec.js`
 Expected: FAIL —— 页面 404(路由未放行 `/\_admin/archive`)。
 
 - [ ] **Step 3: 放行页面路由并加模式**
+
+> e2e 提示:登录 + 提权用既有助手 `require('../helpers/ui').loginAndSudo(page, creds)`
+> （`creds` 从 `../.e2e-credentials.json` 读），node 侧打代理用 `@playwright/test` 的
+> `request.newContext()`（同 admin-capture.spec.js 的 `api` 变量写法）。
 
 - `src/impersonator.js`:页面本体路由的 pathname 列表加入 `/_admin/archive` 与 `/_admin/capture/body`。
 - `public/admin.html`:`ADMIN_MODE` 分派加 `archive`(以及 Task 17 的 `body`);标题映射加「归档」;`bootCurrentMode` 加 archive 分支 → `resumeArchivePage()`。
