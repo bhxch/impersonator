@@ -3,6 +3,7 @@
 //       buildConfig(配置预处理与校验,失败抛错,由调用方决定退出或保留旧配置)
 
 const { parsePeakConfig } = require('./peak'); // peak 配置校验/解析(零依赖纯函数,无循环引用)
+const { HOLIDAY_CN_URL } = require('./holidays'); // holiday-cn 缺省数据源 URL 模板(未配置时兜底;holidays 不 require config,无循环引用)
 
 // 敏感 key:只允许出现在 ENV_FILE 列表第一个文件(或 unit 环境);
 // 出现在其后文件(常为可写文件)即视为配置错误/篡改,合并时抛错拒绝
@@ -122,9 +123,45 @@ function intEnv(raw, def, min, max, name, strict) {
     return Math.min(Math.max(v, min), max);
 }
 
+// HOLIDAY_CN_SOURCE 源数上限:封顶最坏情形的逐源重试链长度与单条校验报错的体积
+const HOLIDAY_SOURCE_MAX = 5;
+
+/**
+ * 解析 HOLIDAY_CN_SOURCE env 值 → { sources, raw }(holidaySource 快照)。
+ * 逗号分隔 1..HOLIDAY_SOURCE_MAX 个数据源按序回退:按逗号切分、两端空白裁剪、空段丢弃;
+ * 切分后为空(未设置/空串/仅逗号空白)→ 缺省单网络源 HOLIDAY_CN_URL,raw 为空串。
+ * 逐源判型:http(s):// 开头为网络源,须含 {year} 占位符;其余为本地源目录,须绝对路径
+ * (systemd 部署无 cwd 保证)。违规抛 Error,消息以键名 HOLIDAY_CN_SOURCE 开头。
+ * 配置期只校验形态,不做目录存在性 IO(缺失/不可读留给运行期按年处理)。
+ * 各源元素的 raw 为该项裁剪后的原值,外层 raw 为 env 原值(reload 以整串 raw 比对变更)。
+ */
+function parseHolidaySourceEnv(raw) {
+    const value = typeof raw === 'string' ? raw : '';
+    const items = value.split(',').map(s => s.trim()).filter(s => s.length > 0);
+    if (items.length === 0) {
+        return { sources: [{ type: 'network', urlTemplate: HOLIDAY_CN_URL, raw: '' }], raw: '' };
+    }
+    if (items.length > HOLIDAY_SOURCE_MAX) {
+        throw new Error(`HOLIDAY_CN_SOURCE 源数超上限 ${HOLIDAY_SOURCE_MAX}(实为 ${items.length} 个)`);
+    }
+    const sources = items.map((item) => {
+        if (/^https?:\/\//.test(item)) {
+            if (!item.includes('{year}')) {
+                throw new Error(`HOLIDAY_CN_SOURCE 网络源须含 {year} 占位符 [${item}]`);
+            }
+            return { type: 'network', urlTemplate: item, raw: item };
+        }
+        if (!item.startsWith('/')) {
+            throw new Error(`HOLIDAY_CN_SOURCE 本地源须为绝对路径(systemd 部署无 cwd 保证) [${item}]`);
+        }
+        return { type: 'local', dir: item, raw: item };
+    });
+    return { sources, raw: value };
+}
+
 /**
  * 从 env 构建配置快照。预处理逻辑与现行 impersonator.js 一致(原样搬移),
- * 失败(坏 JSON/坏 URL/坏正则/坏引用/坏 peak/保留键手写)抛 Error,由调用方决定启动退出或保留旧配置。
+ * 失败(坏 JSON/坏 URL/坏正则/坏引用/坏 peak/坏 HOLIDAY_CN_SOURCE/保留键手写)抛 Error,由调用方决定启动退出或保留旧配置。
  * peak 三层解析:backends[id]._peak / endpoints[*]._peak / mappings[*]._peak(详见各段注释),
  * 返回对象附 peakBackendSource('file'|'env')与 peakOverriddenEnv(文件模式下被覆盖的 env peak,仅供展示)。
  */
@@ -147,6 +184,9 @@ function buildConfig(env) {
         maxFileSize: intEnv(env.CAPTURE_MAX_FILE_SIZE, 104857600, 1048576, 4294967296, 'CAPTURE_MAX_FILE_SIZE'),
         keepDays: intEnv(env.CAPTURE_KEEP_DAYS, 7, 1, 365, 'CAPTURE_KEEP_DAYS'),
     };
+    // holiday-cn 数据源快照(逗号分隔多源按序回退):sources 供 createHolidayCalendar 消费,
+    // raw 供 reload 以整串比对变更
+    const holidaySource = parseHolidaySourceEnv(env.HOLIDAY_CN_SOURCE);
 
     let backends = {};
     let endpoints = [];
@@ -266,7 +306,7 @@ function buildConfig(env) {
     const peakHasAny = Object.values(backends).some(b => b._peak)
         || endpoints.some(ep => ep._peak || (ep.mappings || []).some(m => m._peak));
 
-    return { listen, log, admin, capture, backends, endpoints, peakBackendSource, peakOverriddenEnv, peakHasAny };
+    return { listen, log, admin, capture, holidaySource, backends, endpoints, peakBackendSource, peakOverriddenEnv, peakHasAny };
 }
 
 module.exports = { parseEnvFile, mergeEnvFirstWins, SENSITIVE_KEYS, RESERVED_KEYS, buildConfig };

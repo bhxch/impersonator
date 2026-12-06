@@ -1,10 +1,12 @@
 // test-reload.js
-// config 模块单元测试:env 文件解析、前者为准合并(敏感 key 限位)、配置快照构建。
+// config 模块单元测试:env 文件解析、前者为准合并(敏感 key 限位)、配置快照构建、
+// HOLIDAY_CN_SOURCE 多源解析。
 // 运行:node --test test-reload.js
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const config = require('./config');
+const { HOLIDAY_CN_URL } = require('./holidays');
 
 describe('parseEnvFile', () => {
     it('基本赋值与整行注释(# 与 ;)', () => {
@@ -357,5 +359,54 @@ describe('peak 配置', () => {
         );
         const overridden = config.buildConfig({ BACKENDS: bk(PEAK), BACKEND_PEAKS: '{}', ENDPOINTS: '[]' });
         assert.equal(overridden.peakHasAny, false, '仅剩被覆盖的 env peak（不生效）→ false');
+    });
+});
+
+// ---------- HOLIDAY_CN_SOURCE 多源解析(逗号分隔 1..5 源按序回退) ----------
+describe('buildConfig HOLIDAY_CN_SOURCE', () => {
+    // 以下各用例以最小合法 env 调 buildConfig({ ...最小必填, HOLIDAY_CN_SOURCE: X })
+    it('未设置/空串/仅逗号空白 → 缺省单网络源,raw 为空串', () => {
+        for (const env of [{}, { HOLIDAY_CN_SOURCE: '' }, { HOLIDAY_CN_SOURCE: ' , , ' }]) {
+            const cfg = config.buildConfig(env);
+            assert.equal(cfg.holidaySource.sources.length, 1);
+            assert.equal(cfg.holidaySource.sources[0].type, 'network');
+            assert.equal(cfg.holidaySource.sources[0].urlTemplate, HOLIDAY_CN_URL);
+            assert.equal(cfg.holidaySource.sources[0].raw, '');
+            assert.equal(cfg.holidaySource.raw, '');
+        }
+    });
+
+    it('网络源缺 {year} → 抛错且消息含 HOLIDAY_CN_SOURCE', () => {
+        assert.throws(() => config.buildConfig({ HOLIDAY_CN_SOURCE: 'https://x.example.com/holiday.json' }), /HOLIDAY_CN_SOURCE/);
+    });
+
+    it('本地源相对路径 → 抛错', () => {
+        assert.throws(() => config.buildConfig({ HOLIDAY_CN_SOURCE: 'data/hc' }), /HOLIDAY_CN_SOURCE/);
+    });
+
+    it('超 5 源 → 抛错(恰 5 源合法)', () => {
+        const src = (n) => `https://s${n}.example.com/{year}.json`;
+        assert.throws(() => config.buildConfig({ HOLIDAY_CN_SOURCE: [1, 2, 3, 4, 5, 6].map(src).join(',') }), /HOLIDAY_CN_SOURCE/);
+        const five = config.buildConfig({ HOLIDAY_CN_SOURCE: [1, 2, 3, 4, 5].map(src).join(',') });
+        assert.equal(five.holidaySource.sources.length, 5);
+    });
+
+    it('切分/裁剪/空段丢弃/顺序保留/混排', () => {
+        const raw = '/d/hc , ,https://x.example.com/{year}.json ';
+        const cfg = config.buildConfig({ HOLIDAY_CN_SOURCE: raw });
+        assert.equal(cfg.holidaySource.sources.length, 2, '空段应被丢弃');
+        assert.deepEqual(cfg.holidaySource.sources.map(s => s.type), ['local', 'network'], '顺序保留且网络/本地可混排');
+        assert.equal(cfg.holidaySource.sources[0].dir, '/d/hc');
+        assert.equal(cfg.holidaySource.sources[0].raw, '/d/hc');
+        assert.equal(cfg.holidaySource.sources[1].urlTemplate, 'https://x.example.com/{year}.json');
+        assert.equal(cfg.holidaySource.raw, raw, '外层 raw 为逗号串原值(未裁剪)');
+    });
+
+    it('路径含逗号 → 切分后暴露为配置错误', () => {
+        assert.throws(() => config.buildConfig({ HOLIDAY_CN_SOURCE: '/data/a,b' }), /HOLIDAY_CN_SOURCE/, '后半段非绝对路径应抛错');
+    });
+
+    it('非 http(s) scheme 按本地路径校验', () => {
+        assert.throws(() => config.buildConfig({ HOLIDAY_CN_SOURCE: 'ftp://x.example.com/{year}' }), /HOLIDAY_CN_SOURCE/);
     });
 });
