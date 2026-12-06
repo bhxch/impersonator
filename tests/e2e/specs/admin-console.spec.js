@@ -213,7 +213,7 @@ test('模态按钮叫「应用」且注记未落盘;保存后出成功反馈', a
     await page.locator('#ep-add').click();
     await expect(page.locator('#edit-form button[type=submit]')).toHaveText('应用');
     // Task 8 起抓包模态复用 .edit-card 且内含 .ctrl-note,断言收窄到 #edit-overlay 作用域
-    await expect(page.locator('#edit-overlay .ctrl-note')).toContainText('需点工具栏「保存」');
+    await expect(page.locator('#edit-overlay .edit-card > p.ctrl-note')).toContainText('需点工具栏「保存」');
     // 空表单是干净态 Esc 直关(无确认层);按 Task 4 舞步先制造脏快照再 Esc → confirm-ok 放弃
     await page.locator('#edit-form input[placeholder="/api/v1"]').fill('/dirty/e2e');
     await page.keyboard.press('Escape');
@@ -286,14 +286,14 @@ test('区块标题层级与 JSON 字面量配色', async ({ page }) => {
     expect(lit).toBe('var(--muted)');
 });
 
-test('高峰编辑器:周几选择(工作日窗)保存→面板摘要→恢复不限', async ({ page }) => {
+test('高峰编辑器:按周几模式(工作日窗)保存→面板摘要与徽标→恢复不限', async ({ page }) => {
     await loginAndSudo(page, creds);
     const card = page.locator('#endpoints-list .endpoint-card', { hasText: '/mock/v1' });
     await card.locator('.ep-actions button', { hasText: '编辑' }).click();
     await expect(page.locator('#edit-overlay')).toBeVisible();
 
-    // peak 配置时段:窗口 09:00–10:00,仅周一~周五(去掉周六/周日两枚 chips)
-    await page.locator('#edit-form .cred-opt', { hasText: '配置时段' }).locator('input').check();
+    // 按周几模式:窗口 09:00–10:00,仅周一~周五(去掉周六/周日两枚 chips)
+    await page.locator('#edit-form input[name^="peak-mode"][value="weekdays"]').check();
     await page.locator('#edit-form input[aria-label="窗口开始"]').fill('09:00');
     await page.locator('#edit-form input[aria-label="窗口结束"]').fill('10:00');
     await page.locator('#edit-form .peak-day', { hasText: '六' }).locator('input').uncheck();
@@ -302,52 +302,59 @@ test('高峰编辑器:周几选择(工作日窗)保存→面板摘要→恢复�
     await expect(page.locator('#edit-overlay')).not.toBeVisible();
 
     await page.locator('#ep-save').click();
-    // 高峰面板(区块 13)出现 /mock/v1 绑定,时段摘要带周几范围(daysLabel 连跑 ≥3 天 → 周一至周五)
+    // 高峰面板(区块 13)出现 /mock/v1 绑定:摘要带周几范围,模式徽标「按周几」
     const row = page.locator('#peak-tbody tr', { hasText: '/mock/v1' });
     await expect(row).toBeVisible({ timeout: 15_000 });
     await expect(row).toContainText('09:00–10:00（周一至周五）');
+    await expect(row).toContainText('按周几');
+
+    // 重开:挡位推断回显「按周几」
+    await card.locator('.ep-actions button', { hasText: '编辑' }).click();
+    await expect(page.locator('#edit-form input[name^="peak-mode"][value="weekdays"]')).toBeChecked();
 
     // 恢复不限并保存:绑定消失,不留残余影响后续 spec
-    await card.locator('.ep-actions button', { hasText: '编辑' }).click();
-    await expect(page.locator('#edit-overlay')).toBeVisible();
-    await page.locator('#edit-form .cred-opt', { hasText: '不限' }).locator('input').check();
+    await page.locator('#edit-form input[name^="peak-mode"][value="off"]').check();
     await page.locator('#edit-form button[type=submit]').click();
     await page.locator('#ep-save').click();
     await expect(page.locator('#peak-tbody tr', { hasText: '/mock/v1' })).toHaveCount(0, { timeout: 15_000 });
 });
 
-test('高峰编辑器:节假日过滤勾选持久化 + DeepSeek 预设一键填窗', async ({ page }) => {
+test('高峰编辑器:非节假日模式与 DeepSeek 模式往返', async ({ page }) => {
     await loginAndSudo(page, creds);
     const card = page.locator('#endpoints-list .endpoint-card', { hasText: '/mock/v1' });
     await card.locator('.ep-actions button', { hasText: '编辑' }).click();
     await expect(page.locator('#edit-overlay')).toBeVisible();
 
-    // 方案二预设:一键填 UTC 双窗 + days 周一~五 + 勾节假日过滤(方案一)
-    await page.locator('#edit-form .cred-opt', { hasText: '配置时段' }).locator('input').check();
-    await page.locator('#edit-form button', { hasText: '套用 DeepSeek 高峰' }).click();
-    await expect(page.locator('#edit-form input[aria-label="peak 时区 tz"]')).toHaveValue('UTC');
-    await expect(page.locator('#edit-form input[aria-label="窗口开始"]').first()).toHaveValue('01:00');
-    await expect(page.locator('#edit-form input[aria-label="窗口开始"]').nth(1)).toHaveValue('06:00');
-    await expect(page.locator('#edit-form input[aria-label="窗口结束"]').first()).toHaveValue('04:00');
-    const row0 = page.locator('#edit-form .peak-window-row').first();
-    await expect(row0.locator('.peak-day input').first()).toBeChecked();  // 周一
-    await expect(row0.locator('.peak-day', { hasText: '六' }).locator('input')).not.toBeChecked();
-    await expect(page.locator('#edit-form input[aria-label="排除中国法定节假日"]')).toBeChecked();
+    // 非节假日模式:窗口 09:00–18:00(无 chips——窗口每天生效、休息日整日放行),holiday:'cn'
+    await page.locator('#edit-form input[name^="peak-mode"][value="workday"]').check();
+    await expect(page.locator('#edit-form .peak-days').first()).toBeHidden(); // chips 仅按周几挡显示
+    await page.locator('#edit-form input[aria-label="窗口开始"]').fill('09:00');
+    await page.locator('#edit-form input[aria-label="窗口结束"]').fill('18:00');
     await page.locator('#edit-form button[type=submit]').click();
     await expect(page.locator('#edit-overlay')).not.toBeVisible();
 
     await page.locator('#ep-save').click();
     const row = page.locator('#peak-tbody tr', { hasText: '/mock/v1' });
     await expect(row).toBeVisible({ timeout: 15_000 });
-    await expect(row).toContainText('01:00–04:00');
-    await expect(row).toContainText('06:00–10:00');
-    await expect(row).toContainText('周一至周五');
-    await expect(row).toContainText('免节假日');
+    await expect(row).toContainText('09:00–18:00');
+    await expect(row).toContainText('非节假日');
 
-    // 保存后重开:勾选状态从已保存配置回显
+    // DeepSeek 模式:挡位 radio 即固定官方组合,编辑区收起为说明,应用即 canonical
     await card.locator('.ep-actions button', { hasText: '编辑' }).click();
-    await expect(page.locator('#edit-form input[aria-label="排除中国法定节假日"]')).toBeChecked();
-    await page.locator('#edit-form .cred-opt', { hasText: '不限' }).locator('input').check();
+    await expect(page.locator('#edit-form input[name^="peak-mode"][value="workday"]')).toBeChecked(); // 挡位推断回显
+    await page.locator('#edit-form input[name^="peak-mode"][value="deepseek"]').check();
+    await expect(page.locator('#edit-form .peak-detail')).toBeHidden();       // 编辑区收起
+    await expect(page.locator('#edit-form')).toContainText('DeepSeek 官方高峰定义');
+    await page.locator('#edit-form button[type=submit]').click();
+    await page.locator('#ep-save').click();
+    await expect(row).toContainText('01:00–04:00', { timeout: 15_000 });
+    await expect(row).toContainText('06:00–10:00');
+    await expect(row).toContainText('DeepSeek');
+
+    // 恢复不限并保存:绑定消失,不留残余影响后续 spec
+    await card.locator('.ep-actions button', { hasText: '编辑' }).click();
+    await expect(page.locator('#edit-form input[name^="peak-mode"][value="deepseek"]')).toBeChecked(); // canonical 精确匹配回显
+    await page.locator('#edit-form input[name^="peak-mode"][value="off"]').check();
     await page.locator('#edit-form button[type=submit]').click();
     await page.locator('#ep-save').click();
     await expect(page.locator('#peak-tbody tr', { hasText: '/mock/v1' })).toHaveCount(0, { timeout: 15_000 });

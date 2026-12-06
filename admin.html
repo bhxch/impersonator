@@ -274,6 +274,7 @@ input[type="checkbox"], input[type="radio"] {
 .peak-window-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 0; }
 .peak-window-row input[type="time"] { width: 104px; }
 .peak-days { display: flex; flex-wrap: wrap; gap: 2px 6px; flex: 1 1 100%; }
+.peak-windows.peak-days-hidden .peak-days { display: none; } /* chips 仅「按周几」模式显示 */
 .peak-day { font-size: 12px; white-space: nowrap; margin-right: 2px; }
 .peak-summary { font-size: 13px; }
 /* 高峰状态面板（区块 13）：行内展开的「赦免至指定时刻」输入行 */
@@ -2018,27 +2019,31 @@ try {
         var wrap = el('div', 'cred-block');
         wrap.appendChild(el('p', 'field-label', '高峰时段（peak：窗口内请求 429 拒答）'));
         var groupName = 'peak-mode-' + (++peakEditorSeq);
-        var mk = function (v, text) {
+        var mode = 'off';
+        var radios = {};
+        // 三种模式 + 不限，配置语义零新增：按周几 = windows+days；非节假日 = holiday:'cn'+
+        // windows（无 days，休息日整日放行）；DeepSeek = 官方定义的固定组合（纯编辑器形态，
+        // 服务器闸门/配置 schema 不感知模式）
+        [['off', '不限'], ['weekdays', '按周几 + 时段'], ['workday', '非节假日 + 时段'], ['deepseek', 'DeepSeek 高峰']].forEach(function (m) {
             var lab = el('label', 'cred-opt');
             var r = document.createElement('input');
             r.type = 'radio';
             r.name = groupName;
-            r.value = v;
+            r.value = m[0];
+            r.addEventListener('change', function () { mode = m[0]; sync(); });
             lab.appendChild(r);
-            lab.appendChild(document.createTextNode(text));
+            lab.appendChild(document.createTextNode(m[1]));
             wrap.appendChild(lab);
-            return r;
-        };
-        var rOff = mk('off', '不限');
-        var rOn = mk('on', '配置时段');
+            radios[m[0]] = r;
+        });
 
-        var detail = el('div', 'peak-detail');
+        var editor = el('div', 'peak-detail');
         var tzInput = document.createElement('input');
         tzInput.type = 'text';
         tzInput.value = initial && !isNull(initial.tz) ? initial.tz : ''; // 重开模态按初始值回显
         tzInput.placeholder = 'Asia/Shanghai（留空 = 服务器本地时区）';
         tzInput.setAttribute('aria-label', 'peak 时区 tz');
-        detail.appendChild(formRow('tz', tzInput));
+        editor.appendChild(formRow('tz', tzInput));
 
         // 窗口行增删直接操作 DOM（value() 时现查现取，不维护平行数组，避免删除后索引错位）
         var winList = el('div', 'peak-windows');
@@ -2057,7 +2062,8 @@ try {
             del.type = 'button';
             del.title = '删除该时段窗口';
             del.addEventListener('click', function () { row.remove(); });
-            // 周几 chips（ISO 1..7）：days 缺省/全选 = 每天；行内第二行整行铺开
+            // 周几 chips（ISO 1..7）：days 缺省/全选 = 每天；行内第二行整行铺开；
+            // chips 仅「按周几」模式显示（非节假日模式的窗口每天生效、休息日由日历放行）
             var daysWrap = el('div', 'peak-days');
             DAY_CHIPS.forEach(function (d, i) {
                 var lab = el('label', 'peak-day');
@@ -2085,72 +2091,89 @@ try {
         var addBtn = el('button', 'btn-sm btn-plain', '+ 添加时段');
         addBtn.type = 'button';
         addBtn.addEventListener('click', function () { addRow('', ''); });
-        detail.appendChild(winList);
-        detail.appendChild(addBtn);
-        // 方案一：节假日过滤（holiday-cn 数据源，休息日放行/补班与未知照拦）；方案二：DeepSeek
-        // 高峰一键填窗——UTC 周一~周五 01:00–04:00 + 06:00–10:00（北京 09–12/14–18 点），官方
-        // 定义节假日与周末全天错峰价，故预设自动勾上节假日过滤。两枚控件只改编辑器状态，随
-        // 「应用」进工作副本，配置语义不新增字段（holiday 复用 peak.holiday:'cn'）
-        var holidayRow = el('div', 'form-row');
-        var holidayCb = document.createElement('input');
-        holidayCb.type = 'checkbox';
-        holidayCb.checked = !!(initial && initial.holiday === 'cn');
-        holidayCb.setAttribute('aria-label', '排除中国法定节假日');
-        holidayRow.appendChild(holidayCb);
-        holidayRow.appendChild(document.createTextNode('排除中国法定节假日（休息日放行，数据源 holiday-cn）'));
-        var deepseekBtn = el('button', 'btn-sm btn-plain', '套用 DeepSeek 高峰');
-        deepseekBtn.type = 'button';
-        deepseekBtn.title = 'UTC 周一至周五 01:00–04:00 与 06:00–10:00（北京 09–12/14–18 点），并勾选节假日过滤';
-        deepseekBtn.addEventListener('click', function () {
-            rOn.checked = true;
-            rOff.checked = false;
-            sync();
-            tzInput.value = 'UTC';
-            winList.textContent = '';
-            addRow('01:00', '04:00', [1, 2, 3, 4, 5]);
-            addRow('06:00', '10:00', [1, 2, 3, 4, 5]);
-            holidayCb.checked = true;
-        });
-        holidayRow.appendChild(deepseekBtn);
-        detail.appendChild(holidayRow);
-        wrap.appendChild(detail);
+        editor.appendChild(winList);
+        editor.appendChild(addBtn);
+        editor.appendChild(el('p', 'ctrl-note',
+            '非节假日模式：休息日（法定节假日与周末）全天放行、调休补班日照常拦截——节假日数据源 holiday-cn，数据不可用时按普通日照拦'));
+        wrap.appendChild(editor);
 
-        var onMode = function () { return rOn.checked; };
-        var sync = function () { setHidden(detail, !onMode()); };
-        rOff.addEventListener('change', sync);
-        rOn.addEventListener('change', sync);
-        rOn.checked = !!initial; // 有初始 peak → 配置时段；否则不限
-        rOff.checked = !rOn.checked;
+        // DeepSeek 挡的固定说明（官方定义）；挡位切换只改编辑器可见性，随「应用」进工作副本
+        var dsNote = el('p', 'ctrl-note',
+            'DeepSeek 官方高峰定义：UTC 周一至周五 01:00–04:00 与 06:00–10:00（北京 09:00–12:00、14:00–18:00）。节假日与周末全天错峰放行。');
+        wrap.appendChild(dsNote);
+
+        // ISO days 数组逐位相等（缺省 undefined 不等于显式全周）
+        var daysEq = function (a, b) {
+            if (!a || !b || a.length !== b.length) return false;
+            for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+            return true;
+        };
+        // 重开模态的挡位推断（配置形态 → 模式）：canonical 精确匹配 → DeepSeek；
+        // 含 holiday → 非节假日；其余（含手写 env 的混合形态）→ 按周几
+        var inferMode = function (init) {
+            if (!init) return 'off';
+            if (init.holiday === 'cn') {
+                var w = Array.isArray(init.windows) ? init.windows : [];
+                var eq = function (x, s, e, d) { return !!x && x.start === s && x.end === e && daysEq(x.days, d); };
+                if (init.tz === 'UTC' && w.length === 2
+                    && eq(w[0], '01:00', '04:00', [1, 2, 3, 4, 5]) && eq(w[1], '06:00', '10:00', [1, 2, 3, 4, 5])) {
+                    return 'deepseek';
+                }
+                return 'workday';
+            }
+            return 'weekdays';
+        };
+        mode = inferMode(initial);
+
+        var sync = function () {
+            var editorVisible = mode === 'weekdays' || mode === 'workday';
+            setHidden(editor, !editorVisible);
+            setHidden(dsNote, mode !== 'deepseek');
+            winList.classList.toggle('peak-days-hidden', mode !== 'weekdays'); // chips 仅按周几挡显示
+        };
+        radios[mode].checked = true;
         sync();
         editForm.appendChild(wrap);
         return {
             value: function () {
-                if (!onMode()) return null;
+                if (mode === 'off') return null;
+                if (mode === 'deepseek') {
+                    // 固定组合：编辑态不暴露字段，应用即官方定义（忽略隐藏编辑器的残留值）
+                    return {
+                        tz: 'UTC',
+                        holiday: 'cn',
+                        windows: [
+                            { start: '01:00', end: '04:00', days: [1, 2, 3, 4, 5] },
+                            { start: '06:00', end: '10:00', days: [1, 2, 3, 4, 5] },
+                        ],
+                    };
+                }
                 var windows = [];
                 for (var i = 0; i < winList.children.length; i++) {
                     var ins = winList.children[i].querySelectorAll('input[type=time]');
                     var s = ins[0] ? ins[0].value : '';
                     var e = ins[1] ? ins[1].value : '';
                     if (!s || !e) return { error: 'peak 窗口的开始/结束时间须填写完整（或切换为「不限」）' };
-                    var dayBoxes = winList.children[i].querySelectorAll('.peak-day input');
-                    var days = [];
-                    for (var di = 0; di < dayBoxes.length; di++) {
-                        if (dayBoxes[di].checked) days.push(di + 1); // DOM 序即 ISO 1..7
-                    }
-                    if (days.length === 0) return { error: '窗口须至少勾选一个星期（全选 = 每天）' };
                     var entry = { start: s, end: e };
-                    if (days.length !== 7) entry.days = days; // 全选 = 每天 = 不带 days（与服务端缺省语义对齐）
+                    if (mode === 'weekdays') {
+                        var dayBoxes = winList.children[i].querySelectorAll('.peak-day input');
+                        var days = [];
+                        for (var di = 0; di < dayBoxes.length; di++) {
+                            if (dayBoxes[di].checked) days.push(di + 1); // DOM 序即 ISO 1..7
+                        }
+                        if (days.length === 0) return { error: '窗口须至少勾选一个星期（全选 = 每天）' };
+                        if (days.length !== 7) entry.days = days; // 全选 = 每天 = 不带 days（与服务端缺省语义对齐）
+                    }
                     windows.push(entry);
                 }
-                if (windows.length === 0) return { error: '配置时段模式下至少需要一个时间窗口' };
+                if (windows.length === 0) return { error: '该模式下至少需要一个时间窗口' };
                 var tz = tzInput.value.trim();
                 var out = { tz: tz === '' ? null : tz, windows: windows };
-                if (holidayCb.checked) out.holiday = 'cn';
+                if (mode === 'workday') out.holiday = 'cn';
                 return out;
             },
-            // 初始 focus：tz 输入可见（配置时段）时落 tz；「不限」下 detail 隐藏、focus 无效，
-            // 落第一个 radio 保证有效聚焦（对齐 openEndpointEditor 的 pathInput.focus() 惯例）
-            focusFirst: function () { (rOn.checked ? tzInput : rOff).focus(); },
+            // 初始 focus：编辑区可见（按周几/非节假日）时落 tz；其余挡位落第一个 radio 保证有效聚焦
+            focusFirst: function () { (mode === 'weekdays' || mode === 'workday' ? tzInput : radios.off).focus(); },
         };
     }
 
@@ -4215,12 +4238,30 @@ try {
     // 单行：目标（level 徽标 + label）/ 来源（file|env）/ 时段（复用 Task 6 peakSummary 摘要）/
     // 状态 / 操作三钮。effective:false 行徽标替代状态判定（不拦请求，无段内段外语义），
     // 且与未提权一起禁用全部操作按钮（两层禁用取或）
+    // 绑定形态 → 模式徽标（推断口径与编辑器 inferMode 同构）：canonical = DeepSeek、
+    // holiday:'cn' = 非节假日、其余（windows+days/纯窗口）= 按周几
+    function peakDaysEq(a, b) {
+        if (!a || !b || a.length !== b.length) return false;
+        for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+        return true;
+    }
+    function peakModeOf(b) {
+        if (b.holiday !== 'cn') return '按周几';
+        var w = Array.isArray(b.windowsRaw) ? b.windowsRaw : [];
+        var eq = function (x, s, e, d) { return !!x && x.start === s && x.end === e && peakDaysEq(x.days, d); };
+        if (b.tz === 'UTC' && w.length === 2
+            && eq(w[0], '01:00', '04:00', [1, 2, 3, 4, 5]) && eq(w[1], '06:00', '10:00', [1, 2, 3, 4, 5])) {
+            return 'DeepSeek';
+        }
+        return '非节假日';
+    }
+
     function buildPeakRow(b) {
         var tr = document.createElement('tr');
         tr.dataset.peakKey = b.key; // 重建恢复赦免输入的定位键（bindingKey 服务端受控格式）
         var targetTd = document.createElement('td');
         targetTd.appendChild(badge(b.level, b.level === 'backend' ? 'badge-accent' : ''));
-        if (b.holiday === 'cn') targetTd.appendChild(badge('免节假日', 'badge-accent'));
+        targetTd.appendChild(badge(peakModeOf(b), b.holiday === 'cn' ? 'badge-accent' : ''));
         targetTd.appendChild(el('code', 'mono', b.label));
         tr.appendChild(targetTd);
         tr.appendChild(el('td', '', b.source === 'env' ? 'env' : 'file'));

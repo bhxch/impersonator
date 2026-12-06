@@ -106,9 +106,9 @@ test('端点编辑器给 /mock/v1 加 peak → 保存 → 面板出现新绑定(
     await card.locator('button[title="编辑端点"]').click();
     const overlay = page.locator('#edit-overlay');
     await expect(overlay).toBeVisible();
-    // peak 区:radio 切「配置时段」,tz 留空 = 服务器本地,窗口 [start, end)
+    // peak 区:radio 切「按周几」,tz 留空 = 服务器本地,窗口 [start, end)
     // (radio 组名按控件实例自增唯一,用前缀匹配)
-    await page.locator('#edit-form input[name^="peak-mode"][value="on"]').check();
+    await page.locator('#edit-form input[name^="peak-mode"][value="weekdays"]').check();
     await page.locator('#edit-form input[aria-label="窗口开始"]').fill(start);
     await page.locator('#edit-form input[aria-label="窗口结束"]').fill(end);
     await page.locator('#edit-form button[type=submit]').click();
