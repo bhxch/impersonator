@@ -1326,6 +1326,8 @@ Expected: FAIL —— 模块不存在。
 - 解压:`zlib.createZstdDecompress()` 管道 + 逐行切分;用 `for await` 消费流。
 - **异步分片**:每处理 200 行或累计 256KB,`await new Promise(setImmediate)` 让出事件循环一次。
 - **元数据前缀快路径**:取行首到 `,"requestHeaders"` 之前的片段 + `}` → `JSON.parse`;失败 → 整行 `JSON.parse`;再失败 → 计入 `badLines` 并跳过。
+  - **必须回退的另一种情形**:前缀里**取不到所需字段**时(例如字节数与截断标记不在元数据段——记录由别处构造时)→ 同样回退整行 parse。快路径是**优化**,不是**前提**:字段取不到就走全量 parse,不得静默给出缺字段的记录。
+  - 记录字段顺序(元数据段 = `v`…`durationMs` + 截断标记 + 三侧字节数,之后才是 header 数组与 body)由 **T15 的记录字面量重排**保证;两者配套,缺一则退化为全量 parse(功能仍正确,只是慢)。
 - `state` 判定:
   - `opts.isActiveFile(name)` 为真 → `'active'`;
   - 解压产出为空且文件字节数 > 0 → `'unreadable'`;
@@ -1745,6 +1747,19 @@ Expected: FAIL —— `clientResponseBody` 不存在。
 - **非流式协议转换**:`res.end(responseStr)` 前用 `captureClientBody(Buffer.from(responseStr))`。
 - **`rewriteModel` + SSE**:在 `createModelRewriteStream` 的输出上挂 tee,同上。
 - **`rewriteModel` + JSON**:`res.end(out)` 前用 `captureClientBody(out)`。
+- **记录字面量重排(归档扫描器前缀快路径的前提)**:`src/impersonator.js` 的 `finalizeCapture` 里构造 `record` 的对象字面量,字段顺序即落盘 JSON 的字段顺序。把**截断标记与三侧字节数移到 `requestHeaders` 之前**(元数据段):
+  ```
+  v, t, id, method, path, endpoint, backend, modelRequested, modelFinal,
+  status, protocolConverted, stream, durationMs,
+  requestBodyTruncated, responseBodyTruncated,
+  requestBodyBytes, responseBodyBytes, upstreamRequestBodyBytes,   // ← 本任务新增
+  requestHeaders, upstreamRequestHeaders, responseHeaders,
+  requestBody, responseBody, [upstreamRequestBody], [clientResponseBody…]
+  ```
+  - 归档扫描器(T10)的快路径切在 `,"requestHeaders"` 之前 → 恰好拿到元数据段(含字节数与截断标记),**不解析可能上兆的 body**。
+  - `captureFile` 由 `src/capture.js` 在选定文件后回填 → 落在 JSON 末尾;归档侧按 (file, line) 定位不需要它在前缀里,无需调整。
+  - 字节数在 `src/capture.js` 的 `ingest` 里也会被重算并覆盖(同值),**键的位置仍以字面量首次插入为准** → 落盘 JSON 里字节数位于元数据段 ✓。
+
 - **记录组装**(`finalizeCapture` 的 record 对象)追加:
   ```js
   if (capCtx.clientResponseBody) {
