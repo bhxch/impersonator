@@ -13,7 +13,8 @@ const HOLIDAY_CN_URL = 'https://cdn.jsdelivr.net/gh/NateScarlet/holiday-cn@maste
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
- * 校验并解析单年 payload → { off: Set<'YYYY-MM-DD'>, fetchedAt: ms }。
+ * 校验并解析单年 payload → { off: Set<休息日>, seen: Set<全部登记日>, fetchedAt }。
+ * holiday-cn 只登记法定节假日与调休补班日——普通周末不在 JSON 里（调用方按日历推断）。
  * 形态/越年/重复日期一律抛错（由 refreshYear 捕获记入 lastError，不外抛）。
  */
 function parseYearPayload(year, payload) {
@@ -35,7 +36,7 @@ function parseYearPayload(year, payload) {
         seen.add(d.date);
         if (d.isOffDay) off.add(d.date);
     }
-    return { off, fetchedAt: Date.now() };
+    return { off, seen, fetchedAt: Date.now() };
 }
 
 /**
@@ -78,11 +79,18 @@ function createHolidayCalendar(fetchImpl) {
         await Promise.all(jobs);
     }
 
-    // true=休息日（不拦） false=调休补班日/普通日（照拦） null=该年数据缺失（照拦）
+    // 休息日判定：true=休息日（放行） false=工作日（照拦） null=未知（数据缺失年份的工作日，
+    // 照拦方向）。holiday-cn 只登记法定节假日与调休补班日：登记内按 isOffDay；未登记日期是
+    // 普通周末 → 按日历推断为休息日，普通工作日 → false；数据缺失年份的周末同理推断，
+    // 工作日无法确认真假 → null（照拦）
     function isOffDay(dateStr) {
+        const wd = new Date(dateStr + 'T00:00:00Z').getUTCDay();
+        const isWeekend = wd === 0 || wd === 6;
         const y = years.get(Number(dateStr.slice(0, 4)));
-        if (!y) return null;
-        return y.off.has(dateStr) ? true : false;
+        if (!y) return isWeekend ? true : null;
+        if (y.off.has(dateStr)) return true;      // 法定节假日（含调休连休的周末）
+        if (y.seen.has(dateStr)) return false;    // 调休补班日（登记为工作日）
+        return isWeekend ? true : false;          // 未登记：周末=休息，其余=工作日
     }
 
     // 状态快照（管理页 config 暴露）：offDays 供前端面板做本地「段内/段外」判定

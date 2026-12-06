@@ -46,16 +46,19 @@ describe('createHolidayCalendar', () => {
     function respOf(json, ok = true, status = ok ? 200 : 500) {
         return { ok, status, json: async () => json };
     }
-    it('isOffDay 语义:休息日 true/补班与普通日 false/未拉取年份 null', async () => {
+    it('isOffDay 语义:法定节假日 true/补班 false/普通周末 true(日历推断)/普通工作日 false/未覆盖年工作日 null', async () => {
         const cal = createHolidayCalendar(async (url) => {
             assert.ok(url.includes('holiday-cn@master/2026.json'), `应走 jsDelivr 按年 URL: ${url}`);
             return respOf(PAYLOAD_2026);
         });
         await cal.ensureYears(2026, 2026);
-        assert.equal(cal.isOffDay('2026-01-01'), true);   // 休息日
-        assert.equal(cal.isOffDay('2026-02-07'), false);  // 调休补班 → 工作日
-        assert.equal(cal.isOffDay('2026-03-02'), false);  // 普通日
-        assert.equal(cal.isOffDay('2027-01-01'), null);   // 未拉取年份 → 照拦方向
+        assert.equal(cal.isOffDay('2026-01-01'), true);   // 法定节假日
+        assert.equal(cal.isOffDay('2026-02-07'), false);  // 调休补班(周六) → 工作日
+        assert.equal(cal.isOffDay('2026-01-03'), true);   // 登记的休息日
+        assert.equal(cal.isOffDay('2026-01-04'), true);   // 普通周日(不在 JSON,日历推断)
+        assert.equal(cal.isOffDay('2026-03-02'), false);  // 普通周一
+        assert.equal(cal.isOffDay('2027-01-02'), true);   // 未覆盖年份的周六 → 仍推断为休息
+        assert.equal(cal.isOffDay('2027-01-04'), null);   // 未覆盖年份的周二 → 照拦方向
     });
     it('ensureYears 跳过已有年份(不重复拉取);refreshYears 硬刷新', async () => {
         let fetches = 0;
