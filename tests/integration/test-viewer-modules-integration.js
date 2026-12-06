@@ -102,7 +102,10 @@ describe('浏览器共享模块静态路由', () => {
 
     it('node 侧可 require 同一份实现', async () => {
         const mod = require('../../src/viewer/json-scan');
-        assert.deepEqual(mod, { apiVersion: 1 }, 'UMD 的 node 分支应导出 {apiVersion:1}');
+        assert.equal(mod.apiVersion, 1, 'UMD 的 node 分支应导出 apiVersion');
+        // T3 起模块承载增量 JSON 扫描器（Task 4 再加逻辑行消费者）
+        assert.equal(typeof mod.scan, 'function', '应导出 scan 生成器');
+        assert.equal(typeof mod.scanAll, 'function', '应导出 scanAll 便捷封装');
     });
 
     it('白名单外的文件名 404(不泄露 src/ 目录)', async () => {
