@@ -13,7 +13,7 @@ const logbuf = require('./logbuf');
 const store = require('./endpoints-store');
 const capture = require('./capture');
 const peak = require('./peak');
-const holidays = require('./holidays'); // 中国法定节假日日历(peak holiday:'cn' 过滤的数据源)
+const holidays = require('./holidays'); // 中国法定节假日日历(工厂消费:实例由 holidayCal 持有)
 
 // --- 1. 配置加载(快照) ---
 const configMod = require('./config');
@@ -119,6 +119,31 @@ try {
     process.exit(1);
 }
 
+// --- 1.05 节假日日历持有者:以当前配置的数据源构造日历实例,全部调用点(status/闸门/赦免/
+// Retry-After)读此持有者,不再引用 holidays 模块单例。reload 比对 holidaySource.raw 变更时
+// 整体重建(旧实例连同在途拉取一并弃用);重建后至数据就绪前 isOffDay 对缺失年份返回 null,
+// 闸门按「未知照拦」降级,计费安全方向不变
+let holidayCal = holidays.createHolidayCalendar(config.holidaySource.sources);
+
+// 节假日日历后台拉取(peak holiday:'cn' 数据源):取当年+次年,启动与 reload 换源后立即执行,
+// 之后每 24h 硬刷新。纯异步旁路:失败不抛出、不影响转发。日志分级:lastError → warn(全源
+// 聚合错误,真实故障要响,保留「按普通日照拦」尾注);pending → info(次年未公布属预期态,
+// 追加中性 info 不告警);无错误时照常输出就绪摘要(措辞不变)。
+function holidayTick() {
+    const now = new Date();
+    holidayCal.refreshYears(now.getFullYear(), now.getFullYear() + 1).then(() => {
+        const st = holidayCal.status();
+        if (st.lastError) {
+            console.warn(`[${new Date().toISOString()}] 节假日日历拉取失败(holiday-cn): ${st.lastError.year} ${st.lastError.message}——按普通日照拦`);
+            return;
+        }
+        console.log(`[${new Date().toISOString()}] 节假日日历就绪: ${st.offDays.length} 个休息日(${st.years.map(x => x.year).join('/')})`);
+        if (st.pending.length) {
+            console.log(`[${new Date().toISOString()}] 节假日 ${st.pending.join('/')} 未公布,按日历推断(周末放行/工作日照拦)`);
+        }
+    });
+}
+
 // --- 1.1 日志环形缓冲:config 快照可用后安装(seq 纪元从 0 开始);
 // 运行期只 reset 不 install——install 会清缓冲并归零 seq,错乱增量拉取的客户端 ---
 logbuf.install(config.log.bufferSize);
@@ -181,12 +206,20 @@ function reloadConfig() {
         .filter(ep => oldAuth.has(ep.path) && oldAuth.get(ep.path) !== authState(ep))
         .map(ep => ep.path);
     if (authChanged.length) console.log(`[${new Date().toISOString()}] 鉴权变更: ${authChanged.join(' ')}`);
+    const prevHolidayRaw = config.holidaySource.raw; // 换源比对基准:须在赋值前捕获旧快照 raw
     config = next; // 单次赋值原子替换;在途请求持旧快照跑完,新请求用新配置
     revCounter++; // 新配置代数生效;上面的失败路径不经过此处,rev 保持不变
     // reload 亦清空网页日志环形缓冲（spec §5.5 字面仅明定进程重启清空，此处为有意偏离，
     // 已在 README 挑明）：seq 单调不归零，增量客户端按 since 续拉无感，仅旧条目不再可见
     logbuf.reset(next.log.bufferSize); // 容量随新配置调整
     refreshAdminHtml();
+    // 换源热重载:raw 整串比对,变更即重建空实例并立即异步重拉(fire-and-forget,不等 24h
+    // tick;失败走 holidayTick 内日志分级);未变则保留实例,避免无谓重拉
+    if (next.holidaySource.raw !== prevHolidayRaw) {
+        console.log(`[${new Date().toISOString()}] 节假日数据源变更: ${next.holidaySource.sources.length} 个源,重建日历并立即重拉`);
+        holidayCal = holidays.createHolidayCalendar(next.holidaySource.sources);
+        holidayTick();
+    }
     console.log(`[${new Date().toISOString()}] 配置已重载: ${next.endpoints.length} 个端点, ${Object.keys(next.backends).length} 个后端`);
 }
 process.on('SIGHUP', reloadConfig);
@@ -420,8 +453,9 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                     expiresAt: capState.expiresAt,
                 },
                 // 节假日日历状态（peak holiday:'cn' 的数据源）：offDays 供管理页面板本地判定
-                // 「段内/段外」，ready/lastError 供亮「数据不可用照拦」告警徽标
-                holiday: holidays.status(),
+                // 「段内/段外」，ready/lastError 供亮「数据不可用照拦」告警徽标，
+                // pending（次年未公布，中性）/sources（生效数据源次序）随快照暴露
+                holiday: holidayCal.status(),
             });
         }
         // PUT /_admin/api/endpoints:端点保存全链(spec §5.3,顺序固定)
@@ -531,7 +565,7 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             // peakCtx 注入实时赦免表、节假日表与当前时刻：resolve 结果带 peak 判定（null = 无生效 peak 在窗）
             const result = admin.resolvePlayground(cfg.backends, cfg.endpoints, body.endpointPath, body.model, {
                 exemptLookup: k => peakExempts.get(k) || 0,
-                holidayLookup: d => holidays.isOffDay(d),
+                holidayLookup: d => holidayCal.isOffDay(d),
                 nowMs: Date.now(),
             });
             if (result.error === 'ENDPOINT_NOT_FOUND') return adminJson(res, 404, result);
@@ -581,7 +615,7 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             if (body.mode === 'once') {
                 const bindingPeak = findBindingPeak(cfg, body.level, body.key);
                 if (!bindingPeak) return adminJson(res, 404, { error: '未找到该绑定的高峰配置' });
-                const exemptUntil = peak.computeOnceUntilMs(bindingPeak, Date.now(), d => holidays.isOffDay(d));
+                const exemptUntil = peak.computeOnceUntilMs(bindingPeak, Date.now(), d => holidayCal.isOffDay(d));
                 peakExempts.set(body.key, exemptUntil);
                 console.log(`[${new Date().toISOString()}] 高峰赦免审计: exempt level=${body.level} key=${auditSafeKey(body.key)} mode=once until=${new Date(exemptUntil).toISOString()}`);
                 return adminJson(res, 200, { ok: true, exemptUntil });
@@ -878,7 +912,7 @@ const server = http.createServer(async (req, res) => {
         if (mapping && mapping._peak) candidates.push({ level: 'mapping', key: peak.bindingKey('mapping', endpoint.path, mapping.pattern), peak: mapping._peak });
         if (endpoint._peak) candidates.push({ level: 'endpoint', key: peak.bindingKey('endpoint', endpoint.path), peak: endpoint._peak });
         if (backendConfig._peak) candidates.push({ level: 'backend', key: peak.bindingKey('backend', targetBackendId), peak: backendConfig._peak });
-        const hit = candidates.length ? peak.pickGateHit(candidates, Date.now(), k => peakExempts.get(k) || 0, d => holidays.isOffDay(d)) : null;
+        const hit = candidates.length ? peak.pickGateHit(candidates, Date.now(), k => peakExempts.get(k) || 0, d => holidayCal.isOffDay(d)) : null;
         if (hit) {
             if (cfg.log.rateLimit) {
                 const label = hit.level === 'mapping' ? `${endpoint.path} :: ${mapping.pattern}` : (hit.level === 'endpoint' ? endpoint.path : targetBackendId);
@@ -1236,19 +1270,7 @@ server.on('request', (rq, rs) => {
 server.listen(config.listen.port, config.listen.host, () => {
     console.log(`[${new Date().toISOString()}] Impersonator Proxy (Bun 极致伪装版) 启动成功`);
     console.log(`[监听地址] http://${config.listen.host}:${config.listen.port}`);
-    // 节假日日历后台拉取（peak holiday:'cn' 数据源）：启动取当年+次年，之后每 24h 硬刷新。
-    // 纯异步旁路：失败不抛出、不影响转发，闸门降级方向见 holidays.js 头注释（数据缺失照拦）
-    const holidayTick = () => {
-        const now = new Date();
-        holidays.refreshYears(now.getFullYear(), now.getFullYear() + 1).then(() => {
-            const st = holidays.status();
-            if (st.lastError) {
-                console.warn(`[${new Date().toISOString()}] 节假日日历拉取失败(holiday-cn): ${st.lastError.year} ${st.lastError.message}——按普通日照拦`);
-            } else {
-                console.log(`[${new Date().toISOString()}] 节假日日历就绪: ${st.offDays.length} 个休息日(${st.years.map(x => x.year).join('/')})`);
-            }
-        });
-    };
+    // 节假日日历后台拉取：tick 已提为模块级（读 holidayCal 持有者，reload 换源后同样立即执行）
     holidayTick();
     setInterval(holidayTick, 24 * 3600 * 1000);
 });

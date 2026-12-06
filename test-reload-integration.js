@@ -248,6 +248,46 @@ describe('SIGHUP 热重载', () => {
             if (t.includes(MARKER)) throw new Error('marker 未消失');
         }, 5000, 'admin.html 还原');
     });
+
+    it('节假日数据源变更:重建日历并立即重拉', async () => {
+        // 本用例改写 env 的 HOLIDAY_CN_SOURCE 会波及同 describe 后续用例,故放在 describe 末尾
+        const Y = new Date().getFullYear();
+        const day = (date) => ({ name: '测试节假日', date, isOffDay: true });
+        const dirA = path.join(tmp, 'holiday-src-a');
+        const dirB = path.join(tmp, 'holiday-src-b');
+        fs.mkdirSync(dirA, { recursive: true });
+        fs.mkdirSync(dirB, { recursive: true });
+        // 夹具须过 parseYearPayload 校验:YYYY-MM-DD、当年日期、无重复;次年文件不存在 → pending 路径
+        fs.writeFileSync(path.join(dirA, `${Y}.json`), JSON.stringify({ days: [day(`${Y}-05-01`)] }));
+        fs.writeFileSync(path.join(dirB, `${Y}.json`), JSON.stringify({ days: [day(`${Y}-05-01`), day(`${Y}-10-01`)] }));
+        const writeEnvWithSource = (dir) => fs.writeFileSync(baseEnvPath,
+            `ADMIN_PASSWORD=integ-pass\n` +
+            `BACKENDS='${JSON.stringify({ up: { target: `http://127.0.0.1:${echoPort}`, protocol: 'openai' } })}'\n` +
+            `ENDPOINTS='${JSON.stringify(PLAIN_AND_EXTRA)}'\n` +
+            `HOLIDAY_CN_SOURCE=${dir}\n`);
+
+        // 阶段一:换到 dirA(1 个休息日) → 变更标记 + 立即重拉就绪;次年缺失走 pending info(不告警)
+        writeEnvWithSource(dirA);
+        hup();
+        await waitFor(() => {
+            assert.ok(stdoutText.includes('节假日数据源变更'), '应记录数据源变更标记');
+            assert.ok(stdoutText.includes('节假日日历就绪: 1 个休息日'), 'dirA 应重建并立即重拉出 1 个休息日');
+            assert.ok(stdoutText.includes('未公布,按日历推断(周末放行/工作日照拦)'), '次年未公布应走 pending info 而非告警');
+        }, 10000, 'dirA 换源重建就绪');
+
+        // 阶段二:换到 dirB(2 个休息日)。启动时(env 未配源)jsDelivr 拉取可能留下「拉取失败」
+        // warn(console.warn 走 stderr),「无拉取失败」断言只统计本阶段变更标记之后新增的 stdout 行
+        const mark = stdoutText.length;
+        writeEnvWithSource(dirB);
+        hup();
+        await waitFor(() => {
+            const added = stdoutText.slice(mark);
+            assert.ok(added.includes('节假日数据源变更'), '应记录数据源变更标记');
+            assert.ok(added.includes('节假日日历就绪: 2 个休息日'), 'dirB 应重建并立即重拉出 2 个休息日');
+            assert.ok(added.includes('未公布,按日历推断(周末放行/工作日照拦)'), '次年未公布应走 pending info 而非告警');
+            assert.ok(!added.includes('节假日日历拉取失败'), '换源重拉不应产生拉取失败输出(pending 不计错)');
+        }, 10000, 'dirB 换源重建就绪');
+    });
 });
 
 // ---------- 多文件分层与失败语义(独立服务实例,ENV_FILE 三文件:base/extra/endpoints) ----------
