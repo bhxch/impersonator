@@ -449,9 +449,30 @@ describe('写盘链', () => {
         capture.enable(s2, 1);
         const cyc = {}; cyc.self = cyc;
         capture.ingest(s2, { capture: { dir: path.join(tmp, 'circ'), maxFileSize: 1e9 } }, cyc);
-        // 目录建了但无文件(坏记录在 stringify 即被丢,未入队)
+        // 目录建了但无文件(坏记录在序列化阶段即被丢: 尚未开文件、未入队)
         assert.deepEqual(fs.readdirSync(path.join(tmp, 'circ', 'impersonator')), []);
         capture.disable(s2);
+    });
+
+    it('坏记录(序列化失败)不留空文件、不消耗序号', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cap-bad-'));
+        const s = capture.createState();
+        capture.enable(s, 10);
+        s.dirResolved = dir;
+        try {
+            const cyc = {}; cyc.self = cyc;                       // 循环引用 → JSON.stringify 抛错
+            capture.ingest(s, { capture: { dir, maxFileSize: 0, keepDays: 7 } }, cyc);
+            await new Promise(r => setTimeout(r, 30));            // 等一 tick: 异步建文件若存在必已现形
+            assert.deepEqual(fs.readdirSync(dir), [], '坏记录不得留下空文件');
+            assert.equal(s.files, null, '坏记录不得开文件');
+            // 序号未被消耗: 下一条正常记录仍落在 001
+            capture.ingest(s, { capture: { dir, maxFileSize: 0, keepDays: 7 } }, mkRecord('good', 'GOOD'));
+            await capture.closeCurrent(s);
+            const files = fs.readdirSync(dir).filter(n => n.endsWith('.zst'));
+            assert.deepEqual(files, [`capture-${today}-001.zst`]);
+            const rec = await readFirstRecord(dir, files[0]);
+            assert.equal(rec.id, 'good');
+        } finally { capture.disable(s); }
     });
 
     it('队列容量 64: 超限丢新记录仅告警一次, 排空后复位', async () => {

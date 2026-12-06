@@ -240,21 +240,29 @@ function dayShift(day, delta) {
     return `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, '0')}${String(d.getUTCDate()).padStart(2, '0')}`;
 }
 
-// 打开新序号文件：zstd 压缩器管道入追加写流，一文件一压缩器，开文件时建、滚动时收尾。
-// startSeq 由调用方确定性给出（同会话滚动 = 上一文件 seq+1，收尾后重开 = 最后用过的
-// seq+1，跨日/首开 = 1）；序号碰撞（崩溃残留）则顺延——永不向旧文件追加：截断文件不
-// 修复，新记录一律进新序号文件（降级语义）。注意 createWriteStream 的 open 是异步的，
-// 同会话滚动绝不能靠 existsSync 推断（同步批次内刚开的文件还不在盘上），必须走确定性 seq。
-function openFile(state, day, startSeq) {
+// 探测目标序号：同名文件已存在（崩溃残留）则顺延——永不向旧文件追加：截断文件不
+// 修复，新记录一律进新序号文件（降级语义）。只探测、不建文件：文件名须先于序列化
+// 定出（captureFile 入记录），且序列化失败的坏记录不得留下空文件、不得消耗序号。
+function resolveSeq(dir, day, startSeq) {
     let seq = startSeq;
-    while (fs.existsSync(path.join(state.dirResolved, makeName(day, seq)))) seq += 1;
+    while (fs.existsSync(path.join(dir, makeName(day, seq)))) seq += 1;
+    return seq;
+}
+
+// 打开文件：zstd 压缩器管道入追加写流，一文件一压缩器，开文件时建、滚动时收尾。
+// seq 由调用方给出（resolveSeq 的探测结果）——本函数不再自行探测序号：探测必须只
+// 发生一次，否则 captureFile 记的文件名可能与实际写入的文件不是同一个。
+// 注意 createWriteStream 的 open 是异步的，同会话滚动绝不能靠 existsSync 推断
+// （同步批次内刚开的文件还不在盘上），必须走确定性 seq。
+function openFile(state, day, seq) {
     const name = makeName(day, seq);
     const stream = fs.createWriteStream(path.join(state.dirResolved, name), { flags: 'a' });
     const zstd = zlib.createZstdCompress();
     zstd.pipe(stream);
     const file = { day, seq, bytes: 0, stream, zstd, poisoned: false, closed: false };
-    // 序号基线记账：收尾后重开文件从此序号 +1（不靠 existsSync 反推——刚开的文件
-    // 可能尚未落盘，查不到会复用旧文件名 → 两条 zstd 流写进同一文件）
+    // 序号基线记账（仅在文件真正打开时记）：收尾后重开文件从此序号 +1（不靠
+    // existsSync 反推——刚开的文件可能尚未落盘，查不到会复用旧文件名 → 两条 zstd
+    // 流写进同一文件）
     state.lastFile = { day, seq };
     // 压缩器/写流故障（ENOSPC 等）：告警一次、标毒、销毁释放 fd；下一条 ingest 滚动新序号。
     // 距上次故障无成功写入且再次故障（目录被删/权限回收的持续 open 失败形态）→ 置目录
@@ -396,31 +404,33 @@ function ingest(state, cfg, record) {
         const resBytes = Buffer.byteLength(String(record.responseBody || ''), 'utf8');
         const upBytes = Buffer.byteLength(String(record.upstreamRequestBody || ''), 'utf8');
         // 体积预估（仅用于滚动判定）：body 字节 + 元数据常数开销。
-        // 与真实 size 相差 captureFile 字段长度（约 40 字节），对 maxFileSize 判定无实质影响。
+        // 元数据 + header 数组可占数百字节至数 KB，estSize 系统性低估；仅影响滚动
+        // 阈值的精度，不影响记账（记账用精确 size）。
         // （captureFile 必须在序列化前写入，而文件名依赖滚动判定 → 只能预估）
         const estSize = reqBytes + resBytes + upBytes + 512;
 
         const day = dayStr();
         const prev = state.files;
-        // 滚动：跨天 / 上文件标毒 / 已有内容且放不下本条（用预估体积判定）。
+        // 滚动判定：跨天 / 上文件标毒 / 已有内容且放不下本条（用预估体积判定）。
         // 空文件不滚动（否则死循环）
-        if (!prev || prev.poisoned || prev.day !== day
-            || (prev.bytes > 0 && cap.maxFileSize > 0 && prev.bytes + estSize > cap.maxFileSize)) {
-            if (prev) closeCurrent(state);
+        const roll = !prev || prev.poisoned || prev.day !== day
+            || (prev.bytes > 0 && cap.maxFileSize > 0 && prev.bytes + estSize > cap.maxFileSize);
+        // 目标序号：只探测不建文件——文件名须先于序列化定出（captureFile 入记录），
+        // 且序列化失败的坏记录不得留下空文件、不得消耗序号
+        let targetSeq;
+        if (roll) {
             // 序号基线：同会话滚动 = 上个文件 seq+1；收尾（flush/停机）后重开 =
             // 本会话最后开过的文件 seq+1。跨天重新从 1 起
             const base = prev || state.lastFile;
             const startSeq = base && base.day === day ? base.seq + 1 : 1;
-            state.files = openFile(state, day, startSeq);
-            if (prev && prev.day !== day) {
-                cleanupOld(state, cap).catch(() => {});          // 跨天清理（不阻塞入口）
-            }
+            targetSeq = resolveSeq(state.dirResolved, day, startSeq);
+        } else {
+            targetSeq = prev.seq;                               // 不滚动 → 写当前文件
         }
-        const file = state.files;
 
         // 回填定位字段与各侧字节数（captureFile 供归档页按 (file, id) 定位；
         // 字节数供前缀快路径读取）
-        record.captureFile = makeName(file.day, file.seq);
+        record.captureFile = makeName(day, targetSeq);
         record.requestBodyBytes = reqBytes;
         record.responseBodyBytes = resBytes;
         record.upstreamRequestBodyBytes = upBytes;
@@ -429,6 +439,16 @@ function ingest(state, cfg, record) {
         try { line = JSON.stringify(record); } catch { return; } // 循环引用等坏记录：丢本条
         const size = Buffer.byteLength(line) + 1;                // 含换行的未压缩字节（精确值，仅用于记账）
         const buf = Buffer.from(line + '\n', 'utf8');
+
+        // 序列化成功后才开文件（此时才收尾旧文件、开新文件）：坏记录不留空文件
+        if (roll) {
+            if (prev) closeCurrent(state);
+            state.files = openFile(state, day, targetSeq);
+            if (prev && prev.day !== day) {
+                cleanupOld(state, cap).catch(() => {});          // 跨天清理（不阻塞入口）
+            }
+        }
+        const file = state.files;
         if (enqueue(state, () => new Promise((resolve) => {
             if (!file.zstd || file.poisoned || file.closed) return resolve(); // 已收尾/故障：丢
             file.zstd.write(buf, () => { state.dirOpenFails = 0; resolve(); }); // 成功写入清故障计数
