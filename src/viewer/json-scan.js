@@ -218,7 +218,10 @@
                 const r = yield* readValue(src, i, len, stack, 'top');
                 if (!r) { broken = true; break; }
                 i = r.end;
-                if (r.kind === 'scalar') topDone = true;
+                if (r.kind === 'scalar') {
+                    topDone = true;
+                    if (!r.closed) { broken = true; break; } // 顶层裸字符串未闭合 → 语法坏
+                }
                 continue;
             }
 

@@ -222,3 +222,15 @@ test('值位出现键按截断处理（畸形串后跟冒号）', () => {
     assert.deepStrictEqual(events.map(e => e.type), ['beginObject', 'key', 'key', 'string', 'endObject']);
     assert.strictEqual(truncated, true);
 });
+
+test('顶层未闭合的裸字符串按截断处理', () => {
+    // 顶层裸字符串是真实可出现的 body 形态；未闭合即被截断，不得当成完整 body
+    for (const t of ['"abc', '"abc\\', '   "abc', '"a']) {
+        assert.strictEqual(scanAll(t).truncated, true, `${JSON.stringify(t)} 应判为截断`);
+    }
+});
+
+test('顶层闭合的裸字符串判为完整（回归护栏）', () => {
+    assert.strictEqual(scanAll('"abc"').truncated, false);
+    assert.strictEqual(scanAll('   "abc"  ').truncated, false);
+});
