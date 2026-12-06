@@ -57,7 +57,8 @@ function parseYearPayload(year, payload) {
  *   [{ type:'network', urlTemplate:'…{year}…' } | { type:'local', dir:'…' }, ...]，
  *   非数组/空数组 → 缺省 jsDelivr 单源。io 可注入（测试）：fetch/readFile/now 缺省
  *   全局 fetch / fs.promises.readFile / new Date()。
- * 线程模型：单线程事件循环内 Set 读写原子；refreshYear 并发由 refreshing Promise 收敛。
+ *   线程模型：单线程事件循环内 Set 读写原子；refreshYear 无并发收敛（ensureYears/refreshYears
+ *   均 Promise.all 裸并发），靠写幂等（成功才 set）与调用方低频（每日 tick/换源重建）兜住。
  */
 function createHolidayCalendar(sources, io) {
     const srcs = Array.isArray(sources) && sources.length > 0
@@ -169,8 +170,8 @@ function createHolidayCalendar(sources, io) {
     return { ensureYears, refreshYears, isOffDay, status };
 }
 
-// 默认单例（impersonator 直接消费 isOffDay/status/refreshYears/ensureYears，走缺省 jsDelivr 源）；
-// createHolidayCalendar 供测试与换源部署注入 sources/io
+// 缺省单例展开仅为兼容保留（生产热路径不经此单例——impersonator 以 config 源列表构造自有实例）；
+// createHolidayCalendar 供测试注入 io 与运行时按配置构造
 module.exports = {
     createHolidayCalendar,
     parseYearPayload,

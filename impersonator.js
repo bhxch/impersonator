@@ -130,9 +130,10 @@ let holidayCal = holidays.createHolidayCalendar(config.holidaySource.sources);
 // 聚合错误,真实故障要响,保留「按普通日照拦」尾注);pending → info(次年未公布属预期态,
 // 追加中性 info 不告警);无错误时照常输出就绪摘要(措辞不变)。
 function holidayTick() {
+    const cal = holidayCal; // 捕获当时实例:在途 tick 不受换源 reload 影响,日志不串实例
     const now = new Date();
-    holidayCal.refreshYears(now.getFullYear(), now.getFullYear() + 1).then(() => {
-        const st = holidayCal.status();
+    cal.refreshYears(now.getFullYear(), now.getFullYear() + 1).then(() => {
+        const st = cal.status();
         if (st.lastError) {
             console.warn(`[${new Date().toISOString()}] 节假日日历拉取失败(holiday-cn): ${st.lastError.year} ${st.lastError.message}——按普通日照拦`);
             return;
