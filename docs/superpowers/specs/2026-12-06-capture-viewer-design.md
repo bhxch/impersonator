@@ -17,7 +17,7 @@
 - G1 抓包详情内 body 默认带语法高亮(JSON 着色;SSE 原始流按行着色;非 JSON 纯文本不着色)。
 - G2 SSE 响应提供两种视图:**原始事件流** 与 **组装后的完整 JSON**(自动识别 Anthropic / OpenAI chat / OpenAI responses 三族,组装结果含 usage 等结构信息,与官方 SDK 最终收到的结构对齐)。
 - G3 所有大体量文本走虚拟滚动:body 内联全文、SSE 两视图、大 body 独立页、归档记录列表。
-- G4 超大(超出内联渲染上限)的 body / SSE 提供"在新页面查看"按钮,新页面用虚拟滚动渲染。
+- G4 被截断或超大的 body / SSE 提供"在新页面查看"按钮(与就地虚拟滚动并存),新页面用虚拟滚动渲染。
 - G5 新增归档浏览页:选 zstd 文件 → 顺序浏览记录 → 筛选(状态码/时间/是否截断)→ 正文关键词搜索 → 导出单条记录。
 - G6 大 body 独立页的数据来源**内存优先、回落磁盘**。
 
@@ -35,7 +35,7 @@
 
 - **明文报文落盘**。任何方案都不得把解压后的 body 写成明文文件。选定方案 A 天然满足;后续任何人想加"临时明文缓存"需重新过审。
 - **浏览器被大 body 拖死**。10 万行级别的文本滚动必须流畅;渲染不得一次性建出全量 DOM。
-- **服务端被归档扫描打爆**。打开一个 100MB 压缩文件不得把索引撑成几百 MB;索引只留轻量元数据。
+- **服务端被归档扫描打爆**。打开一个 100MB 压缩文件不得把索引撑成几百 MB;索引只留轻量元数据;**扫描不得阻塞代理主链路**(异步分片让出事件循环)。
 - **组装结果与官方 SDK 不一致**。组装口径必须能对照 SDK 收到的对象;认不出的事件流宁可退回事件列表,也不猜。
 - **现有用例回归**。既有抓包 e2e、管理台 e2e、单元与集成测试必须全绿。
 
@@ -72,41 +72,51 @@
 - **只加 `captureFile`,不加行号字段**。原因:行号只能在**入队时**分配(记录内容序列化后不能再改),而写入是异步的——文件被标毒(ENOSPC 等)时队列里尚未执行的写操作会被直接丢弃(capture.js:383 `if (!file.zstd || file.poisoned || file.closed) return resolve();`),该文件便出现**行号空洞**:入队时分配的序号与文件里的**实际行号**对不上。而归档页的行号以扫描器实际解析结果为准,两者不一致会让"新页面查看"链到**错误的记录**。宁可多一次 id 索引查找,也不落一个会漂的行号字段。
 - **文件内定位改用 `id`**:记录内容里本就带 `id`(进程内自增),**同一文件内唯一**——新进程必开新序号文件(`openFile` 的 existsSync 去重),不会写回旧文件,故 id 不跨文件重复。归档扫描器建索引时同时记 `id → line` 映射,跨页定位即 (file, id) → line → 取行。
 - **向后兼容**:旧文件没有 `captureFile`。抓包页的"新页面查看"按钮在缺该字段时退化为"仅按 id 请求";服务端先查内存缓冲,查不到则提示"该记录为旧格式,无法定位落盘位置,请到归档页手动查找"。
-- 影响面:每条记录多约 30 字节;`META_FIELDS`(capture.js:93)加 `captureFile`(有值才带)→ 抓包流元数据里也会带上,列表页可据此拼出归档页深链。
+- 影响面:每条记录多约 60 字节;`META_FIELDS`(capture.js:93)加 `captureFile`(有值才带)→ 抓包流元数据里也会带上,列表页可据此拼出归档页深链。
 - `pushMem` 的内存估算(`JSON.stringify(rec)` 字节数)自动包含新字段,无需额外处理。
 - **记录永不跨文件**:滚动判定发生在写入之前(capture.js:370-377),整条记录进新文件,哪怕它自己就超过 `CAPTURE_MAX_FILE_SIZE`(`prev.bytes > 0` 防死循环)。`CAPTURE_MAX_BODY` 的截断是**内容层面**的(只留 body 前缀 + 截断标记),与文件切分无关。
+- **同时新增 `requestBodyBytes` / `responseBodyBytes` 两个字段**(body 字符串的 UTF-8 字节数,capture 时已知),放在**元数据段**(即 `requestHeaders` 之前)——这是 §7.2"元数据前缀快路径"成立的前提(否则快路径拿不到字节数,只能整行 parse)。
+- **已知的"内存有、磁盘无"记录**:`enqueue` 在写队列满(64)时返回 false(capture.js:299),记录**不落盘**,但 `pushMem` 照旧把它塞进内存缓冲(impersonator.js:1046)→ 这条记录的 `captureFile` 指向一个**不含它的文件**。磁盘回落时按 (file, id) 查不到 → 404(内存命中不受影响)。这是既有语义(队列满即丢新记录并告警),本设计不改变它,只是明确:大包页在这种情况下会 404,文案要说清"该记录未落盘(写队列满时丢弃)"。
 
 ### 7.2 归档读取模块(新增 `src/capture-archive.js`)
 
 独立于 `capture.js`(后者是写入流水线,本模块是只读检索),职责:
 
 **文件枚举**
-- 目录取 `cfg.capture.dir`(与写入侧同一解析规则:`resolveCaptureDir`,capture.js:25)。
-- 只列 `capture-*.zst`(`fileDateOf` 可解析日期段),按日期倒序、同日按 seq 升序。
+- 目录取 `cfg.capture.dir`,路径解析与写入侧同源但**只读**(见 §7.11:归档侧不得 mkdir)。
+- 只列 `capture-*.zst`(日期段用**放宽后**的 `fileDateOf` 解析,见 §7.11),按日期倒序、同日按 seq 升序。
 - 每项:`{ name, bytes, mtimeMs, day, seq }`。**记录数不在列表期给出**(要扫描才知道),未打开过的文件显示 `—`。
 
-**扫描器(单文件)**
-- 流式解压 zstd(`zlib.createZstdDecompress()` 管道到逐行解析器),逐行 `JSON.parse`。
+**扫描器(单文件)——不得阻塞事件循环**
+- 流式解压 zstd(`zlib.createZstdDecompress()` → 逐行切分),**异步分片推进**:每处理 N 行(建议 200 行)或每累积 256KB 就 `await` 让出事件循环一次(`await new Promise(setImmediate)`)。
+  - 理由:100MB 压缩文件按真实压缩比解开是 0.5–1.5GB 的 JSON 行,纯 `JSON.parse` 要 5–15s 纯 CPU。**同步跑会整体卡住代理主链路与在途 SSE 流**,与反目标"服务端被归档扫描打爆"直接冲突。分片让出后,扫描期间代理仍可正常服务(只是 CPU 争抢)。
+  - 同一文件**并发扫描去重**:第二个请求等待第一个的同一个 Promise,不重复扫。
+- **元数据前缀快路径**:记录是固定 key 顺序的字面量对象(impersonator.js:1021),元数据全部排在 body 之前。因此:
+  - 写路径把 `requestBodyBytes` / `responseBodyBytes` 也放进**元数据段**(在 `requestHeaders` 之前),使"元数据全部位于行首"成立。
+  - 扫描时取行首到 `,"requestHeaders"` 之前的片段 + `}` → `JSON.parse` 得元数据;**解析失败则回退整行 `JSON.parse`**(路径等字段里若含该字面量会被误切,回退保证正确)。
+  - 收益:1MB 的 body 行只解析几百字节而不是整行,扫描耗时从"解压+全量 parse"降到接近"解压"量级。
 - **容错**:
-  - 正在写入的文件尾部 zstd 帧不完整 → 解压流以 error 结束 → **不视为失败**,取已解析部分并在响应里标 `partial: true`(页面提示"文件写入中,内容可能不完整")。
   - 单行 JSON 解析失败 → 该行跳过并计入 `badLines`,不中断整文件扫描。
+  - **"文件正在写入"必须用运行时无关的判据**(实测:Node 26 的 `createZstdDecompress` 遇截断帧抛 `Z_BUF_ERROR`,而**生产运行时 Bun 1.4.5 静默 end、只给部分数据、不报错** → 靠异常判断 `partial` 在生产永不置位)。改用两个信号:
+    1. **扫描前后 `stat` 文件大小**:变大了 → 该文件在被追加 → 标 `partial: true`;
+    2. **是否为当前活跃抓包文件**:抓包运行态持有当前写盘文件名(`state.files`),命中即标 `writing: true`。
+    - 二者任一成立 → 页面提示"该文件仍在写入,内容可能不完整"。
 - 每行抽取**轻量元数据**:`line, t, id, method, path, endpoint, backend, modelRequested, modelFinal, status, protocolConverted, stream, durationMs, requestBodyBytes, responseBodyBytes, requestBodyTruncated, responseBodyTruncated, requestContentType, responseContentType`。
   - 索引同时维护 `id → line` 映射(供 §7.1 的 (file, id) 定位);`id` 在文件内唯一。
-  - `requestContentType` / `responseContentType`:从 `requestHeaders` / `responseHeaders` 扁平数组里找 `content-type`(大小写不敏感)——前端据此判断是否 SSE。
-  - `requestBodyBytes` / `responseBodyBytes`:body 字符串的 UTF-8 字节数。
+  - `requestContentType` / `responseContentType`:从 `requestHeaders` / `responseHeaders` 扁平数组里找 `content-type`(大小写不敏感)——前端据此判断是否 SSE。这两个字段在快路径下**取不到**(位于 cut 点之后)→ 快路径缺失时以整行 parse 补齐,或退而用 `responseBodyTruncated` 等已有字段;实现取其一即可,不影响功能。
 - **索引缓存**:键 = `name|size|mtimeMs`(文件变了自动失效),进程内 LRU,最多 8 个文件索引;单文件索引条目上限 50 万条(超出只索引前 50 万并标 `truncated`)。
   - 内存量级:每条约 100–150B → 10 万条约 10–15MB,8 个文件上限约 100MB 量级。索引条目用**紧凑数组**(平行数组或定长字段对象)而非每条一个大对象。
 - **环形缓冲**:每个已扫描文件保留最近 **64 条原始行文本**(总字节上限 16MB,超出按 FIFO 丢),用于详情秒回。缓冲内容是**解压后的明文**,但只在进程内存里,不落盘(符合反目标)。
 
 **定位与取行**
-- `getRecord(file, line)`:命中环形缓冲 → 直接返回该行 JSON;未命中 → **重扫**到该行(从头解压,跳过前 line-1 行)后返回,并把结果写回环形缓冲。
+- `getRecord(file, line)`:命中环形缓冲 → 直接返回该行 JSON;未命中 → **重扫**到该行(从头解压,跳过前 line-1 行)后返回,并把结果写回环形缓冲。重扫同样走**异步分片**,不阻塞事件循环。
 - `findLineById(file, id)`:查该文件的索引(必要时先建索引)→ 返回 line;供 §7.1 的 (file, id) 定位。
-- 扫描器在重扫时是**一次性**的(不建索引),只取目标行——避免为一次取行付出全量 parse 成本(只 parse 到目标行为止,前面的行只做字节跳过,不 JSON.parse)。
+- 扫描器在重扫时是**一次性**的(不建索引),只取目标行——前面的行只做字节跳过,不 JSON.parse。
 
 **搜索**
-- `search(file, q, side)`:全量扫描,`side` ∈ `both|request|response`,body 子串匹配(大小写不敏感)。
+- `search(file, q, side)`:全量扫描,`side` ∈ `both|request|response`,body 子串匹配(大小写不敏感)。同样异步分片。
 - 返回命中行号 + 每处命中的上下文片段(命中位置前后各 120 字符,同一行多处命中取前 3 处),命中总数上限 200(超出标 `truncated`)。
-- 单次搜索 = 一次全量解压 + 逐行 parse + 匹配,大文件约 1–3s。**不缓存搜索结果**(每次独立,避免缓存膨胀)。
+- **不缓存搜索结果**(每次独立,避免缓存膨胀)。
 
 **导出**
 - `getRecord(file, line, download)`:复用取行结果,`download=1` 时以 `Content-Disposition: attachment` 返回**原始行文本**(application/json)。
@@ -123,12 +133,14 @@
 | GET | `/archive/search?file=&q=&side=&limit=` | sudo | 正文关键词搜索 |
 | GET | `/body?id=[&file=][&side=]` | sudo | body 原文(text/plain) |
 
+> `side` ∈ `response`(默认)/ `request` / `upstreamRequest`(协议转换后的上游请求体,仅 `protocolConverted` 记录有)。三侧 body 在抓包详情里各占一段(admin.html:3829-3833),大包页必须三侧都能寻址,否则"转换后的上游请求体"这类大内容没有出口。
+
 **`GET /files`** → `{ available, dir, files: [{name, bytes, mtimeMs, day, seq}] }`
 - `available=false` 表示未配置 `CAPTURE_DIR`(页面显示空态引导,与抓包页空态两支同风格)。
 
-**`GET /archive`** → `{ file, total, totalAll, offset, entries, scanMs, partial, badLines, truncated }`
+**`GET /archive`** → `{ file, total, totalAll, offset, entries, scanMs, partial, writing, badLines, truncated }`
 - `file` 必填,必须匹配 `capture-*.zst` 且在目录内(**路径穿越防护:文件名只允许 `^[A-Za-z0-9._-]+$` 且不含 `/`**)。
-- 首次调用该文件时**同步扫描建索引**(大文件数秒),响应带 `scanMs`,页面显示加载态。
+- 首次调用该文件时**异步扫描建索引**(大文件数秒,期间让出事件循环,不阻塞代理主链路),响应带 `scanMs`,页面显示加载态。同一文件的并发请求共享同一次扫描。
 - `limit` 默认 200、上限 1000;`offset` 默认 0。
 - 筛选参数:`status`(逗号分隔的状态码,如 `404,500`)、`from`/`to`(ISO 时间串,闭区间)、`trunc=1`(只看有截断的记录)。筛选在**索引上**做(不重新扫文件),返回 `total`(过滤后)与 `totalAll`(原始)。
 - `entries` 即 §7.2 的轻量元数据。
@@ -167,19 +179,38 @@ opts = {
 - **行高恒定**的前提保持:所有行一律 `height/line-height: 20px`;超长行横向溢出由 `.jv-line` 的 `overflow-x` 承担(现状行为,不改)。
 - 现有 `mountJsonViewer` 保留为该通用实现的一个薄封装(`getLine = i => lines[i]`,`highlight = tokenizeJsonLine`),行为不变。
 
-### 7.5 前端:JSON 高亮落到内联视图
+### 7.5 前端:body 渲染分级(高亮 + 虚拟滚动 + 新页面出口)
 
-现状内联 body 是 `buildBodyPre`(admin.html:3718)→ 纯文本 `<pre>`。改为:
+现状内联 body 是 `buildBodyPre`(admin.html:3718)→ 纯文本 `<pre>`。改为**分级呈现**,依据是**渲染成本**(行数与字节数),不是 `CAPTURE_MAX_BODY`:
+
+| 呈现 | 条件 | 方式 |
+|---|---|---|
+| ① 内联直渲 | 字节 ≤ `CAP_INLINE_BYTES`(定 64KB)**且** 行数 ≤ `CAP_INLINE_LINES`(定 2000) | pretty(若合法 JSON)+ **高亮** `<pre>` |
+| ② 预览 + 就地虚拟滚动 | 超出 ① 且字节 ≤ `CAP_SCROLL_MAX`(定 8MB) | 64KB 高亮预览 + "查看全文"按钮 → 点击后**虚拟滚动查看器**(泛化版)+ 高亮 |
+| ③ 新页面(**额外按钮,与 ①/② 并存**) | body **被截断**(说明它本来就超了 `CAPTURE_MAX_BODY`,是需求说的"超大被截断的包")**或** 字节 > `CAP_NEW_PAGE`(定 2MB) | "在新页面查看"按钮 → `/_admin/capture/body` |
+| ④ 下载(**始终并存**) | — | 拿原件;当 ③ 不可用时(旧格式记录无 `captureFile`)它是唯一出口 |
+
+- ② 与 ③ 不互斥:一个被截断的 1MB body **既有**就地虚拟滚动**也有**新页面两个出口。
+- 字节 > `CAP_SCROLL_MAX`(8MB)时不给 ②(就地渲染代价过高),只留 ③ + ④。
+
+**必须修掉的既有卡顿路径**:现状点击"查看全文"时,非 JSON 且 ≤2MB 的分支会走 `buildBodyPre(full, true)` —— 把**整份 1MB 纯文本塞进一个 `<pre>`**(admin.html:3792)。默认 `CAPTURE_MAX_BODY=1MB` 时,一个 3MB JSON 被截到 1MB → 截断后不是合法 JSON → 正好落进这条路径 → 一次建 1MB 文本节点,页面明显卡顿。**本设计把该分支改为一律走虚拟滚动查看器**(②),任何体量都不再整份进 `<pre>`。
 
 - 新增 `buildHighlightedPre(text)`:按 `\n` 切行,逐行 `tokenizeJsonLine` 建 span,包进 `<pre class="cap-pre">`。
   - `tokenizeJsonLine` 已在 admin.html:3550 附近实现,对**非 JSON 行**会退化成纯文本片段(逐字符扫,遇到引号/数字/字面量/标点才切段)——即"尽力而为"的宽松着色,不会抛错。
-- **行数护栏**:内联高亮只在行数 ≤ `CAP_INLINE_LINES`(定 2000)时启用;超出则退回纯文本 `<pre>` + "查看全文"按钮(现状的 `mountJsonViewer` 路径接管)。
-  - 理由:2MB pretty JSON ≈ 2 万行,逐行建 span ≈ 20 万 DOM 节点 → 必卡。行数比字节数更能预测 DOM 量。
-- **字节护栏**:`buildBodySection` 的现有分档保持,只把"纯文本"换成"高亮文本":
-  - ≤64KB(`CAP_PREVIEW`):内联 pretty + 高亮(行数超护栏则纯文本)。
-  - 64KB–2MB:64KB 预览切片(高亮,切片不 parse,按原文逐行着色)+ "查看全文"按钮 → 现状的虚拟滚动查看器(已有高亮)。
-  - >2MB 非 JSON / >10MB JSON:见 §7.7 的"新页面查看"按钮。
+- **行数护栏**:`CAP_INLINE_LINES`(2000)——2MB pretty JSON ≈ 2 万行,逐行建 span ≈ 20 万 DOM 节点 → 必卡。行数比字节数更能预测 DOM 量。
 - 现有 `bodyDisplayText`(admin.html:3705)的 pretty 逻辑(`JSON.parse` + `JSON.stringify(…, null, 2)` + 二次上限复检)不变;`allowPretty=false` 用于预览切片。
+- **阈值口径**:三级阈值(`CAP_INLINE_BYTES` / `CAP_SCROLL_MAX` / `CAP_NEW_PAGE`)都是**渲染阈值**,与 `CAPTURE_MAX_BODY`(采集阈值)正交;后者只决定"内容是否被截断"和"截断标记",不决定呈现档位。默认配置(1MB)下:超过 1MB 的 body 必然被截断 → 同时拿到 ②(就地虚拟滚动)与 ③(新页面)两个出口。
+
+### 7.5.1 "在新页面查看"的触发与文案(需求原话对齐)
+
+需求是"对于**超大被截断的包**,可以点按钮在新页面中查看"。落到实现:
+- **触发条件**:`requestBodyTruncated` / `responseBodyTruncated` 为真(内容被 `CAPTURE_MAX_BODY` 截断 → 本来就是超大包)**或** body 字节 > `CAP_NEW_PAGE`(2MB)。
+- **文案区分**(避免误导):
+  - 被截断 → `在新页面查看已截断内容(前 N 字节)`;
+  - 未截断但超大 → `在新页面查看完整内容`;
+  - 两者都成立时以"已截断"为准。
+- 按钮**与下载并存**(不替换):下载拿原件,新页面就地细看。
+- 链接参数:`/_admin/capture/body?id=<id>&file=<captureFile>&side=<side>`;缺 `captureFile`(旧格式记录)时只带 `id`。
 
 ### 7.6 前端:SSE 双视图与组装
 
@@ -238,15 +269,15 @@ opts = {
 **渲染**
 - 组装结果是一份 JSON → 走 §7.5 的高亮路径(≤2000 行内联高亮;超出 → 虚拟滚动查看器)。
 - 组装视图额外给一行元信息:族识别结果、事件条数、被忽略/警告条数。
+- **截断流的可信度必须标注**:SSE 响应体同样受 `CAPTURE_MAX_BODY` 截断(impersonator.js:1125-1128),归档文件本身还可能是半截的。此时组装结果"看起来完整"但缺尾(`usage` / `stop_reason` / 末尾 delta),而反目标要求"组装结果与官方 SDK 不一致"算失败。
+  - 组装函数的入参带 `truncated` 标志(来自 `responseBodyTruncated` 与归档的 `partial` / `writing`);为真时,组装结果顶部显示警示条:**"基于截断的流组装,尾部可能缺失(usage / stop_reason 可能不全)"**。
+  - `assembleSse` 的返回结构固定为 `{ ok, family, result, reason, truncated, warnings }`,`reason` 取值:`unknown-family` / `parse-error` / `empty`;截断不是错误,只是标注。
 
 ### 7.7 前端:抓包页改动
 
-1. **body 高亮**(§7.5)。
+1. **body 高亮 + 四级渲染阶梯**(§7.5):①内联直渲高亮 → ②预览 + 就地虚拟滚动 → ③新页面 → ④仅下载。
 2. **SSE 双视图**(§7.6):响应体段(`buildBodySection` 的 responseBody 分支)在识别为 SSE 时,渲染为两个 tab。
-3. **"在新页面查看"按钮**:
-   - 触发条件:body 超出内联渲染上限(`> CAP_FULL_HARD` 的非 JSON,或 `> CAP_JSON_PRETTY_MAX` 的 JSON),或 SSE 原始/组装视图体量过大。
-   - 按钮文案:`在新页面查看完整内容` → 打开 `/_admin/capture/body?id=<id>&file=<captureFile>&side=response`(缺 `captureFile` 时退化为 `?id=<id>`)。
-   - **保留下载按钮**(`下载` 与 `在新页面查看` 并列,不替换)——两者用途不同:下载拿原件,新页面就地细看。
+3. **"在新页面查看"按钮**(触发与文案见 §7.5.1):body 被截断或字节 > `CAP_NEW_PAGE` 时出现;三侧 body(request / upstreamRequest / response)各有各的链接,`side` 参数区分。
    - 新窗口打开(`target="_blank"`),沿用现有观测页新开的做法。
 4. 列表页新增列:抓包流元数据带 `captureFile` 时,卡片行给一个"归档深链"入口(跳 `/_admin/archive?file=…`)——便利项,非必需。
 
@@ -261,6 +292,9 @@ opts = {
   - body 超 64MB 时先弹确认("体积较大,可能占用较多内存"),用户确认再取。
   - JSON 高亮:该页允许更大的 parse 上限(定 64MB),超限则按原文逐行尽力着色。
 - 无 `id` → 显示"缺少定位参数"空态。
+- 服务端 404 的两种语义要分开显示:
+  - 该记录**未落盘**(写队列满时丢弃,impersonator.js:1046 仍入内存缓冲)→ "该记录未落盘(抓包写队列满时丢弃),只能看内存中的内容";
+  - 旧格式记录缺 `captureFile` → "该记录为旧格式,无法定位落盘位置,请到归档页手动查找"。
 
 ### 7.9 前端:归档页 `/_admin/archive`
 
@@ -292,6 +326,17 @@ opts = {
 - 顶栏观测链接:config 页顶栏加「归档」链接(与现有「日志」「请求流」并列,`target="_blank"`,body[data-mode] 门控在非 config 模式隐藏)。
 - 三个新模式都要接入既有的 401 统一处理(登录卡)与 mode 分派骨架(`bootCurrentMode` 等),沿用 log / capture 的现成模式。
 
+### 7.9.1 新模式的登录态与 sudo 门禁自举
+
+归档页与大 body 页的核心价值(记录详情 / 搜索 / body)全在 sudo 门禁之后,新模式必须自己把门禁状态灌起来,否则用户只会看到一个"403"的死胡同:
+
+- **sudo 状态来源**:只有 `/_admin/api/config` 的响应带 `sudoActive` / `sudoExpiresAtMs`(admin.html:1196-1214 的 `applyAdminState`)。因此两个新模式都要起 `startConfigPoller`(5s),首拉拿门禁态。
+  - `applyAdminState` 会顺带写 config 页的控件(config 模式专属 DOM),新模式无这些节点 → 必须确认写入路径对缺失节点是**空操作**(现状用 `show()/hide()`/`setText()` 直接操作节点,新模式要么复用 `if (node)` 保护,要么让 `applyAdminState` 对缺失节点静默)。**这一条是硬前提**,否则新模式一启动就抛错。
+- **未提权时的形态**(与抓包页一致):归档页**照常显示文件列表与记录元数据**(这两级只要登录会话),只是"查看详情 / 搜索 / 导出"按钮禁用并带 `title` 说明(抓包页的展开钮即此模式,admin.html:3931-3932);点禁用外的入口若服务端返 403 → 调 `openSudoModal()` 提权(GET 型 403 不会被 `fetchJSON` 自动弹窗接住,须手写,同 admin.html:3863-3870 的现状做法)。
+- **顶栏提权按钮**:现状 `body:not([data-mode="config"])` 只隐藏了观测页链接(#link-log / #link-capture),提权按钮 #btn-sudo 的显隐由 `renderSudo` 驱动 → 新模式同样能显示提权入口,提权成功后重试原动作。
+- **401 统一落点**:新模式的轮询/详情请求遇 401 → 走既有的 `captureEnterLogin()` 同款落点(停双表 + 出共享登录卡),登录成功后 `bootCurrentMode()` 原地恢复。
+- **页面测试钩子**:admin.html 全部代码在一个 IIFE 里且**没有任何 window 导出**(admin.html:4482),Playwright 无法直调页面内纯函数。为此显式开一个测试钩子:`window.__captureViewer = { assembleSse, parseSseEvents, buildHighlightedPre, mountVirtualText }`(仅暴露纯函数与只读句柄,不暴露内部状态)。生产环境无害(仅多几个全局引用)。
+
 ### 7.10 部署与文档
 
 - **不新增部署文件**:`public/admin.html` 仍是唯一页面文件。
@@ -303,6 +348,14 @@ opts = {
   - README.en.md 同步。
 - `impersonator.env.example` 无新增键(归档页复用 `CAPTURE_DIR`),但可在抓包配置段补一行说明"归档页读取同目录的 capture-*.zst"。
 
+### 7.11 顺带修掉的既有缺陷(builder 检查发现,都在本改动的路径上)
+
+- **`fileDateOf` 正则过窄**:`/^capture-(\d{8})-\d{3}\./`(capture.js:73)只认三位序号,而 `openFile` 的 seq 不封顶(capture.js:237-239 一直 `seq += 1`)→ 序号到 1000 会产出 `capture-20261206-1000.zst`,该文件**既不被归档枚举识别、也不被过期清理删除**(capture.js:332 同样用 `fileDateOf`)→ 静默漏文件 + 磁盘泄漏。
+  - 修法:正则放宽为 `\d{3,}`(兼容既有三位文件),归档枚举与清理同时受益。**单测补一条**:序号 1000 的文件名可被解析。
+- **只读路径不得建目录**:`resolveCaptureDir`(capture.js:25-35)会 `mkdirSync(0700)`。归档页是只读消费者,不该在读路径上创建目录,也不该让"目录不存在"与"未配置 CAPTURE_DIR"混淆。
+  - 修法:抽出**纯路径解析**函数(只算路径、不做 IO),`resolveCaptureDir` 改为"纯解析 + mkdir";归档模块用纯解析版,目录不存在时返回空列表 + `available` 标志。
+- **归档扫描不得阻塞事件循环**:见 §7.2(异步分片)。
+
 ## 测试
 
 **单元(`node --test`)**
@@ -313,36 +366,54 @@ opts = {
   - **行号空洞场景**:文件被标毒导致丢写 → 断言归档扫描器给出的行号仍与文件实际内容一一对应(索引以实际解析为准)。
 - 新增 `tests/unit/test-capture-archive.js`(扫描器依赖注入文件读取,便于用内存夹具):
   - 扫描:解析出全部记录的轻量元数据;`content-type` 抽取;字节数统计;`id → line` 映射正确。
-  - 容错:坏行跳过并计数;尾部截断的 zstd 流 → `partial=true` 且返回已解析部分。
+  - 容错:坏行跳过并计数;**"文件正在写入"用运行时无关判据**(stat 前后大小变化 / 当前活跃抓包文件)→ `partial` / `writing` 置位;**不依赖解压流报错**(Bun 静默 end)。
   - 索引缓存:同键复用;文件 size/mtime 变化 → 失效重建。
   - 筛选:状态码集合、时间区间、只看截断;`total` 与 `totalAll` 正确。
   - 搜索:命中行号与片段、大小写不敏感、side 限定、命中数上限。
   - 定位:命中环形缓冲与未命中重扫两条路径都返回同一条记录;`findLineById` 命中正确行。
   - 路径穿越:`file` 参数含 `/`、`..`、非法字符 → 拒绝。
+  - `fileDateOf` 放宽后:`capture-20261206-1000.zst` 可解析日期段(顺带修掉既有清理泄漏)。
+  - 只读目录解析:目录不存在时返回空列表且**不创建目录**(断言目录未被创建)。
+- 新增 `tests/unit/test-capture-sse.js`:**SSE 组装的纯逻辑要有单测**,不能只靠 e2e。
+  - 问题:组装逻辑若只内联在 admin.html 里,node --test 无法覆盖。**解法**:把组装与事件解析实现为**无 DOM 依赖的纯函数**,放进 `src/capture-sse.js`(CommonJS 导出,供 node --test),admin.html 内**保持一份等价实现**(页面不能外链脚本,CSP 不含 'self')。
+    - 等价性风险:两份实现可能漂 → **单测里对同一组夹具断言两边的输出结构一致**(node 侧跑 `src/capture-sse.js`,e2e 侧 `page.evaluate` 跑页面内实现,断言关键字段一致)。
+    - 备选(若评审认为两份实现不可接受):改为把 CSP 放宽到 `script-src 'unsafe-inline' 'self'` 并让 admin.html 外链 `/\_admin/js/capture-sse.js`(服务端新增一条静态路由)。**本设计默认取前者**(不放宽 CSP),把取舍写进实施计划由实现者确认。
+  - 覆盖:Anthropic 族(message_start/content_block_delta/message_delta)、OpenAI chat 族(choices[].delta + usage)、OpenAI responses 族(response.* 事件)、unknown 族降级为事件列表、坏 data 行的容错、截断标志透传。
+- **事件循环不被阻塞**(集成级断言):扫描一个大文件期间,代理仍能正常响应请求(见集成用例)。
 
 **集成(`tests/integration`)**
 - 新增 `test-capture-archive-integration.js`:起服务 → 造一个含若干记录的 zstd 抓包文件 → 依次调 `/files`、`/archive`、`/archive/record`、`/archive/search`、`/body`,断言状态码与内容;未提权时 sudo 接口 403。
+- **扫描期间代理不卡**:发起 `/archive` 扫描的同时并发打代理接口,断言代理响应延迟不因扫描而显著劣化(粗阈值:扫描期间代理请求仍能在秒级返回),证明分片让出生效。
 
 **e2e(Playwright)**
+- **mock 后端要能发"真形态"SSE**:现有 `tools/mock-backend.js` 的 SSE 只发 `data: {"chunk":"预置","n":i}` + `data: [DONE]`(mock-rules.json),**不属于任何一族的协议形态** → 族识别只会落 unknown 降级支路,测不到组装。
+  - 修法:扩 `tools/mock-backend.js` 的 `sendSse` 支持"协议形态"规则(至少 Anthropic 形态:`message_start` + `content_block_delta` × N + `message_delta`(带 usage)+ `message_stop`),并在 `tests/e2e/mock-rules.json` 加一条对应规则。**这是 e2e 的必要前置改动,不是可选优化。**
 - 抓包页(body 高亮 + SSE 双视图 + 大包按钮):
   - 开窗 → 造一条 JSON 请求 → 展开详情 → 断言 `.cap-pre` 内存在 `.jv-key` span(高亮生效)。
-  - 造一条 SSE 响应 → 展开 → 切到"组装结果" → 断言页面出现组装后的 usage 字段。
-  - 超限 body → 断言"在新页面查看"按钮存在且 href 指向 `/_admin/capture/body`。
+  - 造一条 SSE 响应 → 展开 → 切到"组装结果" → 断言页面出现组装后的 usage 字段(依赖上面的 mock 扩展)。
+  - **截断体 → 断言"在新页面查看"按钮存在且 href 指向 `/_admin/capture/body`**:
+    - 现有 e2e 已有 3MB body 夹具(`__big?kb=3072`,在 `CAPTURE_MAX_BODY=1048576` 下被截断)→ 直接复用,**不必调高 `CAPTURE_MAX_BODY`**(调高会让既有"3MB > 1MB → 截断标记"断言回归失败)。
+    - 断言文案是"已截断"口径而非"完整内容"。
 - 大 body 页:打开 → 断言虚拟滚动容器存在、行数正确、可视窗内 DOM 行数远小于总行数(证明虚拟化生效)。
 - 归档页:造 zstd 文件 → 选文件 → 记录列表出现 → 筛选(状态码)→ 搜索(关键词命中)→ 点行看详情 → 导出(断言下载响应头)。
-- SSE 组装纯函数:用 `page.evaluate` 直调页面内 `assembleSse`,覆盖 Anthropic / OpenAI chat / OpenAI responses 三族 + unknown 降级,断言组装结果结构。
+- 新模式自举:直接访问 `/_admin/archive` → 断言未登录时出登录卡、登录后出文件列表(不因 `applyAdminState` 写缺失节点而报错)。
+- SSE 组装纯函数:用 `page.evaluate` 直调 `window.__captureViewer.assembleSse`,覆盖 Anthropic / OpenAI chat / OpenAI responses 三族 + unknown 降级,断言组装结果结构。
 - 既有 e2e(specs:admin-capture / admin-console / admin-log / admin-routing / admin-mobile)不得回归;新增模式不应影响既有模式的 `body[data-mode]` 门控。
 
 ## 风险与取舍
 
 | 风险 | 缓解 |
 |---|---|
-| 归档首次打开需全量解压 + 逐行 parse,大文件数秒 | 同步扫描 + 明确加载态 + `scanMs` 回显;索引按 (name,size,mtime) 缓存,二次打开秒回 |
+| 归档首次打开需全量解压 + 逐行 parse,大文件数秒 | 异步分片扫描(让出事件循环)+ 元数据前缀快路径(只 parse 行首几百字节)+ 明确加载态 + `scanMs` 回显;索引按 (name,size,mtime) 缓存,二次打开秒回 |
+| **扫描阻塞代理主链路**(100MB 压缩文件解开 0.5–1.5GB,纯 CPU 5–15s) | 扫描器**必须**分片 `await` 让出事件循环;同文件并发扫描去重;集成测试断言扫描期间代理仍能秒级响应 |
+| **"文件正在写入"在 Bun 下检测不到**(Bun 静默 end,不抛错) | 判据改用运行时无关信号:扫描前后 `stat` 大小变化 + 是否当前活跃抓包文件;不依赖解压流异常 |
 | 索引常驻内存(8 文件 × 最多 50 万条) | 轻量定长字段投影(约 100–150B/条)+ LRU 上限;超出条目上限截断并提示 |
 | 大 body 在浏览器内存翻倍(文本 + 行偏移) | 只建偏移数组不建行数组;>64MB 先确认;`resp.text()` 后不再二次复制 |
 | 明文 body 出现在服务端内存(环形缓冲) | 仅内存不落盘;缓冲总字节上限 16MB,FIFO 丢;不入日志 |
 | SSE 族识别误判 | 判据取自事件结构而非声明;认不出即降级事件列表,不猜;组装结果标"未纳入事件"计数 |
 | 组装口径与 SDK 不一致 | 三族口径逐条对齐官方事件序列;单测 + e2e 各覆盖一族 |
+| **截断流组装出的结果"看起来完整"但缺尾** | 组装结果带 `truncated` 标志,页面显著警示"尾部可能缺失(usage / stop_reason 可能不全)" |
+| **SSE 组装逻辑两份实现漂移**(node 侧模块 + 页面内联) | 单测对同一夹具断言两边输出一致;若评审不接受两份实现,改为放宽 CSP 外链脚本(取舍在实施计划里定) |
 | 落盘格式新增字段影响旧文件 | 旧文件缺 `captureFile` 不影响读取(归档按扫描器实际行号);缺字段时大包按钮降级为 id 路径,查不到磁盘位置则明确提示去归档页手找 |
 | 页面体积继续膨胀(admin.html 已 231KB) | 新代码集中在一段,不再拆文件(拆了要改 CSP + 部署) |
 
@@ -352,5 +423,7 @@ opts = {
 - 搜索片段的前后字符数(建议 120)与每行命中处数上限(建议 3)。
 - 环形缓冲条数(建议 64)与字节上限(建议 16MB)的最终取值。
 - 归档索引 LRU 的文件数上限(建议 8)与单文件条目上限(建议 50 万)。
+- 扫描分片的粒度(建议 200 行 / 256KB)、让出事件循环的机制(`setImmediate`)。
+- **SSE 组装是"两份实现"(node 模块 + 页面内联)还是"放宽 CSP 外链脚本"**——这是本设计留给实现者的最大取舍点,需在实施计划里明确。
 - 行高以外的字号/间距微调。
 - 单元测试文件名与夹具组织方式(沿用既有 `tests/unit/test-*.js` 约定)。
