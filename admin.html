@@ -46,9 +46,27 @@
 }
 /* 手动主题挡（header 按钮轮换 + localStorage 持久化 + <head> 预载防闪）：
    html[data-theme] 特异性高于媒体查询内 :root，手动挡稳定覆盖自动挡。
-   dark 块与上方 prefers-color-scheme 块同源，改其一须同步另一个 */
+   注意浅色挡必须带完整调色板——系统深色时媒体查询的深色变量在生效，
+   只设 color-scheme 压不掉它们（浅色=深色事故的根因）。palette 同源三份：
+   :root（自动浅）/ 媒体查询（自动深）/ 下方手动挡，改其一须同步其余 */
 html[data-theme="light"] {
     color-scheme: light;
+    --bg: #f5f6f8;
+    --fg: #1f2328;
+    --muted: #57606a;
+    --border: #d8dee4;
+    --card-bg: #ffffff;
+    --badge-bg: #e7ebf0;
+    --badge-fg: #24292f;
+    --accent-bg: #ddf4ff;
+    --accent-fg: #0969da;
+    --ok-bg: #dafbe1;
+    --ok-fg: #1a7f37;
+    --warn-bg: #fff8c5;
+    --warn-fg: #9a6700;
+    --danger-fg: #cf222e;
+    --overlay-bg: rgba(0, 0, 0, 0.45);
+    --bar-shadow: 0 -2px 10px rgba(0, 0, 0, 0.12);
 }
 html[data-theme="dark"] {
     color-scheme: dark;
