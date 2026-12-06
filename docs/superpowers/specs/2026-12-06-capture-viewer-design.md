@@ -63,6 +63,9 @@
 - **SSE 组装:自动识别事件族**(需求方明确:不需要外部指定协议)。识别 Anthropic messages / OpenAI chat completions / OpenAI responses 三族,任一族匹配即按该族口径组装;认不出则退回"事件列表 + 文本拼接",不硬猜。
 - **族专用查看器:纯结构化时间线 + 三个 tab**(需求方选定)。三档 tab 固定为 `结构化 | JSON | 原文`;`结构化` 是该族的消息时间线(卡片式,最像聊天界面、最好读),`JSON` 保留原始 JSON 高亮供核对,`原文` 是原始字节。共八种查看器 = 六个族专用 + 通用 JSON + 纯文本(§7.12)。
   - 否掉的替代:**只换主题色与字段分组的 JSON 高亮**(改动最小,但达不到"更美观、专门设计"的要求);**摘要卡 + 字段感知 JSON 树**(比纯时间线保守,不够"有别于普通 JSON")。
+- **决定 1(需求方拍板)**:抓客户端侧(转换后)响应字节 → 新增 `clientResponseBody` 等字段,body 侧数由三侧变四侧(§7.16)。
+- **决定 2(需求方拍板)**:放宽 CSP 到 `script-src 'unsafe-inline' 'self'`,三处纯逻辑放进 `src/viewer/` 共享模块目录,node 与浏览器**共用一份实现**(§7.17)。
+- **决定 3(需求方拍板)**:族识别歧义时给"手动选择族"切换器,不自动猜(§7.12.4)。
 - **大 JSON 走增量词法扫描,不全文处理**(需求方纠正)。现状"先 `JSON.parse` 全文 + `JSON.stringify` 全文缩进,再渲染局部"对大 body 太贵(10MB JSON 的解析对象树可达数十 MB 内存)。改为:**小 JSON 走现状路径,大 JSON 走自研增量 JSON 词法扫描器**(只处理可见窗附近,可提前停止、可从索引偏移续扫,直接吐 token 片段用于高亮)。详见 §7.13。
 - **大 body 来源:内存优先、回落磁盘**(需求方选定)。
 - **新页面形态:单 HTML 多模式**。新增 `/_admin/archive`(归档浏览)与 `/_admin/capture/body`(大包查看)两个模式,不新增 HTML 文件、不改部署流程。
@@ -81,6 +84,7 @@
 - 影响面:每条记录多约 60 字节;`META_FIELDS`(capture.js:93)加 `captureFile`(有值才带)→ 抓包流元数据里也会带上,列表页可据此拼出归档页深链。
 - `pushMem` 的内存估算(`JSON.stringify(rec)` 字节数)自动包含新字段,无需额外处理。
 - **记录永不跨文件**:滚动判定发生在写入之前(capture.js:370-377),整条记录进新文件,哪怕它自己就超过 `CAPTURE_MAX_FILE_SIZE`(`prev.bytes > 0` 防死循环)。`CAPTURE_MAX_BODY` 的截断是**内容层面**的(只留 body 前缀 + 截断标记),与文件切分无关。
+- **同时新增 `clientResponseBody` / `clientResponseBodyTruncated` / `clientResponseBodyBytes` 三个字段**(§7.16,仅转换/改写场景有)与
 - **同时新增 `requestBodyBytes` / `responseBodyBytes` / `upstreamRequestBodyBytes` 三个字段**(body 字符串的 UTF-8 字节数,capture 时已知),放在**元数据段**(即 `requestHeaders` 之前)——这是 §7.2"元数据前缀快路径"成立的前提(否则快路径拿不到字节数,只能整行 parse)。
   - **上游请求体从不截断**:`upstreamRequestBody` 存的是转换后的完整 body(`bodyData`,impersonator.js:1043),请求侧上限是 `readBody` 的 100MB → 它**没有**截断标记,只有字节数。三侧的"是否截断"分别取 `requestBodyTruncated` / `responseBodyTruncated` / (上游恒 false)。
 - **活动抓包文件名的反推**:`state.files` 的文件对象不含文件名(`{day, seq, bytes, stream, zstd, poisoned, closed}`,capture.js:244)→ 归档侧判断"是否活动文件"要用 `makeName(day, seq)` 反推(§7.2 的三态判据要用)。
@@ -131,7 +135,7 @@
     | `ok` | 正常解压出内容 | — |
     - **不能用"扫描前后 stat 大小变化"判写入中**:未收尾文件盘上恒为 0 字节(见上表),该信号永不触发。
     - Node 与 Bun 的差异(报错 vs 静默)必须归一:两者都映射到 `unreadable`。
-- 每行抽取**轻量元数据**:`line, t, id, method, path, endpoint, backend, modelRequested, modelFinal, status, protocolConverted, stream, durationMs, requestBodyBytes, responseBodyBytes, upstreamRequestBodyBytes, requestBodyTruncated, responseBodyTruncated, requestContentType, responseContentType`。
+- 每行抽取**轻量元数据**:`line, t, id, method, path, endpoint, backend, modelRequested, modelFinal, status, protocolConverted, stream, durationMs, requestBodyBytes, responseBodyBytes, upstreamRequestBodyBytes, clientResponseBodyBytes, requestBodyTruncated, responseBodyTruncated, requestContentType, responseContentType, clientResponseContentType`。
   - 索引同时维护 `id → line` 映射(供 §7.1 的 (file, id) 定位);`id` 在文件内唯一。
   - `requestContentType` / `responseContentType`:从 `requestHeaders` / `responseHeaders` 扁平数组里找 `content-type`(大小写不敏感)——前端据此判断是否 SSE。这两个字段在快路径下**取不到**(位于 cut 点之后)→ 快路径缺失时以整行 parse 补齐,或退而用 `responseBodyTruncated` 等已有字段;实现取其一即可,不影响功能。
 - **索引缓存**:键 = `name|size|mtimeMs`(文件变了自动失效),进程内 LRU,最多 8 个文件索引;单文件索引条目上限 50 万条(超出只索引前 50 万并标 `truncated`)。
@@ -163,8 +167,8 @@
 | GET | `/archive/search?file=&q=&side=&limit=` | sudo | 正文关键词搜索 |
 | GET | `/body?id=[&file=][&side=]` | sudo | body 原文(text/plain) |
 
-> `side` ∈ `response`(默认)/ `request` / `upstreamRequest`(协议转换后的上游请求体,仅 `protocolConverted` 记录有)。**三侧口径全文档统一**(§7.3 表、§7.7.3 的三条链接、§7.2 的 `search(side)` 都是这三个值)。三侧 body 在抓包详情里各占一段(admin.html:3829-3833),大包页必须三侧都能寻址,否则"转换后的上游请求体"这类大内容没有出口。
-> `upstreamRequest` 侧**从不截断**(见 §7.1),其"是否截断"恒为 false。
+> `side` ∈ `response`(默认,**上游**响应)/ `request`(客户端入站请求)/ `upstreamRequest`(协议转换后的上游请求体,仅 `protocolConverted` 记录有)/ `clientResponse`(**客户端实际收到**的响应,仅转换/改写场景有,见 §7.16)。**四侧口径全文档统一**(§7.3 表、§7.7.3 的四条链接、§7.2 的 `search(side)` 都是这四个值)。
+> - `upstreamRequest` 与 `clientResponse` 侧**从不截断**(前者是转换后的完整请求体,后者虽按 `CAPTURE_MAX_BODY` 收但语义上是完整下游流的截断前缀——**截断标记按各侧实际截断情况给**),其"是否截断"分别取 `upstreamRequestBodyTruncated`(恒 false)与 `clientResponseBodyTruncated`。
 
 **`GET /files`** → `{ available, dir, files: [{name, bytes, mtimeMs, day, seq}] }`
 - `available=false` 表示未配置 `CAPTURE_DIR`(页面显示空态引导,与抓包页空态两支同风格)。
@@ -237,7 +241,7 @@ opts = {
 | `JSON` | JSON 形态,语法高亮 + 虚拟滚动 | 原始请求体 pretty | **组装结果**(高亮),标注"由 N 个事件组装" | 原始响应体 pretty |
 | `原文` | 原始字节,逐行(不 pretty) | 原始请求体文本 | **原始事件流**(行级着色) | 原始响应体文本 |
 
-- 三档固定顺序 `结构化 | JSON | 原文`;`结构化` 仅在识别成功时出现(其余两档永远有)。
+- 三档固定顺序 `结构化 | JSON | 原文`;`结构化` 在 body 是 JSON 文本时出现(识别不出族时给"手动选择族"选择器,见 §7.12.4),其余两档永远有。
 - 切 tab 不重新取数(内容已在内存),只切换渲染。
 - `原文` 档是"所见即所抓"的锚点:截断的 body 在这里能看到截断边界。
 
@@ -282,6 +286,7 @@ opts = {
 
 **视图切换**
 - SSE 响应的 tab 编排沿用 §7.5 的统一三档:`结构化`(族专用时间线,认不出族时降级为事件列表)/ `JSON`(**组装结果**,标注"由 N 个事件组装")/ `原文`(原始事件流)。
+- **两条流各自组装**(§7.16):上游事件流(`responseBody`)与客户端事件流(`clientResponseBody`)是两个独立对象 → 结构化视图可**并排对比**"上游说的"与"客户端收到的"(族可不同:V5 vs V4)。
 - 默认停在**`结构化`**——用户多数时候想看的是"这条流最终说了什么";要核对字节时切 `原文`。
 - 组装失败或认不出协议时,`结构化` tab 显示明确原因(事件列表 / 原因),`JSON` tab 同步禁用。
 
@@ -340,7 +345,7 @@ opts = {
 
 1. **body 高亮 + 四级渲染阶梯**(§7.5):①内联直渲高亮 → ②预览 + 就地虚拟滚动 → ③新页面 → ④仅下载。
 2. **SSE 双视图**(§7.6):响应体段(`buildBodySection` 的 responseBody 分支)在识别为 SSE 时,渲染为两个 tab。
-3. **"在新页面查看"按钮**(触发与文案见 §7.5.1):body 被截断或字节 > `CAP_NEW_PAGE` 时出现;三侧 body(request / upstreamRequest / response)各有各的链接,`side` 参数区分。
+3. **"在新页面查看"按钮**(触发与文案见 §7.5.1):body 被截断或字节 > `CAP_NEW_PAGE` 时出现;**四侧 body**(request / upstreamRequest / response / clientResponse)各有各的链接,`side` 参数区分。
    - 新窗口打开(`target="_blank"`),沿用现有观测页新开的做法。
 4. 列表页新增列:抓包流元数据带 `captureFile` 时,卡片行给一个"归档深链"入口(跳 `/_admin/archive?file=…`)——便利项,非必需。
 
@@ -410,8 +415,9 @@ opts = {
 
 ### 7.10 部署与文档
 
-- **不新增部署文件**:`public/admin.html` 仍是唯一页面文件。
-- `deploy/impersonator.service` 无需改动。
+- **不新增页面文件**:`public/admin.html` 仍是唯一页面文件。
+- **但新增 `src/viewer/` 目录**(§7.17 的浏览器共享模块)→ **必须随 `src/` 一并部署**(同目录同权限)。README 的部署说明要补一句;"public/admin.html 是唯一必须部署的文件"这句话要改成"public/admin.html + src/viewer/"。
+- `deploy/impersonator.service` 无需改动(模块由主程序从自身 `src/` 目录读,同 admin.html 的既有读法)。
 - README 需更新:
   - 「请求流」条目补充 body 高亮 / SSE 双视图 / 新页面查看。
   - 新增「归档浏览」条目(`/_admin/archive`):文件浏览、筛选、搜索、导出的能力与 sudo 门禁。
@@ -450,9 +456,10 @@ opts = {
 
 抓包记录的是**上游原始字节**(转换前):流式走 `wireResTee` tee 的是 `proxyRes`,非流式走 `captureBufferedBody(rawBuf)`(impersonator.js:1220 注释明写"抓原始上游响应体,非转换产物")。因此:
 
-- 在 `anthropic-compat → openai` 部署(impersonator.env.example 的默认形态)下:`responseBody` 是 **OpenAI** → 非流式与 SSE 组装都判为 **V5**;**客户端真正收到的 Anthropic 响应不在抓包里**。
-- **V4/V6 在转换部署下不可达**,但在**直连 Anthropic / 直连 Responses 上游**的部署下可达 → 不是死代码。
-- 因此 §7.6 的验收口径"与官方 SDK 对齐"要改为"**与上游 SDK 对齐**"(即上游模型实际吐出的结构);客户端侧形态若也要看,需另行决定(见 §7.15 待定项)。
+- 在 `anthropic-compat → openai` 部署(impersonator.env.example 的默认形态)下:`responseBody` 是 **OpenAI** → 非流式与 SSE 组装都判为 **V5**。
+- **§7.16(决定 1)落地后**:转换/改写场景另有 `clientResponseBody`(客户端实际收到的字节)→ 判为 **V4**(Anthropic)→ **V4 在转换部署下可达**,不再是死代码。
+- **响应侧因此有两条独立的族线索**:`responseBody`(上游形态)与 `clientResponseBody`(客户端形态),两者族可不同 → 结构化视图可**并排对比**,这正是转换链路上最值得看的地方。
+- §7.6 的验收口径:"与官方 SDK 对齐" → 客户端侧用 `clientResponseBody` 对齐;上游侧用 `responseBody` 对齐"上游 SDK"。
 
 **顺带的好处**:协议转换场景下,`requestBody` 是 Anthropic 形态(V1)、`upstreamRequestBody` 是 OpenAI chat 形态(V2)——两个专用视图并排,能直接看出**转换改了什么**(模型名、system 怎么搬、tools 怎么转)。
 
@@ -539,8 +546,10 @@ IRBuilder = {
 
 - **`text` 块不是区分性字段**:Anthropic 与 OpenAI Chat 都用 `{type:'text', text}` → 不能拿它单独判族(builder 检查发现原判据漏了 `text`,导致最典型的 Anthropic 请求反而识别不出)。
 - **`max_tokens` 不是区分性字段**:Anthropic 强制要求它,但 OpenAI Chat 请求也常带 → 不作为判据。
-- **歧义处理(既不猜、又不把用户堵死)**:结构判据不唯一命中时 → 落 **V7 通用 JSON**,但「结构化」tab 位置给一个**「按 X 族查看」的手动切换**(Anthropic / Chat / Responses 三选一)→ 用户可自行纠正,不由程序替他猜。
-  - 例:`{model, max_tokens, messages:[{role:'user',content:[{type:'text',text:'hi'}]}]}`(无 system / tools)——Anthropic 与 Chat 结构上不可区分 → 落 V7 + 手动切换。
+- **歧义处理(既不猜、又不把用户堵死)**:结构判据不唯一命中时 → **「结构化」tab 仍然出现**,但内容区显示"无法自动识别协议族,请手动选择" + 一个**协议族选择器**(`自动 / Anthropic / Chat / Responses`)。选定后用对应族的解析器重新消费事件流(重扫一次,或复用已缓存的事件流)。
+  - 例:`{model, max_tokens, messages:[{role:'user',content:[{type:'text',text:'hi'}]}]}`(无 system / tools)——Anthropic 与 Chat 结构上不可区分 → **不自动选**,让用户选;用户选 Anthropic 就按 V1 渲染。
+  - 选择器状态按记录 id 记忆(同一记录反复展开不必重选);URL 带 `?family=` 时以 URL 为准(可分享/可回链)。
+  - **"结构化" tab 的出现条件**:body 能被扫描器扫出至少一个 JSON 事件(即是 JSON 文本)。非 JSON body 不出现该 tab。
 
 **响应侧(非流式)**:
 - `type === 'message'` 且 `content` 是数组 → V4。
@@ -619,6 +628,7 @@ IRBuilder = {
 
 - 这块是本次改动**最大的前端增量**:1 个扫描器 + 6 个族解析器(SAX 事件处理器)+ 1 个渲染器 + 族描述表 + 检测层,估计 900–1300 行。
 - **族解析器不是"JSON 字符串 → IR"的纯函数**,而是**事件处理器**(`handle(event) -> void`,往 IRBuilder 里塞)→ 仍然可单测:喂一串事件(可由扫描器从夹具文本生成)→ 断言 IR。
+- **模块位置**:三处纯逻辑放在 `src/viewer/`(浏览器安全的共享模块,UMD 包装),node 单测与页面**共用同一份实现**(§7.17)→ **不需要"双侧一致性"对拍断言**,`window.__captureViewer` 只需暴露仍在 admin.html 内的 DOM 层函数。
 - 测试:每族至少 2 个夹具(典型 + 变体:多轮 / 带工具调用 / 带思考 / usage 缺失);断言 IR 的 blocks/segments/摘要卡字段,而不是 DOM 结构。
 - **截断夹具**:截断的 JSON → 断言扫描器置 `truncated`、族解析器产出**部分** IR、渲染器显示"已截断"标记(不再断言"无法结构化")。
 - e2e:断言"结构化"tab 出现、消息卡数量与角色正确、切换 tab 后 `JSON`/`原文` 内容与抓包一致。
@@ -717,21 +727,79 @@ JSON.parse(全文) → JSON.stringify(parsed, null, 2)(全文缩进) → split('
 - 纯文本与 SSE 原始流**不需要**这套(逐行着色天然局部)。
 - 若实现中 P2 的等价性单测过不了,退路是:P2 只在**原文 tab**(不缩进)使用,`JSON` tab 在超限时统一提示"内容过大,请用原文 tab 查看"。
 
+### 7.16 客户端侧响应字节的抓取(决定 1:要)
+
+**动机**:抓包记的是**上游原始字节**(转换前),客户端真正收到的形态(尤其 `anthropic-compat → openai` 部署下的 Anthropic 形态)**根本不在抓包里** → 结构化视图给的是上游对象,**V4/Anthropic 响应视图在转换部署下不可达**,"与官方 SDK 对齐"也无从谈起。
+
+**规则:仅当响应被改写或转换时才抓客户端侧字节**
+
+- 直连且未改写(`!needsConversion && !rewriteModel`)→ **客户端字节 == 上游字节**,不重复抓(否则响应侧体积白白翻倍)。
+- 改写/转换 → 抓客户端侧字节,字段:
+  - `clientResponseBody`:转换/改写后**实际下发给客户端**的字节(流式时是转换后的 SSE 流);
+  - `clientResponseBodyTruncated`:是否被 `CAPTURE_MAX_BODY` 截断(与另两侧同口径);
+  - `clientResponseBodyBytes`:字节数(进元数据段,见 §7.1)。
+- 字段缺失(直连未改写)→ 前端显示"客户端收到的与上游一致",不显示第四侧。
+
+**三条接法**(复用现有 `attachTee(src, maxBody)`,impersonator.js:728——它在 `src` 上挂 `pipe(tee)`,调用方再 `src.pipe(res)` 形成双出口):
+
+| 场景 | 现状代码 | 客户端侧采集 |
+|---|---|---|
+| 流式协议转换 | `proxyRes.pipe(transformer).pipe(res)` | 在 `transformer` 上再挂一道 tee:`attachTee(transformer, maxBody)` → `capCtx.clientResponseBody` |
+| 非流式协议转换 | 缓冲后 `res.end(responseStr)` | 直接用内存里的 `responseStr` 截断后回填 |
+| `rewriteModel` + SSE | `proxyRes.pipe(rewriteStream).pipe(res)` | 在 `rewriteStream` 上挂 tee |
+| `rewriteModel` + JSON | 缓冲后 `res.end(out)` | 直接用 `out` 截断后回填 |
+
+- **只在 capturing 时挂**(与既有旁路同纪律:`off` 请求零闭包分配、零额外 tee)。
+- **截断上限同 `CAPTURE_MAX_BODY`** → 客户端侧与上游侧各占一份上限,最坏内存 ×2(§7.1 的内存上界说明要同步更新)。
+- 与上游侧一样,`capCtx` 增加 `clientResponseBody` / `clientResponseBodyTruncated` 字段,由 `finalizeCapture` 一并组装进记录。
+
+**收益**
+- **V4 在转换部署下可达** → Anthropic 响应视图不再是死代码。
+- 结构化视图能**并排对比"上游说了什么"与"客户端收到了什么"**——转换链路上最值得看的差异(比如上游返回的 `finish_reason` 与转换后的 `stop_reason`、usage 口径转换、thinking 块被丢弃等)。
+- SSE 侧同理:上游事件流与客户端事件流各有一份,可分别组装。
+
+**代价**:转换场景下响应侧抓包体积接近翻倍(上游 + 客户端各一份)。这是需求方明确要的成本。
+
+**body 侧数从三侧变四侧**:`request` / `upstreamRequest` / `response`(上游)/ `clientResponse`(客户端)。`/body` 的 `side` 枚举、归档 `search(side)`、详情页的四个 body 段,全文档统一为这四个值。
+
+### 7.17 共享模块与 CSP 放宽(决定 2:放宽)
+
+**问题**:三处纯逻辑(SSE 组装器 §7.6、族解析器 §7.12、增量 JSON 扫描器 §7.13)若不放宽 CSP,就得"两份实现"(一份在 `src/` 供 `node --test`,一份内联进 admin.html)→ 工作量与漂移面翻倍,还要写"同夹具双侧一致性"的对拍断言。
+
+**方案:浏览器安全的共享模块目录 + CSP 放宽一档**
+
+- **新目录 `src/viewer/`**:放三处纯逻辑 + 族描述表。**约束**:不依赖任何 node 内建模块、不碰 DOM、可在浏览器与 node 双端运行。
+- **模块格式(UMD 风格)**:同一份文件既是 node 的 CommonJS 模块,又是浏览器的全局:
+  ```
+  (function (root, factory) {
+      if (typeof module === 'object' && module.exports) module.exports = factory();
+      else root.ViewerJsonScan = factory();
+  })(typeof self !== 'undefined' ? self : this, function () { ... return api; });
+  ```
+  - 服务端侧:`require('./viewer/json-scan')`;浏览器侧:`window.ViewerJsonScan`。
+  - **一份实现** → node 单测与页面跑的是同一个文件 → **漂移防线与对拍用例全部删除**。
+- **服务端静态路由**:`GET /_admin/viewer/<name>.js` → 从 `src/viewer/` 读文件返回。
+  - **白名单**:只允许固定的文件名集合(`json-scan` / `sse-assemble` / `families`),**不按路径拼接** → 无路径穿越面;
+  - **绝不暴露整个 `src/`**(`src/` 里有 `config.js` 等服务端代码,含敏感配置读取逻辑)。
+  - 响应头沿用管理页的 `no-store` + `X-Content-Type-Options: nosniff`。
+- **CSP 放宽一档**:`script-src 'unsafe-inline'` → `script-src 'unsafe-inline' 'self'`。
+  - 风险评估:'self' 允许同源任意脚本执行;本服务不提供用户可控的脚本路径(静态目录是固定白名单),页面所有动态字符串均走 `textContent`(无 HTML 注入面)→ 风险可控。
+  - `default-src 'none'`、`connect-src 'self'`、`frame-ancestors 'none'` 等其余指令**不变**。
+- **admin.html 引入**:`<script src="/_admin/viewer/json-scan.js"></script>` 等三行(带 `defer` 或放在 IIFE 之前)。
+- **测试钩子随之简化**:纯函数已挂在浏览器全局(`window.ViewerJsonScan` 等),e2e 直接 `page.evaluate` 调用即可 → 原计划的 `window.__captureViewer` 只需保留 DOM 层函数(`mountVirtualText` 等仍在 admin.html 内)。
+- **部署影响**:`src/viewer/` 必须随 `src/` 一并部署(与 `src/*.js` 同目录同权限)→ README 的部署说明要补一句;`deploy/impersonator.service` 无需改动。
+
 ### 7.15 待定项(需需求方拍板,其余部分已定稿)
 
-**待定 1:响应侧要不要一并抓"客户端侧(转换后)"字节?**
-- 现状:抓的是**上游原始字节**。转换部署(`anthropic-compat → openai`)下,客户端收到的是 Anthropic 形态,而抓包里是 OpenAI 形态 → 结构化视图给的是上游对象,V4 不可达。
-- 选项 A(**本设计默认**):只展示上游形态,验收口径改为"与**上游** SDK 对齐";抓包体积与写路径不变。
-- 选项 B:写路径增加一道 tee,把**转换后**的响应字节也落盘(新增字段)→ 能看到 SDK 真正收到的对象;代价:响应侧抓包体积接近翻倍、写路径改动更大、需重跑既有抓包测试。
+**三项均已由需求方拍板(2026-12-06):**
 
-**待定 2:CSP 取舍——三处纯逻辑是"两份实现"还是"放宽 CSP 外链"?**
-- 涉及三处:SSE 组装器(§7.6)、族解析器(§7.12)、增量 JSON 扫描器(§7.13)。
-- 选项 A(**本设计默认**):不放宽 CSP → 三处各写两份(一份在 `src/` 供 `node --test`,一份内联在 admin.html)→ 工作量与漂移面翻倍,需要"同夹具双侧一致性"断言兜住。
-- 选项 B(**推荐**):把 CSP 放宽到 `script-src 'unsafe-inline' 'self'`,服务端新增一条静态路由把 `src/` 下的纯逻辑模块直接发给浏览器 → **三处各一份实现**,node 单测与页面跑同一个文件,漂移防线与对拍用例全部删除;代价:多一个部署文件目录(`public/js/`),CSP 放宽一档('self' 表示同源任意脚本可执行;本服务不提供用户可控脚本路径,风险可控)。
+| # | 待定项 | 决定 | 落地章节 |
+|---|---|---|---|
+| 1 | 响应侧要不要一并抓"客户端侧(转换后)"字节 | **要** | §7.16(新增 `clientResponseBody` 等字段 + 三条 tee 接法;body 侧数由三侧变四侧) |
+| 2 | CSP 取舍:"两份实现" vs "放宽 CSP 外链" | **放宽** | §7.17(新增 `src/viewer/` 共享模块目录 + UMD 包装 + 白名单静态路由 + CSP 放宽到 `'self'`) |
+| 3 | 族识别歧义时的"手动指定族"切换 | **做** | §7.12.4(歧义时结构化 tab 仍出现,带"自动/Anthropic/Chat/Responses"选择器) |
 
-**待定 3:族识别歧义时的"手动指定族"切换要不要做?**
-- 选项 A:不做 → 歧义时一律落 V7 通用 JSON,用户自己看原始 JSON。
-- 选项 B(**推荐**):做 → 「结构化」tab 位置给一个"按 Anthropic / Chat / Responses 查看"的小切换,用户可自行纠正。成本很低(一个下拉 + 切换解析器),收益是"不猜"不等于"不能用"。
+三项决定带来的连带修订已并入本文档各节;**不再有待定项**。
 
 ## 测试
 
@@ -739,6 +807,7 @@ JSON.parse(全文) → JSON.stringify(parsed, null, 2)(全文缩进) → split('
 - `tests/unit/test-capture.js` 扩展:
   - `captureFile` 回填:同文件连续记录该字段相同;滚动到新文件后变更。
   - 写盘后重读该文件,记录里含 `captureFile`,且能由 (file, id) 在归档索引里定位到该行。
+  - **客户端侧字段**:协议转换场景 → 记录里有 `clientResponseBody`(内容 = 转换后下发给客户端的字节,非上游原始字节);直连未改写场景 → 该字段**不存在**。
   - **记录不跨文件**:构造一条超过 `CAPTURE_MAX_FILE_SIZE` 的记录 → 断言它独占新文件、前一文件不含它(写路径的既有不变式,补一条回归测试钉住)。
   - **行号空洞场景**:文件被标毒导致丢写 → 断言归档扫描器给出的行号仍与文件实际内容一一对应(索引以实际解析为准)。
 - 新增 `tests/unit/test-capture-archive.js`(扫描器依赖注入文件读取,便于用内存夹具):
@@ -788,7 +857,9 @@ JSON.parse(全文) → JSON.stringify(parsed, null, 2)(全文缩进) → split('
 - 大 body 页:打开 → 断言虚拟滚动容器存在、行数正确、可视窗内 DOM 行数远小于总行数(证明虚拟化生效)。
 - 归档页:造 zstd 文件 → 选文件 → 记录列表出现 → 筛选(状态码)→ 搜索(关键词命中)→ 点行看详情 → 导出(断言下载响应头)。
 - 新模式自举:直接访问 `/_admin/archive` → 断言未登录时出登录卡、登录后出文件列表(不因 `applyAdminState` 写缺失节点而报错)。
-- SSE 组装纯函数:用 `page.evaluate` 直调 `window.__captureViewer.assembleSse`,覆盖 Anthropic / OpenAI chat / OpenAI responses 三族 + unknown 降级,断言组装结果结构。
+- SSE 组装纯函数:用 `page.evaluate` 直调浏览器全局(`window.ViewerSse.assemble`,§7.17 共享模块)覆盖 Anthropic / OpenAI chat / OpenAI responses 三族 + unknown 降级,断言组装结果结构。
+- **族选择器**:造一个结构上歧义的请求体 → 断言「结构化」tab 出现但显示"无法自动识别协议族" + 选择器;手动选 Anthropic 后 → 消息卡按 Anthropic 形态渲染。
+- **客户端侧 vs 上游侧**:转换部署下 → 断言响应侧同时有"上游(OpenAI)"与"客户端(Anthropic)"两份结构化视图,且两者族不同。
 - 既有 e2e(specs:admin-capture / admin-console / admin-log / admin-routing / admin-mobile)不得回归;新增模式不应影响既有模式的 `body[data-mode]` 门控。
 
 ## 风险与取舍
@@ -813,7 +884,9 @@ JSON.parse(全文) → JSON.stringify(parsed, null, 2)(全文缩进) → split('
 | **归档页只能读"已收尾"文件**(实测:未收尾文件盘上 0 字节) | 归档页定位为**事后工具**;活动文件显示"仍在写入,窗口停止后完整";`/body` 的磁盘回落对活动文件无效(走内存路径) |
 | **抓的是上游字节,客户端收到的形态不在抓包里** | 响应侧口径统一为"上游形态";§7.15 待定项 1 决定是否一并抓客户端侧字节 |
 | **族识别在结构歧义时可能落 V7** | 端点协议作权威信号(配置接口已暴露);歧义时提供"按 X 族查看"手动切换,不猜也不堵死 |
-| **CSP 若不放宽 → 三处纯逻辑各两份实现**(SSE 组装 / 族解析器 / 扫描器) | §7.15 待定项 2:建议放宽 CSP 到 `script-src 'unsafe-inline' 'self'`,三处共用 `src/` 一份实现,单测与页面同源 |
+| **CSP 放宽一档**(`script-src` 加 `'self'`) | 本服务不提供用户可控脚本路径(静态目录是固定白名单);页面动态字符串一律 `textContent`,无 HTML 注入面;`default-src 'none'` 等其余指令不变 |
+| **转换场景响应侧抓包体积接近翻倍** | 需求方明确要的成本;`clientResponseBody` **仅在转换/改写时**抓,直连未改写不重复抓 |
+| **`src/viewer/` 漏部署 → 管理台脚本 404,页面半残** | 静态路由对缺失文件返回明确 404 + 页面给出降级提示(纯文本 JSON tab);README 部署说明同步更新 |
 | **时间线 DOM 量**(长对话) | 块数护栏(消息 ≤500、段 ≤5000),超出截断显示 + 给"在新页面查看" |
 | 落盘格式新增字段影响旧文件 | 旧文件缺 `captureFile` 不影响读取(归档按扫描器实际行号);缺字段时大包按钮降级为 id 路径,查不到磁盘位置则明确提示去归档页手找 |
 | 页面体积继续膨胀(admin.html 已 231KB) | 新代码集中在一段,不再拆文件(拆了要改 CSP + 部署) |
