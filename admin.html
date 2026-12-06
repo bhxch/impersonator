@@ -2259,7 +2259,7 @@ try {
         // anthropic-compat=兼容 Anthropic 入站（Anthropic 形态自动翻译，OpenAI 形态透传）；
         // 历史拼写 openai/anthropic/anthropic2openai 在 config 读取时已归一，此处只见现行值
         var protoSel = document.createElement('select');
-        [['passthrough', 'passthrough（直通转发，OpenAI 格式原样）'],
+        [['passthrough', 'passthrough（直通转发，所有格式原样）'],
          ['anthropic-compat', 'anthropic-compat（兼容 Anthropic 入站，自动翻译）']].forEach(function (o) {
             var opt = document.createElement('option');
             opt.value = o[0];

@@ -163,7 +163,7 @@ function buildConfig(env) {
     });
     // 端点协议值归一：所有历史拼写（openai/anthropic/anthropic2openai）→ 现行值（读取兼容，
     // 网页保存落盘即现行值）；未知值按 passthrough 处理（与旧「非 anthropic 即透传」行为一致）。
-    // 现行语义：passthrough = OpenAI 格式原样透传；anthropic-compat = 该端点兼容 Anthropic 入站
+    // 现行语义：passthrough = 所有格式原样透传（零转换）；anthropic-compat = 该端点兼容 Anthropic 入站
     // （Anthropic 形态翻译为 OpenAI 发上游，OpenAI 形态透传）
     const PROTOCOL_ALIASES = {
         openai: 'passthrough',
