@@ -406,6 +406,7 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                     bindings: peakBindings,
                 },
                 rev: currentRev(),
+                serverTz: admin.SERVER_TZ, // 管理页 tz 下拉的「服务器本地时区」选项回显用
                 admin: {
                     sudoEnabled: !!cfg.admin.sudoPassword,
                     sudoActive: !!sudo,

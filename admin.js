@@ -310,4 +310,4 @@ function resolvePlayground(BACKENDS, ENDPOINTS, endpointPath, model, peakCtx) {
     };
 }
 
-module.exports = { maskToken, maskTokenForDisplay, issueSession, verifySession, issueSudo, verifySudo, sudoPayload, resolveMapping, buildSanitizedConfig, buildPeakBindings, resolvePlayground };
+module.exports = { maskToken, maskTokenForDisplay, issueSession, verifySession, issueSudo, verifySudo, sudoPayload, resolveMapping, buildSanitizedConfig, buildPeakBindings, resolvePlayground, SERVER_TZ };

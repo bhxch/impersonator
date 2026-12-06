@@ -2038,11 +2038,27 @@ try {
         });
 
         var editor = el('div', 'peak-detail');
-        var tzInput = document.createElement('input');
-        tzInput.type = 'text';
-        tzInput.value = initial && !isNull(initial.tz) ? initial.tz : ''; // 重开模态按初始值回显
-        tzInput.placeholder = 'Asia/Shanghai（留空 = 服务器本地时区）';
+        // 时区下拉：首项=服务器本地时区（缺省，tz 留空），其余为浏览器支持的完整 IANA 列表；
+        // 已存配置里的罕见时区不在列表时动态追加，保证回显/回写不丢值
+        var tzInput = document.createElement('select');
         tzInput.setAttribute('aria-label', 'peak 时区 tz');
+        var initialTz = initial && !isNull(initial.tz) ? initial.tz : '';
+        var addTzOption = function (value, label) {
+            var opt = document.createElement('option');
+            opt.value = value;
+            opt.textContent = label;
+            tzInput.appendChild(opt);
+        };
+        addTzOption('', '服务器本地时区' + (serverTzName ? '（' + serverTzName + '）' : '（缺省）'));
+        addTzOption('UTC', 'UTC'); // 部分浏览器 supportedValuesOf 不含裸 UTC,显式补上
+        var tzList = (typeof Intl.supportedValuesOf === 'function')
+            ? Intl.supportedValuesOf('timeZone')
+            : ['Asia/Shanghai', 'Asia/Hong_Kong', 'Asia/Tokyo', 'Asia/Singapore', 'Europe/London', 'Europe/Berlin', 'America/New_York', 'America/Los_Angeles']; // 极老浏览器兜底短表
+        tzList.forEach(function (z) { if (z !== 'UTC') addTzOption(z, z); });
+        if (initialTz && tzList.indexOf(initialTz) === -1 && initialTz !== serverTzName) {
+            addTzOption(initialTz, initialTz + '（配置现值）');
+        }
+        tzInput.value = initialTz;
         editor.appendChild(formRow('tz', tzInput));
 
         // 窗口行增删直接操作 DOM（value() 时现查现取，不维护平行数组，避免删除后索引错位）
@@ -2581,6 +2597,7 @@ try {
             state.peakBindings = res.data.peak && Array.isArray(res.data.peak.bindings) ? res.data.peak.bindings : [];
             holidayOffDays = res.data.holiday && Array.isArray(res.data.holiday.offDays)
                 ? new Set(res.data.holiday.offDays) : null; // 快照随 loadConfig 刷新；缺失=面板不判节假日(照拦)
+            serverTzName = typeof res.data.serverTz === 'string' && res.data.serverTz ? res.data.serverTz : null;
             if (typeof res.data.rev === 'string') savedRev = res.data.rev;
             // 有未保存编辑时保留 working（避免重拉静默丢弃用户输入，如提权成功后的重拉）；
             // 干净状态下重建工作副本，与最新服务端权威数据对齐
@@ -4038,6 +4055,7 @@ try {
     var peakRenderKey = null; // 上次全量重建的输入指纹
     var peakStatusNodes = []; // [{node, b}] 状态单元格引用，refreshPeakStatuses 每 tick 更新
     var holidayOffDays = null; // Set<'YYYY-MM-DD'> 休息日集合（config.holiday.offDays 快照；面板本地判定用）
+    var serverTzName = null;   // 服务器 IANA 时区名（config.serverTz；tz 下拉首项回显用）
 
     // 'HH:MM' → 当日分钟数；非法返回 null（服务端已权威校验，此处防御语义按不命中兜底）
     function peakParseHHMM(s) {
