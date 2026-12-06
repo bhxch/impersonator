@@ -1,6 +1,6 @@
 // test-json-scan.js
 // 增量 JSON 扫描器（SAX 事件流）单元测试：事件序列、原文偏移、字符串解码、
-// 截断/非法输入的表现、提前停止消费。
+// 语法错误识别（畸形 JSON 不得被当成完整 JSON）、截断表现、提前停止消费。
 // 运行：node --test tests/unit/test-json-scan.js
 
 const { test } = require('node:test');
@@ -102,6 +102,17 @@ test('各类事件的偏移都能切回原文', () => {
     assert.strictEqual(text.slice(events[3].start, events[3].end), '"n"');
 });
 
+test('bool/null/endObject/endArray 的偏移钉死在原文上', () => {
+    const text = '{"t":true,"z":null,"e":[],"o":{}}';
+    const { events } = scanAll(text);
+    const slice = e => text.slice(e.start, e.end);
+    assert.strictEqual(slice(events.find(e => e.type === 'bool')), 'true');
+    assert.strictEqual(slice(events.find(e => e.type === 'null')), 'null');
+    const ends = events.filter(e => e.type === 'endObject' || e.type === 'endArray');
+    assert.strictEqual(ends.length, 3);
+    assert.deepStrictEqual(ends.map(slice), [']', '}', '}']);
+});
+
 test('非法字面量停止扫描并保留已产出事件', () => {
     const { events, truncated } = scanAll('{"a":1,tru}');
     assert.deepStrictEqual(events.map(e => e.type), ['beginObject', 'key', 'number']);
@@ -136,8 +147,17 @@ test('未闭合的字符串按截断处理且仍产出已解出的内容', () =>
     assert.strictEqual(events[2].value, 'he');
 });
 
-test('截断在键名处仍识别为 key', () => {
+test('未闭合的键名固定发 string（不因处在键位而发 key）', () => {
+    // 未闭合字符串恒为 string：它还没成形，不能凭"处在键位"就断言是键
     const { events, truncated } = scanAll('{"a":1,"b');
+    assert.strictEqual(truncated, true);
+    assert.deepStrictEqual(events.map(e => e.type), ['beginObject', 'key', 'number', 'string']);
+    assert.strictEqual(events[3].value, 'b');
+});
+
+test('已闭合但缺冒号的键名仍识别为 key（EOF 键位兜底）', () => {
+    // 字符串确实闭合，其后就是文本末尾 → 处在键位，':' 可能被截断 → 仍判为 key
+    const { events, truncated } = scanAll('{"a":1,"b"');
     assert.strictEqual(truncated, true);
     assert.deepStrictEqual(events.map(e => e.type), ['beginObject', 'key', 'number', 'key']);
     assert.strictEqual(events[3].value, 'b');
@@ -159,4 +179,46 @@ test('嵌套对象的键与值各自正确', () => {
     const { events } = scanAll('{"o":{"i":"v"},"t":"w"}');
     assert.deepStrictEqual(events.filter(e => e.type === 'key').map(e => e.value), ['o', 'i', 't']);
     assert.deepStrictEqual(events.filter(e => e.type === 'string').map(e => e.value), ['v', 'w']);
+});
+
+// ---- 语法错误识别：畸形但结构平衡的 JSON 不得被当成完整 JSON ----
+
+test('键后缺值按截断处理', () => {
+    const { truncated } = scanAll('{"a":}');
+    assert.strictEqual(truncated, true);
+});
+
+test('键后缺冒号按截断处理', () => {
+    const { events, truncated } = scanAll('{"a" 1}');
+    assert.strictEqual(truncated, true);
+    // 键位上的字符串其后不是 ':' → 按 string 发出（不再静默降级为键）
+    assert.deepStrictEqual(events.map(e => e.type), ['beginObject', 'string', 'number', 'endObject']);
+});
+
+test('顶层的孤立分隔符按截断处理', () => {
+    assert.strictEqual(scanAll(',').truncated, true);
+    assert.strictEqual(scanAll(':').truncated, true);
+});
+
+test('尾逗号按截断处理', () => {
+    assert.strictEqual(scanAll('{"a":1,}').truncated, true);
+    assert.strictEqual(scanAll('[1,]').truncated, true);
+});
+
+test('数组缺元素按截断处理', () => {
+    assert.strictEqual(scanAll('[,1]').truncated, true);
+});
+
+test('合法 JSON 不得被误判为截断（回归护栏）', () => {
+    for (const good of ['{"a":1}', '[1,2]', '[]', '{}', '{"a":[1,{"b":2}]}', '{"a":1,"b":"c"}']) {
+        assert.strictEqual(scanAll(good).truncated, false, `${good} 应判为完整`);
+    }
+});
+
+test('值位出现键按截断处理（畸形串后跟冒号）', () => {
+    // 简报字面规则：对象内 string 后跟 ':' 仍判为 key（已知取舍，不改事件形状）；
+    // 但它同时是语法错误 → 不得被当成完整 JSON
+    const { events, truncated } = scanAll('{"a":"b":"c"}');
+    assert.deepStrictEqual(events.map(e => e.type), ['beginObject', 'key', 'key', 'string', 'endObject']);
+    assert.strictEqual(truncated, true);
 });
