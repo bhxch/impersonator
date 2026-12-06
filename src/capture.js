@@ -67,10 +67,12 @@ function maskHeaders(flatArr) {
 
 /**
  * 从 `capture-YYYYMMDD-NNN.<ext>` 形态文件名解析日期段（第 9–16 位）；
+ * 序号位数不限（openFile 的 seq 不封顶，序号到 1000 会产出 -1000.zst，
+ * 只认三位会让归档枚举漏文件、过期清理永不删它 → 磁盘泄漏）；
  * 不合形态返回 null。
  */
 function fileDateOf(name) {
-    const m = /^capture-(\d{8})-\d{3}\./.exec(name);
+    const m = /^capture-(\d{8})-\d{3,}\./.exec(name);
     return m ? m[1] : null;
 }
 

@@ -59,6 +59,11 @@ describe('文件名', () => {
         assert.equal(capture.fileDateOf('impersonator.env'), null);
         assert.equal(capture.makeName('20261205', 2), 'capture-20261205-002.zst');
     });
+    it('fileDateOf: 序号超过三位仍解析日期段(既有缺陷: 序号≥1000 曾被漏掉)', () => {
+        assert.equal(capture.fileDateOf('capture-20261206-1000.zst'), '20261206');
+        assert.equal(capture.fileDateOf('capture-20261206-001.zst'), '20261206');
+        assert.equal(capture.fileDateOf('nope.txt'), null);
+    });
 });
 
 describe('抓包状态机', () => {
