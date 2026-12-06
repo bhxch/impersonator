@@ -305,7 +305,7 @@ function resolvePlayground(BACKENDS, ENDPOINTS, endpointPath, model, peakCtx) {
         backendExists: !!backend,
         backendTarget: backend ? backend.target : null,
         finalModel: (mapping && mapping.target_model) ? mapping.target_model : (model || ''),
-        protocolConversion: !!(ep.protocol === 'anthropic2openai' && backendProtocol === 'openai'),
+        protocolConversion: !!(ep.protocol === 'anthropic-compat' && backendProtocol === 'openai'),
         peak: peakVerdict,
     };
 }

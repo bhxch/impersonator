@@ -141,7 +141,7 @@ describe('buildSanitizedConfig', () => {
         'pass': { target: 'https://openrouter.ai/api/v1', protocol: 'openai' },
     };
     const ENDPOINTS = [{
-        path: '/glm', default_backend: 'pass', protocol: 'anthropic2openai',
+        path: '/glm', default_backend: 'pass', protocol: 'anthropic-compat',
         stripPathPrefix: true, responseModel: 'requested', maxRetryAfter: 5,
         inboundBearer: 'inbound-bearer-secret-12345', inboundApiKey: 'k',
         mappings: [{ pattern: 'opus', target_backend: 'fixed-key', target_model: 'glm-5.3-flash', regex: /opus/ }],
@@ -194,9 +194,9 @@ describe('resolvePlayground', () => {
         'ds-b': { target: 'https://ds.example.com/v1', protocol: 'anthropic' },
     };
     const ENDPOINTS = [
-        { path: '/glm', default_backend: 'glm-b', protocol: 'anthropic2openai',
+        { path: '/glm', default_backend: 'glm-b', protocol: 'anthropic-compat',
           mappings: [{ pattern: 'opus|sonnet', target_backend: 'glm-b', target_model: 'glm-5.3-flash', regex: /opus|sonnet/ }] },
-        { path: '/ds', default_backend: 'ds-b', protocol: 'anthropic2openai',
+        { path: '/ds', default_backend: 'ds-b', protocol: 'anthropic-compat',
           mappings: [{ pattern: 'opus', target_backend: 'ds-b', regex: /opus/ }] }, // 无 target_model
     ];
     // 注：真实服务中 m.regex 由主文件预编译；单测直接手工构造。resolvePlayground 不依赖 regex 之外的字段。
@@ -248,7 +248,7 @@ describe('resolvePlayground', () => {
     it('target_backend 为原型链属性名时不误命中 Object.prototype', () => {
         // 回归锁定：BACKENDS 来自 JSON.parse，直接下标会取到 Object.prototype.constructor
         const localEndpoints = [{
-            path: '/proto', default_backend: 'constructor', protocol: 'anthropic2openai',
+            path: '/proto', default_backend: 'constructor', protocol: 'anthropic-compat',
             mappings: [],
         }];
         const r = admin.resolvePlayground(BACKENDS, localEndpoints, '/proto', 'some-model');

@@ -891,7 +891,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // [C-2] 协议转换
-    needsConversion = endpoint.protocol === 'anthropic2openai' && backendConfig.protocol === 'openai';
+    needsConversion = endpoint.protocol === 'anthropic-compat' && backendConfig.protocol === 'openai';
 
     // [C-3] 响应模型名改写开关：responseModel=requested 且请求带模型名时，
     // 将响应中的模型名改写回客户端请求名（直连与协议转换均生效）

@@ -161,14 +161,16 @@ function buildConfig(env) {
     Object.keys(backends).forEach(id => {
         backends[id].protocol = backends[id].protocol || 'openai';
     });
-    // 端点协议值归一：legacy 'openai'/'anthropic' → 'passthrough'/'anthropic2openai'（读取兼容，
-    // 网页保存落盘即新值）；未知值按 passthrough 处理（与旧「非 anthropic 即透传」行为一致）。
-    // 新语义：passthrough = OpenAI 格式原样透传；anthropic2openai = 入站 Anthropic 翻译为 OpenAI
+    // 端点协议值归一：所有历史拼写（openai/anthropic/anthropic2openai）→ 现行值（读取兼容，
+    // 网页保存落盘即现行值）；未知值按 passthrough 处理（与旧「非 anthropic 即透传」行为一致）。
+    // 现行语义：passthrough = OpenAI 格式原样透传；anthropic-compat = 该端点兼容 Anthropic 入站
+    // （Anthropic 形态翻译为 OpenAI 发上游，OpenAI 形态透传）
     const PROTOCOL_ALIASES = {
         openai: 'passthrough',
-        anthropic: 'anthropic2openai',
+        anthropic: 'anthropic-compat',
+        'anthropic2openai': 'anthropic-compat',
         passthrough: 'passthrough',
-        'anthropic2openai': 'anthropic2openai',
+        'anthropic-compat': 'anthropic-compat',
     };
     endpoints.forEach(ep => {
         ep.protocol = PROTOCOL_ALIASES[ep.protocol] || 'passthrough';

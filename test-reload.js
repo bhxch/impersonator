@@ -124,11 +124,11 @@ describe('buildConfig', () => {
                 { path: '/a', default_backend: 'api', protocol: 'anthropic' },
                 { path: '/b', default_backend: 'api', protocol: 'openai' },
                 { path: '/c', default_backend: 'api', protocol: 'weird' },
-                { path: '/d', default_backend: 'api', protocol: 'anthropic2openai' },
+                { path: '/d', default_backend: 'api', protocol: 'anthropic-compat' },
             ]),
         });
         assert.deepEqual(cfg.endpoints.map(e => e.protocol),
-            ['anthropic2openai', 'passthrough', 'passthrough', 'anthropic2openai']);
+            ['anthropic-compat', 'passthrough', 'passthrough', 'anthropic-compat']);
     });
 
     it('/_admin 冲突警告包含端点 path', () => {

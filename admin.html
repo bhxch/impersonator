@@ -2256,11 +2256,11 @@ try {
         editForm.appendChild(formRow('path', pathInput));
 
         // 协议处理方式下拉（值语义自文档化）：passthrough=OpenAI 格式原样透传；
-        // anthropic2openai=入站 Anthropic 方言翻译为 OpenAI 发上游（legacy openai/anthropic
-        // 在 config 读取时已归一，此处只见新值）
+        // anthropic-compat=兼容 Anthropic 入站（Anthropic 形态自动翻译，OpenAI 形态透传）；
+        // 历史拼写 openai/anthropic/anthropic2openai 在 config 读取时已归一，此处只见现行值
         var protoSel = document.createElement('select');
         [['passthrough', 'passthrough（直通转发，OpenAI 格式原样）'],
-         ['anthropic2openai', 'anthropic2openai（收 Anthropic，翻译为 OpenAI）']].forEach(function (o) {
+         ['anthropic-compat', 'anthropic-compat（兼容 Anthropic 入站，自动翻译）']].forEach(function (o) {
             var opt = document.createElement('option');
             opt.value = o[0];
             opt.textContent = o[1];
