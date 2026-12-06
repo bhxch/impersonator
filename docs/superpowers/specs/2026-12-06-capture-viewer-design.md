@@ -28,7 +28,7 @@
 
 - 不改落盘格式(保持"一个文件一条 zstd 流、JSON 行追加")。
 - 不做跨文件 / 跨天的全局搜索:一次只搜一个文件。
-- 不改抓包**写入**语义(除新增两个定位字段外,见 §7.1):不重排、不分片、不改压缩参数。
+- 不改抓包**落盘格式与写入语义**:不重排、不分片、不改压缩参数、单条记录仍不跨文件。写路径的改动仅限两类:**新增字段**(定位字段 + 四侧字节数 + 客户端侧 body,见 §7.1/§7.16)与**在转换/改写出口多挂一道 capped tee**(§7.16)。
 - 不做 SSE 重放:组装是离线文本组装,不重新发请求。
 - 不做归档文件的删除 / 清理 UI(过期清理由既有 `CAPTURE_KEEP_DAYS` 负责)。
 - 不做整包下载(归档文件本身在文件系统里,页面只提供单条记录导出)。
@@ -86,7 +86,7 @@
 - **记录永不跨文件**:滚动判定发生在写入之前(capture.js:370-377),整条记录进新文件,哪怕它自己就超过 `CAPTURE_MAX_FILE_SIZE`(`prev.bytes > 0` 防死循环)。`CAPTURE_MAX_BODY` 的截断是**内容层面**的(只留 body 前缀 + 截断标记),与文件切分无关。
 - **同时新增 `clientResponseBody` / `clientResponseBodyTruncated` / `clientResponseBodyBytes` 三个字段**(§7.16,仅转换/改写场景有)与
 - **同时新增 `requestBodyBytes` / `responseBodyBytes` / `upstreamRequestBodyBytes` 三个字段**(body 字符串的 UTF-8 字节数,capture 时已知),放在**元数据段**(即 `requestHeaders` 之前)——这是 §7.2"元数据前缀快路径"成立的前提(否则快路径拿不到字节数,只能整行 parse)。
-  - **上游请求体从不截断**:`upstreamRequestBody` 存的是转换后的完整 body(`bodyData`,impersonator.js:1043),请求侧上限是 `readBody` 的 100MB → 它**没有**截断标记,只有字节数。三侧的"是否截断"分别取 `requestBodyTruncated` / `responseBodyTruncated` / (上游恒 false)。
+  - **上游请求体从不截断**:`upstreamRequestBody` 存的是转换后的完整 body(`bodyData`,impersonator.js:1043),请求侧上限是 `readBody` 的 100MB → 它**没有**截断标记,只有字节数。四侧的"是否截断"分别取 `requestBodyTruncated` / `responseBodyTruncated` / `upstreamRequestBodyTruncated`(恒 false) / `clientResponseBodyTruncated`。
 - **活动抓包文件名的反推**:`state.files` 的文件对象不含文件名(`{day, seq, bytes, stream, zstd, poisoned, closed}`,capture.js:244)→ 归档侧判断"是否活动文件"要用 `makeName(day, seq)` 反推(§7.2 的三态判据要用)。
 - **已知的"内存有、磁盘无"记录**:`enqueue` 在写队列满(64)时返回 false(capture.js:299),记录**不落盘**,但 `pushMem` 照旧把它塞进内存缓冲(impersonator.js:1046)→ 这条记录的 `captureFile` 指向一个**不含它的文件**。磁盘回落时按 (file, id) 查不到 → 404(内存命中不受影响)。这是既有语义(队列满即丢新记录并告警),本设计不改变它,只是明确:大包页在这种情况下会 404,文案要说清"该记录未落盘(写队列满时丢弃)"。
 
@@ -278,7 +278,7 @@ opts = {
 - 按钮**与下载并存**(不替换):下载拿原件,新页面就地细看。
 - 链接参数:`/_admin/capture/body?id=<id>&file=<captureFile>&side=<side>`;缺 `captureFile`(旧格式记录)时只带 `id`。
 
-### 7.6 前端:SSE 双视图与组装
+### 7.6 前端:SSE 组装与三档视图
 
 **识别 SSE**
 - 判据(任一成立即视为 SSE):响应 `content-type` 含 `text/event-stream`;或 body 前若干字符匹配 `^\s*(event:|data:)`。
@@ -344,7 +344,7 @@ opts = {
 ### 7.7 前端:抓包页改动
 
 1. **body 高亮 + 四级渲染阶梯**(§7.5):①内联直渲高亮 → ②预览 + 就地虚拟滚动 → ③新页面 → ④仅下载。
-2. **SSE 双视图**(§7.6):响应体段(`buildBodySection` 的 responseBody 分支)在识别为 SSE 时,渲染为两个 tab。
+2. **SSE 三档视图**(§7.6):响应体段(`buildBodySection` 的 responseBody 分支)在识别为 SSE 时,渲染 `结构化 / JSON / 原文` 三档 tab;转换场景另有客户端侧流的一份。
 3. **"在新页面查看"按钮**(触发与文案见 §7.5.1):body 被截断或字节 > `CAP_NEW_PAGE` 时出现;**四侧 body**(request / upstreamRequest / response / clientResponse)各有各的链接,`side` 参数区分。
    - 新窗口打开(`target="_blank"`),沿用现有观测页新开的做法。
 4. 列表页新增列:抓包流元数据带 `captureFile` 时,卡片行给一个"归档深链"入口(跳 `/_admin/archive?file=…`)——便利项,非必需。
@@ -419,7 +419,7 @@ opts = {
 - **但新增 `src/viewer/` 目录**(§7.17 的浏览器共享模块)→ **必须随 `src/` 一并部署**(同目录同权限)。README 的部署说明要补一句;"public/admin.html 是唯一必须部署的文件"这句话要改成"public/admin.html + src/viewer/"。
 - `deploy/impersonator.service` 无需改动(模块由主程序从自身 `src/` 目录读,同 admin.html 的既有读法)。
 - README 需更新:
-  - 「请求流」条目补充 body 高亮 / SSE 双视图 / 新页面查看。
+  - 「请求流」条目补充 body 高亮 / 族专用结构化视图 / SSE 三档视图 / 新页面查看。
   - 新增「归档浏览」条目(`/_admin/archive`):文件浏览、筛选、搜索、导出的能力与 sudo 门禁。
   - 「抓包」章节补充:落盘文件可经归档页查看;记录新增 `captureFile` 字段(定位用)。
   - README.en.md 同步。
@@ -789,7 +789,7 @@ JSON.parse(全文) → JSON.stringify(parsed, null, 2)(全文缩进) → split('
 - **测试钩子随之简化**:纯函数已挂在浏览器全局(`window.ViewerJsonScan` 等),e2e 直接 `page.evaluate` 调用即可 → 原计划的 `window.__captureViewer` 只需保留 DOM 层函数(`mountVirtualText` 等仍在 admin.html 内)。
 - **部署影响**:`src/viewer/` 必须随 `src/` 一并部署(与 `src/*.js` 同目录同权限)→ README 的部署说明要补一句;`deploy/impersonator.service` 无需改动。
 
-### 7.15 待定项(需需求方拍板,其余部分已定稿)
+### 7.15 三项拍板决定(已定稿,无待定项)
 
 **三项均已由需求方拍板(2026-12-06):**
 
@@ -882,7 +882,7 @@ JSON.parse(全文) → JSON.stringify(parsed, null, 2)(全文缩进) → split('
 | **自写 JSON 词法扫描器可能与 `JSON.stringify` 排版不一致** | 增量路径与现状路径的**逐行等价性单测**(§7.13.6)兜底;过不了就退:增量路径只服务 `原文` tab,`JSON` tab 超限时提示改看原文 |
 | **大 JSON 首屏仍需扫描前缀**(无法随机跳) | 扫描是纯字符级(不 parse),比现状便宜一个量级;后台分片进行,已扫部分可先看;索建成后可任意跳转 |
 | **归档页只能读"已收尾"文件**(实测:未收尾文件盘上 0 字节) | 归档页定位为**事后工具**;活动文件显示"仍在写入,窗口停止后完整";`/body` 的磁盘回落对活动文件无效(走内存路径) |
-| **抓的是上游字节,客户端收到的形态不在抓包里** | 响应侧口径统一为"上游形态";§7.15 待定项 1 决定是否一并抓客户端侧字节 |
+| **上游形态与客户端形态并存,可能让用户困惑** | 明确标注"上游(OpenAI)"与"客户端(Anthropic)"两份视图的来源;转换场景下这正是要看的信息 |
 | **族识别在结构歧义时可能落 V7** | 端点协议作权威信号(配置接口已暴露);歧义时提供"按 X 族查看"手动切换,不猜也不堵死 |
 | **CSP 放宽一档**(`script-src` 加 `'self'`) | 本服务不提供用户可控脚本路径(静态目录是固定白名单);页面动态字符串一律 `textContent`,无 HTML 注入面;`default-src 'none'` 等其余指令不变 |
 | **转换场景响应侧抓包体积接近翻倍** | 需求方明确要的成本;`clientResponseBody` **仅在转换/改写时**抓,直连未改写不重复抓 |
