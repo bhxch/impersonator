@@ -30,7 +30,7 @@
 - 不做跨文件 / 跨天的全局搜索:一次只搜一个文件。
 - 不改抓包**落盘格式与写入语义**:不重排、不分片、不改压缩参数、单条记录仍不跨文件。写路径的改动仅限两类:**新增字段**(定位字段 + 四侧字节数 + 客户端侧 body,见 §7.1/§7.16)与**在转换/改写出口多挂一道 capped tee**(§7.16)。
 - 不做 SSE 重放:组装是离线文本组装,不重新发请求。
-- 不做归档文件的删除 / 清理 UI(过期清理由既有 `CAPTURE_KEEP_DAYS` 负责)。
+- 不做归档文件的删除 / 清理 UI(过期清理由既有 `CAPTURE_KEEP_DAYS` 负责);只做"强制落盘当前文件"(§7.18),不做任意文件的落盘/重写。
 - 不做整包下载(归档文件本身在文件系统里,页面只提供单条记录导出)。
 - 不给归档页做写入类操作。
 
@@ -105,6 +105,7 @@
 
 - 仓库自己的单测也印证:`tests/unit/test-capture.js:299` 读盘前必须先 `await capture.closeCurrent(s)`。
 - **结论**:归档页是**事后工具**——只能读**已收尾**的文件(窗口停止 / 文件滚动 / 进程退出之后)。当前正在写的那个文件读不出内容。
+- **例外出口(§7.18)**:用户可**手动强制落盘**当前文件 → 收尾后即可读(两步可达)。
 - 由此:
   - 归档页对活动文件显示"**该文件仍在写入,内容将在窗口停止后完整**",不假装有内容;
   - `/body` 的磁盘回落**只对已收尾文件有效**;活动文件里的记录走内存路径(§7.3);
@@ -166,6 +167,7 @@
 | GET | `/archive/record?file=&line=[&download=1]` | sudo | 单条完整记录 |
 | GET | `/archive/search?file=&q=&side=&limit=` | sudo | 正文关键词搜索 |
 | GET | `/body?id=[&file=][&side=]` | sudo | body 原文(text/plain) |
+| POST | `/flush` | sudo | 强制落盘当前抓包文件(§7.18) |
 
 > `side` ∈ `response`(默认,**上游**响应)/ `request`(客户端入站请求)/ `upstreamRequest`(协议转换后的上游请求体,仅 `protocolConverted` 记录有)/ `clientResponse`(**客户端实际收到**的响应,仅转换/改写场景有,见 §7.16)。**四侧口径全文档统一**(§7.3 表、§7.7.3 的四条链接、§7.2 的 `search(side)` 都是这四个值)。
 > - `upstreamRequest` 与 `clientResponse` 侧**从不截断**(前者是转换后的完整请求体,后者虽按 `CAPTURE_MAX_BODY` 收但语义上是完整下游流的截断前缀——**截断标记按各侧实际截断情况给**),其"是否截断"分别取 `upstreamRequestBodyTruncated`(恒 false)与 `clientResponseBodyTruncated`。
@@ -789,6 +791,45 @@ JSON.parse(全文) → JSON.stringify(parsed, null, 2)(全文缩进) → split('
 - **测试钩子随之简化**:纯函数已挂在浏览器全局(`window.ViewerJsonScan` 等),e2e 直接 `page.evaluate` 调用即可 → 原计划的 `window.__captureViewer` 只需保留 DOM 层函数(`mountVirtualText` 等仍在 admin.html 内)。
 - **部署影响**:`src/viewer/` 必须随 `src/` 一并部署(与 `src/*.js` 同目录同权限)→ README 的部署说明要补一句;`deploy/impersonator.service` 无需改动。
 
+### 7.18 强制落盘当前文件(需求方追加)
+
+**动机**:§7.2 实测确认——**未收尾的抓包文件在盘上是 0 字节**(压缩器从不 flush),所以"抓包进行中想看看落盘了什么"这条路是断的。给用户一个手动出口:**点一下把当前文件强制收尾,归档页随即可读。**
+
+**服务端**(`src/capture.js`)
+
+```
+// 强制收尾当前文件:压缩帧 end() 落盘 → 该文件变成"已收尾"的可读文件。
+// 幂等:没有活动文件时返回 {flushed:null}(不报错)。
+// 不丢记录:closeCurrent 把收尾操作挂在写队列尾部,已入队的记录先落盘再收尾。
+function flushCurrent(state) {
+    const file = state.files;
+    if (!file) return { flushed: null, done: state.queue };
+    const name = makeName(file.day, file.seq);
+    const done = closeCurrent(state);   // 已导出:置 files=null 并把收尾挂到队列尾
+    return { flushed: { name, bytes: file.bytes }, done };
+}
+```
+
+- **收尾后抓包继续**:下一次 `ingest` 发现 `state.files === null` → 开**新序号文件**继续写(`openFile` 的 existsSync 去重保证不覆盖旧文件)→ 归档页会看到"刚落盘的那个"与"正在写的那个"两个文件。
+- **不丢记录**:写队列是 FIFO,收尾操作排在全部已入队记录之后 → 先落盘后收尾。
+- **幂等**:无活动文件 → `{ flushed: null }`,前端显示"当前没有正在写的文件"。
+- **审计**:与 enable/disable 同款审计行(`抓包审计: 强制落盘 <文件名>`)。
+
+**API**:`POST /_admin/api/capture/flush`
+- 门禁:**sudo**(写操作,且落的是完整报文 → 与开启抓包同一把钥匙)。
+- 行为:调用 `flushCurrent(state)`,**await 其 `done`** 后才回 200 → 响应返回时文件**确实已可读**(否则前端跳归档页会扑空)。
+- 响应:`{ ok: true, flushed: { name, bytes } | null }`。
+
+**页面**
+
+| 位置 | 形态 |
+|---|---|
+| 抓包页(请求流页)顶部的抓包控制区 | 按钮「立即落盘」;抓包未运行或无活动文件时禁用;点击后提示"已落盘 <文件名>,可在归档页查看",并给一个跳归档页的链接 |
+| 归档页文件列表的**活动文件条目** | 该条目右侧一个「落盘」按钮(其余条目无此按钮);点击后重新拉该文件的元数据与记录数 |
+
+- 归档页的"活动文件"判定:`makeName(day, seq)` 与 `state.files` 反推比对(§7.2),所以**列表里能认出哪个文件正在写**,并在其上给落盘按钮。
+- 这把 §7.2 的限制从"死路"变成"两步可达":点落盘 → 归档页读。
+
 ### 7.15 三项拍板决定(已定稿,无待定项)
 
 **三项均已由需求方拍板(2026-12-06):**
@@ -808,6 +849,7 @@ JSON.parse(全文) → JSON.stringify(parsed, null, 2)(全文缩进) → split('
   - `captureFile` 回填:同文件连续记录该字段相同;滚动到新文件后变更。
   - 写盘后重读该文件,记录里含 `captureFile`,且能由 (file, id) 在归档索引里定位到该行。
   - **客户端侧字段**:协议转换场景 → 记录里有 `clientResponseBody`(内容 = 转换后下发给客户端的字节,非上游原始字节);直连未改写场景 → 该字段**不存在**。
+  - **强制落盘**(`flushCurrent`):有活动文件 → 收尾后该文件可被解压读出全部记录;无活动文件 → 返回 `{flushed:null}` 幂等;**落盘过程中并发 ingest 不丢记录**(写队列 FIFO,收尾排在已入队记录之后)。
   - **记录不跨文件**:构造一条超过 `CAPTURE_MAX_FILE_SIZE` 的记录 → 断言它独占新文件、前一文件不含它(写路径的既有不变式,补一条回归测试钉住)。
   - **行号空洞场景**:文件被标毒导致丢写 → 断言归档扫描器给出的行号仍与文件实际内容一一对应(索引以实际解析为准)。
 - 新增 `tests/unit/test-capture-archive.js`(扫描器依赖注入文件读取,便于用内存夹具):
@@ -842,6 +884,7 @@ JSON.parse(全文) → JSON.stringify(parsed, null, 2)(全文缩进) → split('
 - 新增 `test-capture-archive-integration.js`:起服务 → 造一个含若干记录的 zstd 抓包文件 → 依次调 `/files`、`/archive`、`/archive/record`、`/archive/search`、`/body`,断言状态码与内容;未提权时 sudo 接口 403。
   - **夹具关键**:抓包文件必须**先收尾**才能扫出内容(§7.2:未收尾文件盘上 0 字节)→ 造完记录后**先停止抓包**(`disable()` / `closeCurrent()`)再扫描。不收尾直接扫会扫出 0 条(仓库既有单测 `tests/unit/test-capture.js:299` 也是先 `await capture.closeCurrent(s)` 才读盘)。
 - **扫描期间代理不卡**:发起 `/archive` 扫描的同时并发打代理接口,断言代理响应延迟不因扫描而显著劣化(粗阈值:扫描期间代理请求仍能在秒级返回),证明分片让出生效。
+- **强制落盘**:开窗 → 打若干请求 → `POST /api/capture/flush`(带 sudo)→ 断言 200 且 `flushed.name` 非空 → **立刻**调 `/archive?file=<该文件>` → 断言能扫出刚才那几条记录(证明"响应返回时文件已可读");未提权 → 403。
 
 **e2e(Playwright)**
 - **mock 后端要能发"真形态"SSE**:现有 `tools/mock-backend.js` 的 SSE 只发 `data: {"chunk":"预置","n":i}` + `data: [DONE]`(mock-rules.json),**不属于任何一族的协议形态** → 族识别只会落 unknown 降级支路,测不到组装。
@@ -885,6 +928,7 @@ JSON.parse(全文) → JSON.stringify(parsed, null, 2)(全文缩进) → split('
 | **上游形态与客户端形态并存,可能让用户困惑** | 明确标注"上游(OpenAI)"与"客户端(Anthropic)"两份视图的来源;转换场景下这正是要看的信息 |
 | **族识别在结构歧义时可能落 V7** | 端点协议作权威信号(配置接口已暴露);歧义时提供"按 X 族查看"手动切换,不猜也不堵死 |
 | **CSP 放宽一档**(`script-src` 加 `'self'`) | 本服务不提供用户可控脚本路径(静态目录是固定白名单);页面动态字符串一律 `textContent`,无 HTML 注入面;`default-src 'none'` 等其余指令不变 |
+| **强制落盘会把抓包文件切成更多段**(每次点一下多一个文件) | 每次 flush 生成一个新序号文件;文件数增长受 `CAPTURE_KEEP_DAYS` 清理约束;按钮旁提示"每次落盘会切分当前文件" |
 | **转换场景响应侧抓包体积接近翻倍** | 需求方明确要的成本;`clientResponseBody` **仅在转换/改写时**抓,直连未改写不重复抓 |
 | **`src/viewer/` 漏部署 → 管理台脚本 404,页面半残** | 静态路由对缺失文件返回明确 404 + 页面给出降级提示(纯文本 JSON tab);README 部署说明同步更新 |
 | **时间线 DOM 量**(长对话) | 块数护栏(消息 ≤500、段 ≤5000),超出截断显示 + 给"在新页面查看" |
