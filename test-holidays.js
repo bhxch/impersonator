@@ -166,6 +166,51 @@ describe('createHolidayCalendar', () => {
         assert.ok(st.lastError.at > 0);
     });
 
+    it('2b 全源失败聚合容错非 Error 抛出物:{code:ENOENT} → "code ENOENT",不出现 [object Object]', async () => {
+        const cal = createHolidayCalendar([
+            { type: 'network', urlTemplate: NET_TPL },
+            { type: 'local', dir: '/hc' },
+        ], {
+            fetch: async () => respOf({}, false, 503),
+            // 非 Error 形态(注入的 readFile 可能抛任意值):无 message、有 code
+            readFile: async () => { throw { code: 'ENOENT' }; },
+            now: NOW_2027,
+        });
+        await cal.refreshYears(2027, 2027); // 任一源非 notFound(503)→ 不进 pending,记 lastError
+        const st = cal.status();
+        assert.ok(st.lastError, '全源失败要告警');
+        const msg = st.lastError.message;
+        assert.ok(/HTTP 503/.test(msg), `聚合消息含网络源原因:${msg}`);
+        assert.ok(msg.includes('code ENOENT'), `聚合消息容错有 code 无 message 的抛出物:${msg}`);
+        assert.ok(!msg.includes('[object Object]'), `不得出现 String(对象) 兜底产物:${msg}`);
+    });
+
+    it('2c lastError 按年清除:跨年成功不抹他年告警(回归钉),仅同年成功清除', async () => {
+        let fail2028 = true;
+        const cal = createHolidayCalendar([
+            { type: 'network', urlTemplate: NET_TPL },
+            { type: 'local', dir: '/hc' },
+        ], {
+            fetch: async (url) => {
+                if (url.includes('2028')) return fail2028 ? respOf({}, false, 503) : respOf(payloadOf(2028));
+                return respOf(payloadOf(2027));
+            },
+            readFile: async () => { throw enoentErr(); },
+            now: NOW_2027,
+        });
+        await cal.refreshYears(2028, 2028); // 2028 全源失败(503 非未公布类)→ 记 lastError
+        let st = cal.status();
+        assert.ok(st.lastError && st.lastError.year === 2028, '前置:2028 失败入告警');
+        await cal.refreshYears(2027, 2027); // 2027 成功:旧行为无条件清 lastError 会抹掉 2028 告警
+        st = cal.status();
+        assert.ok(st.lastError && st.lastError.year === 2028, '跨年成功不得抹他年失败告警');
+        fail2028 = false;
+        await cal.refreshYears(2028, 2028); // 2028 同年成功 → 清除
+        st = cal.status();
+        assert.equal(st.lastError, null, '仅同年成功才清除');
+        assert.ok(st.offDays.includes('2028-01-01'), '2028 数据生效');
+    });
+
     it('3 pending:未来年全源 404/ENOENT 归 pending 不告警;真故障照记 lastError', async () => {
         let failCurrent = false;
         const cal = createHolidayCalendar([

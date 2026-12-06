@@ -70,7 +70,7 @@ function createHolidayCalendar(sources, io) {
     const nowFn = hooks.now || (() => new Date());
     const years = new Map();   // year → { off: Set<'YYYY-MM-DD'>, fetchedAt: ms }
     const pending = new Set(); // 「未公布」年份（未来年全源 404/ENOENT 且无缓存）
-    let lastError = null;      // 最近一次拉取失败 { year, message, at }；成功即清
+    let lastError = null;      // 最近一次拉取失败 { year, message, at }；仅同年成功清除（跨年成功不抹他年告警，单槽位被其他年失败覆盖属既有语义）
 
     async function refreshYear(year) {
         const errors = [];
@@ -90,13 +90,19 @@ function createHolidayCalendar(sources, io) {
                 }
                 years.set(year, parsed);
                 pending.delete(year);
-                lastError = null;
+                // lastError 按年清除：仅同年成功才清——并发/先后多年刷新时，任一年的成功
+                // 不得抹掉另一年的失败告警（失败仍覆盖单槽位，属既有语义）
+                if (lastError && lastError.year === year) lastError = null;
                 return true;
             } catch (e) {
                 // 单源失败记入本轮尝试、继续下一源；404/ENOENT 打 notFound 标记供全源
-                // 失败后分类（注入的 readFile 可能抛非 Error 形态，统一容错取 message）
+                // 失败后分类。消息提取容错（注入的 readFile 可能抛非 Error 形态）：
+                // 有 string message 用之；否则有 code 用「code <值>」；否则 String(e) 兜底
+                const message = e && typeof e.message === 'string' && e.message
+                    ? e.message
+                    : (e && e.code !== undefined ? `code ${e.code}` : String(e));
                 errors.push({
-                    message: e && e.message ? e.message : String(e),
+                    message,
                     notFound: Boolean(e && (e.notFound === true || e.code === 'ENOENT')),
                 });
             }
