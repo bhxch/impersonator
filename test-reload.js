@@ -409,4 +409,14 @@ describe('buildConfig HOLIDAY_CN_SOURCE', () => {
     it('非 http(s) scheme 按本地路径校验', () => {
         assert.throws(() => config.buildConfig({ HOLIDAY_CN_SOURCE: 'ftp://x.example.com/{year}' }), /HOLIDAY_CN_SOURCE/);
     });
+
+    it('scheme 判型大小写不敏感:HTTPS:// 大写形态判网络源,值原样保留不归一', () => {
+        const raw = 'HTTPS://X/{year}.json';
+        const cfg = config.buildConfig({ HOLIDAY_CN_SOURCE: raw });
+        assert.equal(cfg.holidaySource.sources.length, 1);
+        assert.equal(cfg.holidaySource.sources[0].type, 'network', '大写 scheme 仍判网络(URL scheme 本不区分大小写)');
+        assert.equal(cfg.holidaySource.sources[0].urlTemplate, raw, '值原样保留不归一');
+        assert.equal(cfg.holidaySource.sources[0].raw, raw);
+        assert.equal(cfg.holidaySource.raw, raw);
+    });
 });

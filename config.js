@@ -130,7 +130,7 @@ const HOLIDAY_SOURCE_MAX = 5;
  * 解析 HOLIDAY_CN_SOURCE env 值 → { sources, raw }(holidaySource 快照)。
  * 逗号分隔 1..HOLIDAY_SOURCE_MAX 个数据源按序回退:按逗号切分、两端空白裁剪、空段丢弃;
  * 切分后为空(未设置/空串/仅逗号空白)→ 缺省单网络源 HOLIDAY_CN_URL,raw 为空串。
- * 逐源判型:http(s):// 开头为网络源,须含 {year} 占位符;其余为本地源目录,须绝对路径
+ * 逐源判型:http(s):// 开头为网络源(scheme 不区分大小写,判型用、值原样保留不归一),须含 {year} 占位符;其余为本地源目录,须绝对路径
  * (systemd 部署无 cwd 保证)。违规抛 Error,消息以键名 HOLIDAY_CN_SOURCE 开头。
  * 配置期只校验形态,不做目录存在性 IO(缺失/不可读留给运行期按年处理)。
  * 各源元素的 raw 为该项裁剪后的原值,外层 raw 为 env 原值(reload 以整串 raw 比对变更)。
@@ -145,7 +145,7 @@ function parseHolidaySourceEnv(raw) {
         throw new Error(`HOLIDAY_CN_SOURCE 源数超上限 ${HOLIDAY_SOURCE_MAX}(实为 ${items.length} 个)`);
     }
     const sources = items.map((item) => {
-        if (/^https?:\/\//.test(item)) {
+        if (/^https?:\/\//i.test(item)) {
             if (!item.includes('{year}')) {
                 throw new Error(`HOLIDAY_CN_SOURCE 网络源须含 {year} 占位符 [${item}]`);
             }
