@@ -30,7 +30,7 @@ Open `http://<host>:<port>/_admin` in a browser. The console has three entries:
 - **Playground**: pick an endpoint, type a model name, and preview the mapping resolution (matched pattern, target backend, final model name, protocol conversion) without sending real requests — resolution mirrors proxy behavior
 - **Access protection**: `ADMIN_PASSWORD` (optional) — when set, all admin APIs require password login (JWT session, 7 days, HttpOnly cookie scoped to `Path=/_admin`); when unset the page is fully open — **intranet use only; always set a strong password when exposing the service through a reverse proxy**. Login failures are rate-limited (5 consecutive failures in 15 minutes → 5-minute lockout per source). `ADMIN_COOKIE_SECURE=true` adds the `Secure` flag to the session cookie (for TLS-terminating reverse proxies)
 
-Note: `admin.html` is a runtime-required page file and must be deployed alongside `impersonator.js`; if missing, the admin page becomes unavailable (logged at startup and on access) while proxying is unaffected. Endpoint `path` values starting with `/_admin` conflict with the admin page — such configuration is an error.
+Note: `public/admin.html` is a runtime-required page file and must be deployed alongside `src/` (the main program reads it from `public/`, a sibling of its own `src/` directory); if missing, the admin page becomes unavailable (logged at startup and on access) while proxying is unaffected. Endpoint `path` values starting with `/_admin` conflict with the admin page — such configuration is an error.
 
 ### Sudo mode (web endpoint editing & capture)
 
@@ -113,28 +113,43 @@ Trust boundary: endpoint maintainers may change endpoints/mappings/inbound auth 
 
 Note: with `User=` set in the unit, the service user needs read access to **every** file in the ENV_FILE list — startup injection runs as systemd(root) while reload reads files as the service user; a missing read permission shows up as "starts fine, reload always fails".
 
-## Files
+## Directory Layout
 
-| File | Description |
+| Path | Description |
 |---|---|
-| `impersonator.js` | Proxy main program (includes `/_admin` admin routes and capture wiring) |
-| `converter.js` | Anthropic↔OpenAI protocol conversion module |
-| `peak.js` | Peak-hours pure-function core (config validation/parsing / time-zone wall clock / window math / binding keys & gate hit) |
-| `admin.js` | Admin page pure-function module (token masking / JWT sessions / sudo sessions / mapping resolution) |
-| `admin.html` | Admin console page (config inspection / endpoint editing / logs / request stream; runtime-required, deploy with the main program) |
-| `config.js` | Config parsing & snapshot building (env file parsing / first-file-wins merge / validation) |
-| `endpoints-store.js` | Endpoint config write side (credential merge / duplicate validation / atomic 0600 write / serialized save chain) |
-| `logbuf.js` | Log ring buffer (data source for the admin log view) |
-| `capture.js` | Capture module (directory probing / window state machine / zstd write pipeline / expiry pruning) |
+| `src/impersonator.js` | Proxy main program (includes `/_admin` admin routes and capture wiring) |
+| `src/converter.js` | Anthropic↔OpenAI protocol conversion module |
+| `src/peak.js` | Peak-hours pure-function core (config validation/parsing / time-zone wall clock / window math / binding keys & gate hit) |
+| `src/holidays.js` | China statutory-holiday calendar (holiday-cn multi-source fetch / off-day lookup / pending & alert state) |
+| `src/admin.js` | Admin page pure-function module (token masking / JWT sessions / sudo sessions / mapping resolution) |
+| `src/config.js` | Config parsing & snapshot building (env file parsing / first-file-wins merge / validation) |
+| `src/endpoints-store.js` | Endpoint config write side (credential merge / duplicate validation / atomic 0600 write / serialized save chain) |
+| `src/logbuf.js` | Log ring buffer (data source for the admin log view) |
+| `src/capture.js` | Capture module (directory probing / window state machine / zstd write pipeline / expiry pruning) |
+| `public/admin.html` | Admin console page (config inspection / endpoint editing / logs / request stream; runtime-required, deployed to `public/` alongside `src/`) |
+| `tools/mock-backend.js` | Mock upstream server with programmable responses (for tests / troubleshooting) |
+| `deploy/impersonator.service` | systemd service unit file |
 | `impersonator.env.example` | Configuration example (annotated) |
-| `impersonator.service` | systemd service unit file |
-| `test-converter.js` | Protocol conversion unit tests |
-| `test-peak.js` | Peak module unit tests (validation / window math / gate hit) |
-| `test-peak-integration.js` | Peak gate & exemption route integration tests (spawns the real service) |
-| `test-admin.js` | Admin module unit tests (incl. admin.html static checks) |
-| `test-admin-integration.js` | Admin page integration tests (spawns the real service) |
-| `test-reload.js` | Config module unit tests |
-| `test-reload-integration.js` | Config hot-reload integration tests (spawns the real service + SIGHUP) |
-| `test-endpoints-store.js` | Endpoint write-side unit tests |
-| `test-logbuf.js` | Log ring buffer unit tests |
-| `test-capture.js` | Capture module unit tests |
+| `tests/unit/test-converter.js` | Protocol conversion unit tests |
+| `tests/unit/test-peak.js` | Peak module unit tests (validation / window math / gate hit) |
+| `tests/unit/test-holidays.js` | Holiday calendar unit tests |
+| `tests/unit/test-admin.js` | Admin module unit tests (incl. admin.html static checks) |
+| `tests/unit/test-reload.js` | Config module unit tests |
+| `tests/unit/test-endpoints-store.js` | Endpoint write-side unit tests |
+| `tests/unit/test-logbuf.js` | Log ring buffer unit tests |
+| `tests/unit/test-capture.js` | Capture module unit tests |
+| `tests/integration/test-peak-integration.js` | Peak gate & exemption route integration tests (spawns the real service) |
+| `tests/integration/test-admin-integration.js` | Admin page integration tests (spawns the real service) |
+| `tests/integration/test-reload-integration.js` | Config hot-reload integration tests (spawns the real service + SIGHUP) |
+| `tests/e2e/` | Playwright end-to-end tests (own package.json, see its README) |
+| `docs/` | Design documents and historical plans |
+
+## Development & Tests
+
+```bash
+npm start                # run the service locally (bun src/impersonator.js)
+npm test                 # unit + integration tests (node --test)
+npm run test:unit        # unit tests only
+npm run test:integration # integration tests only (spawns the real service, needs bun)
+npm run test:e2e         # Playwright end-to-end (cd tests/e2e && npx playwright test)
+```

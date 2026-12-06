@@ -1,0 +1,17 @@
+{
+  "name": "impersonator",
+  "private": true,
+  "description": "AI 模型代理网关：多端点共存、Anthropic↔OpenAI 协议转换、高峰时段拒答、内嵌管理控制台",
+  "type": "commonjs",
+  "main": "src/impersonator.js",
+  "scripts": {
+    "start": "bun src/impersonator.js",
+    "test": "node --test tests/unit tests/integration",
+    "test:unit": "node --test tests/unit",
+    "test:integration": "node --test tests/integration",
+    "test:e2e": "cd tests/e2e && npx playwright test"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

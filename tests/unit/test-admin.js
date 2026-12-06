@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('fs');
 const path = require('path');
-const admin = require('./admin');
+const admin = require('../../src/admin');
 
 describe('maskTokenForDisplay', () => {
     it('空值返回 null（页面标注"未配置"）', () => {
@@ -348,7 +348,7 @@ describe('buildPeakBindings', () => {
 });
 
 describe('admin.html 静态校验', () => {
-    const html = fs.readFileSync(path.join(__dirname, 'admin.html'), 'utf8');
+    const html = fs.readFileSync(path.join(__dirname, '..', '..', 'public', 'admin.html'), 'utf8');
     const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
 
     it('内联 script 存在且语法合法（编译期校验，不执行）', () => {

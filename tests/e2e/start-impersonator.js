@@ -1,5 +1,5 @@
 // impersonator 启动包装(Playwright webServer 调用):
-// 生成临时 env 文件(凭据/上游/抓包目录)与初始 endpoints.json,spawn bun impersonator.js,
+// 生成临时 env 文件(凭据/上游/抓包目录)与初始 endpoints.json,spawn bun src/impersonator.js,
 // 退出时转发信号并清理临时目录。
 const { spawn } = require('child_process');
 const fs = require('fs');
@@ -59,7 +59,7 @@ fs.writeFileSync(path.join(__dirname, '.e2e-credentials.json'), JSON.stringify({
     captureDir,
 }));
 
-const child = spawn('bun', ['impersonator.js'], {
+const child = spawn('bun', ['src/impersonator.js'], {
     cwd: path.join(__dirname, '..', '..'),
     // TZ 显式固定 UTC：不随宿主机时区漂移——peak-gating 用例 5 的「tz 留空=服务器本地」
     // 相对窗「恒段外」判定、状态摘要推导均依赖服务器时区确定（= UTC）

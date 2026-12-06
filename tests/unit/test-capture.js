@@ -4,7 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const zlib = require('node:zlib');
-const capture = require('./capture');
+const capture = require('../../src/capture');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'capture-test-'));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));

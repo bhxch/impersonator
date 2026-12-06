@@ -17,7 +17,7 @@ Environment=ENV_FILE=/opt/impersonator/impersonator.env
 # 详见 impersonator.env.example；ENDPOINTS_FILE 也可直接经 Environment= 配置（SIGHUP 热重载生效）
 #Environment=ENDPOINTS_FILE=/etc/impersonator/endpoints.json
 #Environment=CAPTURE_DIR=/var/tmp/impersonator
-ExecStart=/usr/local/bin/bun /opt/impersonator/impersonator.js
+ExecStart=/usr/local/bin/bun /opt/impersonator/src/impersonator.js
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5

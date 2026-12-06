@@ -1,6 +1,6 @@
 # 管理控制台 Playwright e2e 测试
 
-mock 上游(`mock-backend.js`,可预置响应) + impersonator 全链路浏览器测试。
+mock 上游(`tools/mock-backend.js`,可预置响应) + impersonator 全链路浏览器测试。
 
 ## 运行
 

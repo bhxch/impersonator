@@ -1,6 +1,6 @@
 // test-peak-integration.js
-// 高峰时段 429 拒答 集成测试：spawn 真实服务（bun impersonator.js）+ 同进程极简 echo 上游，端到端验证。
-// 运行：node --test test-peak-integration.js（需本机安装 bun）
+// 高峰时段 429 拒答 集成测试：spawn 真实服务（bun src/impersonator.js）+ 同进程极简 echo 上游，端到端验证。
+// 运行：node --test tests/integration/test-peak-integration.js（需本机安装 bun）
 // 模式复制 test-admin-integration.js（findFreePort/waitFor/echo 上游/spawn/after 兜底强杀），
 // echo 上游精简为：记录请求 + 返回 {ok:true}（本套件只关心网关侧行为，响应体形态无关）。
 
@@ -12,6 +12,10 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
+
+// 被 spawn 的主程序:入口在 src/,工作目录为仓库根(相对路径解析基准)
+const APP_ENTRY = path.join(__dirname, '..', '..', 'src', 'impersonator.js');
+const APP_CWD = path.join(__dirname, '..', '..');
 
 const PASSWORD = 'peak-pass-123';
 const SUDO_PASS = 'peak-sudo-pass-456';
@@ -126,10 +130,10 @@ describe('ENDPOINTS_FILE 对象形态（实例 B：ENV_FILE + ENDPOINTS_FILE）'
             `ENDPOINTS_FILE=${epJsonPath}`,
         ].join('\n'));
 
-        child = spawn('bun', ['impersonator.js'], {
+        child = spawn('bun', [APP_ENTRY], {
             // ENDPOINTS_FILE 显式置空防继承外部值；文件层定义经 mergeEnvFirstWins 优先于 baseEnv 兜底
             env: { ...process.env, ENV_FILE: envFilePath, ENDPOINTS_FILE: '' },
-            cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
+            cwd: APP_CWD, stdio: ['ignore', 'pipe', 'pipe'],
         });
         child.stdout.resume();
         child.stderr.resume();
@@ -215,7 +219,7 @@ describe('高峰闸门（实例 A）', () => {
         const port = await findFreePort(25099);
         base = `http://127.0.0.1:${port}`;
         // 实例 A：无 ENV_FILE（显式置空防继承外部值），敏感键之外的 BACKENDS/ENDPOINTS 直接走进程 env
-        child = spawn('bun', ['impersonator.js'], {
+        child = spawn('bun', [APP_ENTRY], {
             env: {
                 ...process.env,
                 LISTEN_HOST: '127.0.0.1',
@@ -239,7 +243,7 @@ describe('高峰闸门（实例 A）', () => {
                     { path: '/plain', default_backend: 'up' },
                 ]),
             },
-            cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
+            cwd: APP_CWD, stdio: ['ignore', 'pipe', 'pipe'],
         });
         child.stdout.resume();
         child.stderr.resume();
@@ -336,7 +340,7 @@ describe('高峰闸门（实例 A）', () => {
         const echoUrl = `http://127.0.0.1:${echoPort}`; // it 运行期取值（echoPort 已就绪）
         const port2 = await findFreePort(25099);
         const base2 = `http://127.0.0.1:${port2}`;
-        const child2 = spawn('bun', ['impersonator.js'], {
+        const child2 = spawn('bun', [APP_ENTRY], {
             env: {
                 ...process.env,
                 LISTEN_HOST: '127.0.0.1',
@@ -351,7 +355,7 @@ describe('高峰闸门（实例 A）', () => {
                 }),
                 ENDPOINTS: JSON.stringify([{ path: '/pp', default_backend: 'gated' }]),
             },
-            cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
+            cwd: APP_CWD, stdio: ['ignore', 'pipe', 'pipe'],
         });
         child2.stdout.resume();
         child2.stderr.resume();
@@ -413,9 +417,9 @@ describe('赦免与状态（实例 C）', () => {
 
     function spawnInstance(envFile) {
         // ENDPOINTS_FILE 显式置空防继承外部值；文件层定义经 mergeEnvFirstWins 优先于 baseEnv 兜底
-        const c = spawn('bun', ['impersonator.js'], {
+        const c = spawn('bun', [APP_ENTRY], {
             env: { ...process.env, ENV_FILE: envFile, ENDPOINTS_FILE: '' },
-            cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
+            cwd: APP_CWD, stdio: ['ignore', 'pipe', 'pipe'],
         });
         c.stdout.resume();
         c.stderr.resume();

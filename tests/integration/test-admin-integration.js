@@ -1,6 +1,6 @@
 // test-admin-integration.js
-// 管理页面集成测试：spawn 真实服务（bun impersonator.js）+ 同进程 echo 上游，端到端验证。
-// 运行：node --test test-admin-integration.js（需本机安装 bun）
+// 管理页面集成测试：spawn 真实服务（bun src/impersonator.js）+ 同进程 echo 上游，端到端验证。
+// 运行：node --test tests/integration/test-admin-integration.js（需本机安装 bun）
 // 覆盖：鉴权与会话（Cookie 作用域/篡改/413/400）、config 脱敏、playground resolve、代理主路径回归。
 
 const { describe, it, before, after } = require('node:test');
@@ -12,8 +12,12 @@ const os = require('os');
 const path = require('path');
 const zlib = require('node:zlib');
 const { spawn } = require('child_process');
-const adminMod = require('./admin');
-const captureMod = require('./capture');
+const adminMod = require('../../src/admin');
+const captureMod = require('../../src/capture');
+
+// 被 spawn 的主程序:入口在 src/,工作目录为仓库根(相对路径解析基准)
+const APP_ENTRY = path.join(__dirname, '..', '..', 'src', 'impersonator.js');
+const APP_CWD = path.join(__dirname, '..', '..');
 
 const PASSWORD = 'integ-pass-123';
 const SUDO_PASS = 'integ-sudo-pass-456';
@@ -160,7 +164,7 @@ before(async () => {
         ]),
     };
 
-    child = spawn('bun', ['impersonator.js'], { env, cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'] });
+    child = spawn('bun', [APP_ENTRY], { env, cwd: APP_CWD, stdio: ['ignore', 'pipe', 'pipe'] });
     child.stdout.resume(); // 服务日志量小，持续排空避免 pipe 缓冲阻塞
     child.stderr.resume();
 
@@ -270,7 +274,7 @@ describe('登录失败限流', () => {
             BACKENDS: JSON.stringify({}),
             ENDPOINTS: JSON.stringify([]),
         };
-        throttledChild = spawn('bun', ['impersonator.js'], { env, cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'] });
+        throttledChild = spawn('bun', [APP_ENTRY], { env, cwd: APP_CWD, stdio: ['ignore', 'pipe', 'pipe'] });
         throttledChild.stdout.resume();
         throttledChild.stderr.resume();
         await waitFor(async () => {
@@ -532,7 +536,7 @@ describe('sudo 提权与日志 API', () => {
                 mappings: [{ pattern: '.', target_backend: 'up', target_model: 'flood' }],
             }]),
         };
-        sudoChild = spawn('bun', ['impersonator.js'], { env, cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'] });
+        sudoChild = spawn('bun', [APP_ENTRY], { env, cwd: APP_CWD, stdio: ['ignore', 'pipe', 'pipe'] });
         sudoChild.stdout.resume();
         sudoChild.stderr.resume();
         await waitFor(async () => {
@@ -586,9 +590,9 @@ describe('sudo 提权与日志 API', () => {
     it('未配置 SUDO_PASSWORD（open 模式）→ 403 sudo 模式未启用且不种 cookie', async () => {
         const port = await findFreePort(24549);
         const openUrl = `http://127.0.0.1:${port}`;
-        const c = spawn('bun', ['impersonator.js'], {
+        const c = spawn('bun', [APP_ENTRY], {
             env: { ...process.env, LISTEN_HOST: '127.0.0.1', LISTEN_PORT: String(port), BACKENDS: '{}', ENDPOINTS: '[]', ENV_FILE: '' },
-            cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
+            cwd: APP_CWD, stdio: ['ignore', 'pipe', 'pipe'],
         });
         c.stdout.resume();
         c.stderr.resume();
@@ -782,7 +786,7 @@ describe('PUT /_admin/api/endpoints 保存全链', () => {
 
         const port = await findFreePort(24599);
         epUrl = `http://127.0.0.1:${port}`;
-        epChild = spawn('bun', ['impersonator.js'], {
+        epChild = spawn('bun', [APP_ENTRY], {
             // ENDPOINTS_FILE 显式置空防继承外部值;文件层定义经 mergeEnvFirstWins 优先于 baseEnv 兜底
             env: {
                 ...process.env, LISTEN_HOST: '127.0.0.1', LISTEN_PORT: String(port),
@@ -791,7 +795,7 @@ describe('PUT /_admin/api/endpoints 保存全链', () => {
                 BACKENDS: JSON.stringify({ up: { target: `http://127.0.0.1:${echoPort}`, protocol: 'openai', apiKey: BACKEND_API_KEY } }),
                 ENDPOINTS: JSON.stringify([]),
             },
-            cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
+            cwd: APP_CWD, stdio: ['ignore', 'pipe', 'pipe'],
         });
         epChild.stdout.resume();
         epChild.stderr.resume();
@@ -951,14 +955,14 @@ describe('PUT /_admin/api/endpoints 保存全链', () => {
         // 未配 ENDPOINTS_FILE:独立实例(主实例已配,无法表达该分支)
         const port3 = await findFreePort(24649);
         const miniUrl = `http://127.0.0.1:${port3}`;
-        const mini = spawn('bun', ['impersonator.js'], {
+        const mini = spawn('bun', [APP_ENTRY], {
             env: {
                 ...process.env, LISTEN_HOST: '127.0.0.1', LISTEN_PORT: String(port3),
                 ENV_FILE: '', ENDPOINTS_FILE: '',
                 ADMIN_PASSWORD: PASSWORD, SUDO_PASSWORD: SUDO_PASS,
                 BACKENDS: '{}', ENDPOINTS: '[]',
             },
-            cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
+            cwd: APP_CWD, stdio: ['ignore', 'pipe', 'pipe'],
         });
         mini.stdout.resume();
         mini.stderr.resume();
@@ -1143,7 +1147,7 @@ describe('抓包路由与热路径', () => {
     before(async () => {
         const port = await findFreePort(24749);
         capUrl = `http://127.0.0.1:${port}`;
-        capChild = spawn('bun', ['impersonator.js'], {
+        capChild = spawn('bun', [APP_ENTRY], {
             env: {
                 ...process.env,
                 LISTEN_HOST: '127.0.0.1', LISTEN_PORT: String(port),
@@ -1162,7 +1166,7 @@ describe('抓包路由与热路径', () => {
                     },
                 ]),
             },
-            cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
+            cwd: APP_CWD, stdio: ['ignore', 'pipe', 'pipe'],
         });
         capChild.stdout.resume();
         capChild.stderr.resume();

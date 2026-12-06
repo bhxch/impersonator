@@ -152,7 +152,7 @@ logbuf.install(config.log.bufferSize);
 // --- 1.5 配置热重载(SIGHUP,全部同步) ---
 function refreshAdminHtml() {
     try {
-        ADMIN_HTML = fs.readFileSync(path.join(__dirname, 'admin.html'), 'utf8');
+        ADMIN_HTML = fs.readFileSync(path.join(__dirname, '..', 'public', 'admin.html'), 'utf8');
     } catch (e) {
         console.warn(`[${new Date().toISOString()}] admin.html 重读失败,保留旧内容: ${e.message}`);
     }
@@ -227,7 +227,7 @@ process.on('SIGHUP', reloadConfig);
 
 let ADMIN_HTML = null;
 try {
-    ADMIN_HTML = fs.readFileSync(path.join(__dirname, 'admin.html'), 'utf8');
+    ADMIN_HTML = fs.readFileSync(path.join(__dirname, '..', 'public', 'admin.html'), 'utf8');
 } catch (e) {
     console.error(`[${new Date().toISOString()}] admin.html 读取失败，管理页面不可用（代理功能不受影响）: ${e.message}`);
 }

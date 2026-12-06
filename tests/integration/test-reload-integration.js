@@ -1,7 +1,7 @@
 // test-reload-integration.js
-// 配置热重载集成测试:spawn 真实服务(bun impersonator.js)+ 同进程 echo/SSE 上游,
+// 配置热重载集成测试:spawn 真实服务(bun src/impersonator.js)+ 同进程 echo/SSE 上游,
 // 经 ENV_FILE 指向临时 env 文件驱动 SIGHUP 场景,端到端验证。
-// 运行:node --test test-reload-integration.js(需本机安装 bun)
+// 运行:node --test tests/integration/test-reload-integration.js(需本机安装 bun)
 // 覆盖:SIGHUP 生效、SSE 在途流跨重载、坏配置保留旧配置、文件全缺失降级、admin.html 重读。
 
 const { describe, it, before, after } = require('node:test');
@@ -12,6 +12,10 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
+
+// 被 spawn 的主程序:入口在 src/,工作目录为仓库根(相对路径解析基准)
+const APP_ENTRY = path.join(__dirname, '..', '..', 'src', 'impersonator.js');
+const APP_CWD = path.join(__dirname, '..', '..');
 
 // --- echo 上游(/sse 结尾路径走 SSE 分支,其余记录请求并回最小合法 OpenAI 响应)---
 const upstreamRecords = [];
@@ -49,7 +53,7 @@ const echoServer = http.createServer((req, res) => {
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'imp-reload-'));
 const baseEnvPath = path.join(tmp, 'base.env');
-const ADMIN_HTML_PATH = path.join(__dirname, 'admin.html');
+const ADMIN_HTML_PATH = path.join(__dirname, '..', '..', 'public', 'admin.html');
 const MARKER = '<!--reload-marker-->';
 
 let child = null;
@@ -105,7 +109,7 @@ before(async () => {
     baseUrl = `http://127.0.0.1:${port}`;
 
     writeBaseEnv(PLAIN_ONLY);
-    child = spawn('bun', ['impersonator.js'], {
+    child = spawn('bun', [APP_ENTRY], {
         // BACKENDS/ENDPOINTS 同时注入进程 env,镜像真实部署(unit 的 EnvironmentFile= 与 ENV_FILE 同组文件):
         // 重载时文件丢 key 可回退到启动注入值,而非清空
         env: {
@@ -113,7 +117,7 @@ before(async () => {
             BACKENDS: JSON.stringify({ up: { target: `http://127.0.0.1:${echoPort}`, protocol: 'openai' } }),
             ENDPOINTS: JSON.stringify(PLAIN_ONLY),
         },
-        cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
+        cwd: APP_CWD, stdio: ['ignore', 'pipe', 'pipe'],
     });
     child.stdout.on('data', d => { stdoutText += d.toString(); });
     child.stderr.on('data', d => { stderrText += d.toString(); });
@@ -335,7 +339,7 @@ describe('多文件分层与失败语义', () => {
         writeEndpoints(PLAIN_ONLY);
         const port = await findFreePort(18499);
         multiUrl = `http://127.0.0.1:${port}`;
-        child2 = spawn('bun', ['impersonator.js'], {
+        child2 = spawn('bun', [APP_ENTRY], {
             // 镜像 systemd 启动注入:文件里的 key 同时在进程 env 中(删行回退语义依赖它)
             env: {
                 ...process.env, LISTEN_HOST: '127.0.0.1', LISTEN_PORT: String(port), ADMIN_PASSWORD: 'integ-pass',
@@ -343,7 +347,7 @@ describe('多文件分层与失败语义', () => {
                 BACKENDS: JSON.stringify({ up: { target: `http://127.0.0.1:${echoPort}`, protocol: 'openai' } }),
                 ENDPOINTS: JSON.stringify(PLAIN_ONLY),
             },
-            cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
+            cwd: APP_CWD, stdio: ['ignore', 'pipe', 'pipe'],
         });
         child2.stdout.on('data', d => { stdout2 += d.toString(); });
         child2.stderr.on('data', d => { stderr2 += d.toString(); });
@@ -498,7 +502,7 @@ describe('ENDPOINTS_FILE 分层与 100MB 请求体', () => {
         fs.writeFileSync(epJsonPath, JSON.stringify(EP_B));
         const port = await findFreePort(19099);
         epUrl = `http://127.0.0.1:${port}`;
-        child4 = spawn('bun', ['impersonator.js'], {
+        child4 = spawn('bun', [APP_ENTRY], {
             // 镜像 systemd 启动注入:ENDPOINTS_FILE 属敏感键,配在进程 env(第一文件同理走 merged env)
             env: {
                 ...process.env, LISTEN_HOST: '127.0.0.1', LISTEN_PORT: String(port), ENV_FILE: baseEnv4,
@@ -506,7 +510,7 @@ describe('ENDPOINTS_FILE 分层与 100MB 请求体', () => {
                 ENDPOINTS: JSON.stringify(EP_A), // env 层端点 A,应被文件端点 B 覆盖
                 ENDPOINTS_FILE: epJsonPath,
             },
-            cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
+            cwd: APP_CWD, stdio: ['ignore', 'pipe', 'pipe'],
         });
         child4.stdout.resume();
         child4.stderr.on('data', d => { stderr4 += d.toString(); });
@@ -531,14 +535,14 @@ describe('ENDPOINTS_FILE 分层与 100MB 请求体', () => {
     it('启动时 ENDPOINTS_FILE 缺失 → 配置失败 exit(1)', async () => {
         // 单独 spawn:文件不存在 + env 有 ENDPOINTS 兜底也不得回退,必须退出
         const port = await findFreePort(19299);
-        const dead = spawn('bun', ['impersonator.js'], {
+        const dead = spawn('bun', [APP_ENTRY], {
             env: {
                 ...process.env, LISTEN_HOST: '127.0.0.1', LISTEN_PORT: String(port),
                 BACKENDS: JSON.stringify({ up: { target: `http://127.0.0.1:${echoPort}`, protocol: 'openai' } }),
                 ENDPOINTS: JSON.stringify(EP_A),
                 ENDPOINTS_FILE: path.join(tmp4, 'no-such-ep.json'),
             },
-            cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
+            cwd: APP_CWD, stdio: ['ignore', 'pipe', 'pipe'],
         });
         let errText = '';
         dead.stderr.on('data', d => { errText += d.toString(); });
@@ -615,7 +619,7 @@ describe('ENV_FILE 未设形态热重载', () => {
         fs.writeFileSync(epJson5, JSON.stringify(EP_X));
         const port = await findFreePort(19499);
         url5 = `http://127.0.0.1:${port}`;
-        child5 = spawn('bun', ['impersonator.js'], {
+        child5 = spawn('bun', [APP_ENTRY], {
             // 无 ENV_FILE:BACKENDS/ENDPOINTS_FILE 全在进程 env(systemd Environment= 等价形态)
             env: {
                 ...process.env, LISTEN_HOST: '127.0.0.1', LISTEN_PORT: String(port),
@@ -623,7 +627,7 @@ describe('ENV_FILE 未设形态热重载', () => {
                 ENDPOINTS_FILE: epJson5,
                 ADMIN_PASSWORD: ADMIN_PASS5, SUDO_PASSWORD: SUDO_PASS5,
             },
-            cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
+            cwd: APP_CWD, stdio: ['ignore', 'pipe', 'pipe'],
         });
         child5.stdout.resume();
         child5.stderr.on('data', d => { stderr5 += d.toString(); });
@@ -702,9 +706,9 @@ describe('ENV_FILE 未设置时不读默认文件', () => {
         try {
             const port = await findFreePort(18799);
             const url3 = `http://127.0.0.1:${port}`;
-            child3 = spawn('bun', ['impersonator.js'], {
+            child3 = spawn('bun', [APP_ENTRY], {
                 env: { ...process.env, LISTEN_HOST: '127.0.0.1', LISTEN_PORT: String(port) }, // 无 ENV_FILE
-                cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'],
+                cwd: APP_CWD, stdio: ['ignore', 'pipe', 'pipe'],
             });
             child3.stdout.resume();
             child3.stderr.resume();

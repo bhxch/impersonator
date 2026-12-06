@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const store = require('./endpoints-store');
+const store = require('../../src/endpoints-store');
 
 describe('mergeCredentials', () => {
     it('matchPath: 改 path 凭据保留, 新增端点凭据空, null 清除, 掩码回传 400 文案', () => {

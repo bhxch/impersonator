@@ -1,12 +1,12 @@
 // test-reload.js
 // config 模块单元测试:env 文件解析、前者为准合并(敏感 key 限位)、配置快照构建、
 // HOLIDAY_CN_SOURCE 多源解析。
-// 运行:node --test test-reload.js
+// 运行:node --test tests/unit/test-reload.js
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
-const config = require('./config');
-const { HOLIDAY_CN_URL } = require('./holidays');
+const config = require('../../src/config');
+const { HOLIDAY_CN_URL } = require('../../src/holidays');
 
 describe('parseEnvFile', () => {
     it('基本赋值与整行注释(# 与 ;)', () => {

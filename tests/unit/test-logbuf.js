@@ -1,6 +1,6 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
-const logbuf = require('./logbuf');
+const logbuf = require('../../src/logbuf');
 
 describe('install patch', () => {
     it('patch 覆盖三种级别且透传原输出', () => {

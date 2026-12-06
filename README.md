@@ -31,7 +31,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 - **Playground**：选择端点、输入模型名，预览映射解析结果（命中的 pattern、目标后端、最终模型名、是否协议转换），不发真实请求，解析逻辑与代理行为一致
 - **访问保护**：`ADMIN_PASSWORD`（可选）——配置后所有管理 API 需口令登录，JWT 会话（7 天，HttpOnly Cookie，作用域 `Path=/_admin`）；不配置则页面完全开放，**仅建议纯内网使用，经反向代理对外暴露时务必配置强口令**。登录失败有限流（同源 15 分钟内连败 5 次锁 5 分钟）。`ADMIN_COOKIE_SECURE=true` 可为会话 Cookie 加 `Secure` 标志（前置 TLS 反代时）
 
-注意：`admin.html` 是运行期必须的页面文件，需与 `impersonator.js` 一起部署；文件缺失时管理页面不可用（启动与访问时有日志提示），代理功能不受影响。端点 `path` 以 `/_admin` 开头会与管理页面冲突，属配置错误。
+注意：`public/admin.html` 是运行期必须的页面文件，需随 `src/` 一并部署（主程序从自身所在 `src/` 的同级 `public/` 读取）；文件缺失时管理页面不可用（启动与访问时有日志提示），代理功能不受影响。端点 `path` 以 `/_admin` 开头会与管理页面冲突，属配置错误。
 
 ### sudo 模式（端点网页编辑与抓包）
 
@@ -129,28 +129,43 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 
 注意:若 unit 配置了 `User=`,服务用户必须对 ENV_FILE 列表内**所有**文件有读权限——启动注入由 systemd(root) 完成,而重载由服务用户自己读文件,缺读权限会表现为"启动正常但重载永远失败"。
 
-## 文件说明
+## 目录结构
 
-| 文件 | 说明 |
+| 路径 | 说明 |
 |---|---|
-| `impersonator.js` | 代理主程序（含 `/_admin` 管理路由与抓包接线） |
-| `converter.js` | Anthropic↔OpenAI 协议转换模块 |
-| `peak.js` | 高峰时段纯函数核心（配置校验/解析 / 时区墙钟 / 窗口数学 / 绑定键与闸门命中） |
-| `admin.js` | 管理页面纯函数模块（token 脱敏 / JWT 会话 / sudo 会话 / 映射解析） |
-| `admin.html` | 管理控制台页面（配置查看 / 端点编辑 / 日志 / 请求流；运行期必须，随主程序部署） |
-| `config.js` | 配置解析与快照构建（env 文件解析 / 前者为准合并 / 配置校验） |
-| `endpoints-store.js` | 端点配置写侧（凭据合并 / 重复校验 / 0600 原子写 / 保存串行链） |
-| `logbuf.js` | 日志环形缓冲（管理页面日志视图数据源） |
-| `capture.js` | 抓包模块（目录探测 / 窗口状态机 / zstd 落盘流水线 / 过期清理） |
+| `src/impersonator.js` | 代理主程序（含 `/_admin` 管理路由与抓包接线） |
+| `src/converter.js` | Anthropic↔OpenAI 协议转换模块 |
+| `src/peak.js` | 高峰时段纯函数核心（配置校验/解析 / 时区墙钟 / 窗口数学 / 绑定键与闸门命中） |
+| `src/holidays.js` | 中国法定节假日日历（holiday-cn 多源拉取 / 休息日查表 / pending 与告警状态） |
+| `src/admin.js` | 管理页面纯函数模块（token 脱敏 / JWT 会话 / sudo 会话 / 映射解析） |
+| `src/config.js` | 配置解析与快照构建（env 文件解析 / 前者为准合并 / 配置校验） |
+| `src/endpoints-store.js` | 端点配置写侧（凭据合并 / 重复校验 / 0600 原子写 / 保存串行链） |
+| `src/logbuf.js` | 日志环形缓冲（管理页面日志视图数据源） |
+| `src/capture.js` | 抓包模块（目录探测 / 窗口状态机 / zstd 落盘流水线 / 过期清理） |
+| `public/admin.html` | 管理控制台页面（配置查看 / 端点编辑 / 日志 / 请求流；运行期必须，随 `src/` 部署于 `public/`） |
+| `tools/mock-backend.js` | 可预置响应的 mock 上游服务（测试 / 排障用） |
+| `deploy/impersonator.service` | systemd 服务单元文件 |
 | `impersonator.env.example` | 配置示例（含注释说明） |
-| `impersonator.service` | systemd 服务单元文件 |
-| `test-converter.js` | 协议转换单元测试 |
-| `test-peak.js` | 高峰模块单元测试（校验/窗口数学/闸门命中） |
-| `test-peak-integration.js` | 高峰闸门与赦免路由集成测试（spawn 真实服务） |
-| `test-admin.js` | 管理模块单元测试（含 admin.html 静态校验） |
-| `test-admin-integration.js` | 管理页面集成测试（spawn 真实服务） |
-| `test-reload.js` | 配置模块单元测试 |
-| `test-reload-integration.js` | 配置热重载集成测试（spawn 真实服务 + SIGHUP） |
-| `test-endpoints-store.js` | 端点写侧单元测试 |
-| `test-logbuf.js` | 日志环形缓冲单元测试 |
-| `test-capture.js` | 抓包模块单元测试 |
+| `tests/unit/test-converter.js` | 协议转换单元测试 |
+| `tests/unit/test-peak.js` | 高峰模块单元测试（校验/窗口数学/闸门命中） |
+| `tests/unit/test-holidays.js` | 节假日日历单元测试 |
+| `tests/unit/test-admin.js` | 管理模块单元测试（含 admin.html 静态校验） |
+| `tests/unit/test-reload.js` | 配置模块单元测试 |
+| `tests/unit/test-endpoints-store.js` | 端点写侧单元测试 |
+| `tests/unit/test-logbuf.js` | 日志环形缓冲单元测试 |
+| `tests/unit/test-capture.js` | 抓包模块单元测试 |
+| `tests/integration/test-peak-integration.js` | 高峰闸门与赦免路由集成测试（spawn 真实服务） |
+| `tests/integration/test-admin-integration.js` | 管理页面集成测试（spawn 真实服务） |
+| `tests/integration/test-reload-integration.js` | 配置热重载集成测试（spawn 真实服务 + SIGHUP） |
+| `tests/e2e/` | Playwright 端到端测试（自带 package.json，详见其 README） |
+| `docs/` | 设计文档与历史计划 |
+
+## 开发与测试
+
+```bash
+npm start                # 本地起服务（bun src/impersonator.js）
+npm test                 # 单元 + 集成测试（node --test）
+npm run test:unit        # 仅单元测试
+npm run test:integration # 仅集成测试（spawn 真实服务，需本机装 bun）
+npm run test:e2e         # Playwright 端到端（cd tests/e2e && npx playwright test）
+```

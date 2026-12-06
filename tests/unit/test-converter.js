@@ -1,6 +1,6 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
-const converter = require('./converter');
+const converter = require('../../src/converter');
 
 describe('converter smoke test', () => {
     it('should export module', () => {

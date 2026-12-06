@@ -1,5 +1,5 @@
 // mock-backend.js — 可预置响应的 mock 上游服务(测试/排障用,零依赖)
-// 用法: bun mock-backend.js [port] [rules.json]   (env: MOCK_PORT / MOCK_RULES 同效)
+// 用法: bun tools/mock-backend.js [port] [rules.json]   (env: MOCK_PORT / MOCK_RULES 同效)
 //
 // rules.json: 规则数组,首条命中即用:
 //   [{ "method": "POST",            // 缺省=任意方法

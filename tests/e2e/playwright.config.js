@@ -16,7 +16,7 @@ module.exports = defineConfig({
     },
     webServer: [
         {
-            command: 'bun ../../mock-backend.js 9210 mock-rules.json',
+            command: 'bun ../../tools/mock-backend.js 9210 mock-rules.json',
             port: 9210,
             reuseExistingServer: false,
             timeout: 15_000,
