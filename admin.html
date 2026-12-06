@@ -2024,7 +2024,7 @@ try {
         // 三种模式 + 不限，配置语义零新增：按周几 = windows+days；非节假日 = holiday:'cn'+
         // windows（无 days，休息日整日放行）；DeepSeek = 官方定义的固定组合（纯编辑器形态，
         // 服务器闸门/配置 schema 不感知模式）
-        [['off', '不限'], ['weekdays', '按周几 + 时段'], ['workday', '非节假日 + 时段'], ['deepseek', 'DeepSeek 高峰']].forEach(function (m) {
+        [['off', '不限'], ['weekdays', '每周固定时段'], ['workday', '非节假日时段'], ['deepseek', 'DeepSeek 高峰时段']].forEach(function (m) {
             var lab = el('label', 'cred-opt');
             var r = document.createElement('input');
             r.type = 'radio';
@@ -2093,8 +2093,10 @@ try {
         addBtn.addEventListener('click', function () { addRow('', ''); });
         editor.appendChild(winList);
         editor.appendChild(addBtn);
-        editor.appendChild(el('p', 'ctrl-note',
-            '非节假日模式：休息日（法定节假日与周末）全天放行、调休补班日照常拦截——节假日数据源 holiday-cn，数据不可用时按普通日照拦'));
+        // 挡位随附说明（内容随挡位切换，修「说明串挡」）：按周几挡讲 chips 语义，
+        // 非节假日挡讲 holiday-cn 过滤语义，DeepSeek 挡整段说明由下方 dsNote 独立承担
+        var modeNote = el('p', 'ctrl-note', '');
+        editor.appendChild(modeNote);
         wrap.appendChild(editor);
 
         // DeepSeek 挡的固定说明（官方定义）；挡位切换只改编辑器可见性，随「应用」进工作副本
@@ -2130,6 +2132,16 @@ try {
             setHidden(editor, !editorVisible);
             setHidden(dsNote, mode !== 'deepseek');
             winList.classList.toggle('peak-days-hidden', mode !== 'weekdays'); // chips 仅按周几挡显示
+            // 说明随挡位走，绝不跨挡残留
+            if (mode === 'weekdays') {
+                setText(modeNote, '窗口仅在勾选的星期生效；全选 = 每天');
+                setHidden(modeNote, false);
+            } else if (mode === 'workday') {
+                setText(modeNote, '休息日（法定节假日与周末）全天放行，调休补班日照常拦截——节假日数据源 holiday-cn，数据不可用时按普通日照拦');
+                setHidden(modeNote, false);
+            } else {
+                setHidden(modeNote, true);
+            }
         };
         radios[mode].checked = true;
         sync();
