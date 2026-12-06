@@ -42,11 +42,16 @@ test('偏好持久化与 localStorage 抛错降级', async ({ page }) => {
     await page.locator('#log-lvl-info').uncheck();
     await page.reload();
     await expect(page.locator('#log-lvl-info')).not.toBeChecked();      // 持久化生效
-    await page.evaluate(() => { Object.defineProperty(window, 'localStorage', { get() { throw new Error('blocked'); } }); });
+    // 抛错劫持必须 addInitScript 前置注入：evaluate 劫持随旧 document 消亡，reload 后
+    // 空转。init script 在页面任何脚本前运行且跨导航存活——reload 后页面 IIFE 访问
+    // localStorage 即抛，loadLogPrefs/saveLogPrefs 的 try/catch 须接住（回落默认、不崩页）
     const errDead = [];
     page.on('pageerror', e => errDead.push(e));
+    await page.addInitScript(() => { Object.defineProperty(window, 'localStorage', { get() { throw new Error('blocked'); } }); });
     await page.reload();
     expect(errDead, 'localStorage 禁用不得崩页').toHaveLength(0);
+    await expect(page.locator('#log-stream .log-line').first()).toBeVisible({ timeout: 15_000 }); // 页面照常渲染
+    await expect(page.locator('#log-lvl-info')).toBeChecked();          // 读取降级：筛选回落默认全开
 });
 test('401 中断 → 登录卡 → 原地恢复轮询不双起', async ({ page }) => {
     await loginAndSudo(page, creds);
