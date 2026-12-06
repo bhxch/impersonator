@@ -59,7 +59,8 @@ body {
 .container { max-width: 1100px; margin: 0 auto; padding: 24px 16px 110px; }
 /* capture 页无需底部 110px 预留（内联批量栏只挂 config 页）：收为常规 16px（final fix wave） */
 body[data-mode="capture"] .container { padding-bottom: 16px; }
-header { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin-bottom: 8px; }
+header > * { flex-shrink: 0; } /* 小屏宁换行不压缩：按钮/徽标/链接不再被压成竖排一字一行 */
 h1 { font-size: 18px; margin: 0; font-weight: 600; }
 h2 { font-size: 14px; margin: 30px 0 10px; color: var(--muted); font-weight: 600; letter-spacing: 0.08em; }
 /* #page-content 内的区块标题（后端/高峰时段/端点）升为正文级（Task 12 §5.8）：
@@ -185,10 +186,20 @@ input[type="checkbox"], input[type="radio"] {
    抬到 45 高于其余 overlay(40)、低于 confirm(50) */
 #sudo-modal { z-index: 45; }
 .confirm-body { margin: 0 0 4px; word-break: break-all; }
-.edit-card { width: 100%; max-width: 560px; }
+.edit-card { width: 100%; max-width: 560px; min-width: 0; }
 .edit-title { margin: 0 0 12px; font-size: 15px; }
 .form-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 10px 0; }
 .field-label { min-width: 150px; color: var(--muted); font-size: 13px; }
+/* 小屏（≤640px）：容器不再被 header 撑宽后，模态收缩防溢出右缘（min-width 链逐级放开） */
+@media (max-width: 640px) {
+    .edit-overlay { padding: 4vh 10px 16px; overflow-x: hidden; }
+    .playground-form select { min-width: 0; flex: 1 1 160px; }
+    .playground-form input[type="text"] { flex: 1 1 120px; }
+    .field-label { min-width: 0; }
+    .form-row input[type="text"], .form-row input[type="number"] { min-width: 0; }
+    .sudo-form input[type="password"] { width: auto; flex: 1 1 140px; }
+    .cap-hk { min-width: 0; }
+}
 .form-row input[type="text"], .form-row input[type="number"] { flex: 1 1 180px; }
 .cred-block { border: 1px dashed var(--border); border-radius: 8px; padding: 8px 12px; margin: 10px 0; flex: 1 1 100%; }
 .cred-block input[type="password"] { width: 100%; margin-top: 6px; }
