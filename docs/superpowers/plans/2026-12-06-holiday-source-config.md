@@ -106,7 +106,7 @@ describe('buildConfig HOLIDAY_CN_SOURCE', () => {
     it('网络源缺 {year} → 抛错且消息含 HOLIDAY_CN_SOURCE', () => { /* assert.throws(/HOLIDAY_CN_SOURCE/) */ });
     it('本地源相对路径 → 抛错', () => { /* 'data/hc' → throws */ });
     it('超 5 源 → 抛错', () => { /* 6 个逗号项 → throws */ });
-    it('切分/裁剪/空段丢弃/顺序保留/混排', () => { /* ' a , ,https://x/{year}.json , /d/hc ' → 恰 2 源,[network,local] 有序,raw 为原串 */ });
+    it('切分/裁剪/空段丢弃/顺序保留/混排', () => { /* '/d/hc , ,https://x/{year}.json ' → 恰 2 源,[local,network] 有序,raw 为原串 */ });
     it('路径含逗号 → 切分后暴露为配置错误', () => { /* '/data/a,b' → throws(后半段非绝对路径) */ });
     it('非 http(s) scheme 按本地路径校验', () => { /* 'ftp://x/{year}' → throws */ });
 });
@@ -153,7 +153,8 @@ it('节假日数据源变更:重建日历并立即重拉', async () => {
     // 夹具:tmp 下 dirA/currentYear.json 含 1 个 isOffDay:true(日期用当前年,如 `${Y}-05-01`);
     // dirB 同形含 2 个。env 依次写 HOLIDAY_CN_SOURCE=<dirA> → 断言 stdout 出现「节假日日历就绪: 1 个休息日」;
     // 改写 env 为 <dirB> → hup() → 轮询(stdoutText, 截止 10s)出现「节假日数据源变更」与「2 个休息日」。
-    // 次年文件不存在 → pending 路径,不产生 lastError 告警日志(断言无「拉取失败」行)。
+    // 次年文件不存在 → pending 路径。注意:启动时(env 未配源)jsDelivr 拉取可能已留下「拉取失败」warn,
+    // 「无拉取失败」断言只统计「节假日数据源变更」标记之后新增的行。
 });
 ```
 
