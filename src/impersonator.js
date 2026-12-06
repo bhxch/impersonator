@@ -19,6 +19,10 @@ const holidays = require('./holidays'); // 中国法定节假日日历(工厂消
 const configMod = require('./config');
 const ADMIN_COOKIE = 'admin_session';
 const SUDO_COOKIE = 'admin_sudo';
+// 浏览器共享模块白名单：src/viewer/ 下的纯逻辑模块直接发给浏览器，
+// node 单测与页面共用同一份实现。仅白名单文件名，不按路径拼接（无穿越面），
+// 绝不暴露整个 src/（含服务端配置代码）。
+const VIEWER_MODULES = ['json-scan', 'sse-assemble', 'families'];
 const MAX_BODY_SIZE = 100 * 1024 * 1024; // 100MB:全量缓冲+JSON.parse 内存峰值同步升高,属有意取舍
 
 // 配置代数(rev):启动秒级时间戳 + 成功重载计数;reload 失败保旧配置时代数不变,
@@ -377,9 +381,25 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                 'X-Content-Type-Options': 'nosniff',
                 'X-Frame-Options': 'DENY',          // 防点击劫持
                 'Referrer-Policy': 'no-referrer',
-                'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+                'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline' 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
             });
             res.end(req.method === 'HEAD' ? undefined : ADMIN_HTML);
+            return;
+        }
+
+        // 浏览器共享模块静态路由：白名单内的文件名 → src/viewer/<name>.js 原样发给浏览器
+        // （node 单测与页面共用同一份实现）；不在白名单或文件缺失 → 404
+        if (req.method === 'GET' && pathname.startsWith('/_admin/viewer/')) {
+            const name = pathname.slice('/_admin/viewer/'.length).replace(/\.js$/, '');
+            if (!VIEWER_MODULES.includes(name)) return adminJson(res, 404, { error: 'not found' });
+            const file = path.join(__dirname, 'viewer', name + '.js');
+            if (!fs.existsSync(file)) return adminJson(res, 404, { error: 'not found' });
+            res.writeHead(200, {
+                'Content-Type': 'application/javascript; charset=utf-8',
+                'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff',
+            });
+            res.end(fs.readFileSync(file));
             return;
         }
 
