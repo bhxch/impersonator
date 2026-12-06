@@ -270,8 +270,9 @@ test('键与值分别着色', () => {
 });
 
 test('截断输入返回已完成部分且不抛', () => {
-    const { lines, truncated } = toLogicalLines('{"a":1,"b":');
-    assert.strictEqual(truncated, true);
+    const { lines, truncated, partial } = toLogicalLines('{"a":1,"b":');
+    assert.strictEqual(truncated, true, '输入本身未闭合 → truncated');
+    assert.strictEqual(partial, false, '不是早停 → partial 为 false');
     assert.ok(lines.length >= 1);
 });
 
@@ -287,6 +288,7 @@ const MORE_EQUIV_FIXTURES = [
     '[[[[[1]]]]]',                           // 深层数组
     '{"mix":[{},[],{"x":{}},[{"y":[]}]]}',    // 空/非空容器混排
     '  {"pad" : 1 }  ',                      // 原文带空白
+    '{"a":1e400}',                           // 非有限数：JSON.parse→Infinity→JSON.stringify→null
 ];
 
 test('更多形态的夹具同样逐行等价', () => {
@@ -353,20 +355,66 @@ test('空容器闭合括号与开括号同行', () => {
     ]);
 });
 
-test('maxLines 提前停止：只产出前 N 行且标记截断', () => {
+test('maxLines 提前停止：只产出前 N 行且标记为 partial', () => {
     const text = JSON.stringify({ items: Array.from({ length: 50 }, (_, i) => ({ i })) });
-    const { lines, truncated } = toLogicalLines(text, { maxLines: 5 });
+    const { lines, truncated, partial } = toLogicalLines(text, { maxLines: 5 });
     assert.ok(lines.length <= 5, `至多 5 行，实际 ${lines.length}`);
-    assert.strictEqual(truncated, true, '提前停止应标记为未全部展示');
+    assert.strictEqual(partial, true, '早停 → partial 为 true（未覆盖全文）');
+    assert.strictEqual(truncated, false, '早停时扫描器判定尚未产生 → truncated 不得当成"输入非法"');
     // 前若干行与全量结果的前若干行一致
     const full = toLogicalLines(text);
     assert.deepStrictEqual(lines.map(l => l.text), full.lines.slice(0, lines.length).map(l => l.text));
+});
+
+test('truncated 与 partial 可区分：坏 JSON 与早停不是一回事', () => {
+    const good = JSON.stringify({ items: Array.from({ length: 50 }, (_, i) => ({ i })) });
+    // 坏 JSON（未闭合）：truncated=true，partial=false
+    const bad = toLogicalLines('{"a":1,"b":');
+    assert.strictEqual(bad.truncated, true);
+    assert.strictEqual(bad.partial, false);
+    // 完整合法文档 + 早停：truncated=false，partial=true
+    const early = toLogicalLines(good, { maxLines: 3 });
+    assert.strictEqual(early.truncated, false);
+    assert.strictEqual(early.partial, true);
+    // 完整合法文档 + 全量：两者都 false
+    const all = toLogicalLines(good);
+    assert.strictEqual(all.truncated, false);
+    assert.strictEqual(all.partial, false);
+});
+
+test('maxLines 为 0 表示零行（不退化成全量扫描）', () => {
+    const text = JSON.stringify({ items: Array.from({ length: 50 }, (_, i) => ({ i })) });
+    const zero = toLogicalLines(text, { maxLines: 0 });
+    assert.deepStrictEqual(zero.lines, [], 'maxLines=0 不应产出任何行');
+    assert.strictEqual(zero.partial, true);
+    assert.strictEqual(zero.truncated, false);
+    // undefined / 非数值 = 不限
+    assert.ok(toLogicalLines(text, {}).lines.length > 50);
+    assert.ok(toLogicalLines(text, { maxLines: undefined }).lines.length > 50);
+    assert.ok(toLogicalLines(text, { maxLines: '5' }).lines.length > 50, '非数值应视为不限');
 });
 
 test('空输入不抛且无行', () => {
     assert.deepStrictEqual(toLogicalLines('').lines, []);
     assert.doesNotThrow(() => toLogicalLines(null));
     assert.doesNotThrow(() => toLogicalLines(undefined));
+});
+
+test('任何输入都不得产出空行', () => {
+    // 守未知事件类型那条路：分发处若把未知类型当标量处理，会多出一行 text===''
+    const corpus = [
+        ...EQUIV_FIXTURES, ...MORE_EQUIV_FIXTURES,
+        '{"a":1,"b":', '{"a":}', '{"a" 1}', '[1,2', 'tru', '{"a":1,,"b":2}', ',', ':',
+    ];
+    for (const fixture of corpus) {
+        for (const opts of [undefined, { maxLines: 3 }]) {
+            const { lines } = toLogicalLines(fixture, opts);
+            for (const line of lines) {
+                assert.notStrictEqual(line.text, '', `fixture=${fixture} 产出了空行`);
+                assert.ok(line.tokens.length > 0, `fixture=${fixture} 产出了无片段的行`);
+            }
+        }
+    }
 });
 
 test('性能护栏：只扫前 100 行远快于扫完全文', () => {
@@ -397,6 +445,7 @@ test('性能护栏：只扫前 100 行远快于扫完全文', () => {
     const fullMs = Number(t2 - t1) / 1e6;
 
     assert.ok(part.lines.length <= 100, `增量路径至多 100 行，实际 ${part.lines.length}`);
+    assert.ok(full.lines.length > 100, `全扫行数应远多于 100，实际 ${full.lines.length}`);
     assert.ok(fullMs > partMs * 10,
         `全扫 ${fullMs.toFixed(1)}ms 应远大于只扫前 100 行的 ${partMs.toFixed(1)}ms`);
 });

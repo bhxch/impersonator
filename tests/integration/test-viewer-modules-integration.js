@@ -8,6 +8,7 @@ const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const net = require('node:net');
 const path = require('node:path');
+const vm = require('node:vm');
 const { spawn } = require('node:child_process');
 
 // 被 spawn 的主程序:入口在 src/,工作目录为仓库根(相对路径解析基准)
@@ -103,9 +104,33 @@ describe('浏览器共享模块静态路由', () => {
     it('node 侧可 require 同一份实现', async () => {
         const mod = require('../../src/viewer/json-scan');
         assert.equal(mod.apiVersion, 1, 'UMD 的 node 分支应导出 apiVersion');
-        // T3 起模块承载增量 JSON 扫描器（Task 4 再加逻辑行消费者）
+        // T3 起模块承载增量 JSON 扫描器，T4 起再加 JSON 逻辑行消费者
         assert.equal(typeof mod.scan, 'function', '应导出 scan 生成器');
         assert.equal(typeof mod.scanAll, 'function', '应导出 scanAll 便捷封装');
+        // T17 的大 body 页直接用浏览器全局的这两个函数
+        assert.equal(typeof mod.toLogicalLines, 'function', '应导出 toLogicalLines 逻辑行消费者');
+        assert.equal(typeof mod.formatScalar, 'function', '应导出 formatScalar 标量归一化');
+    });
+
+    it('浏览器侧全局挂上完整的导出面', async () => {
+        const res = await fetch(`${BASE}/_admin/viewer/json-scan.js`);
+        assert.equal(res.status, 200);
+        const text = await res.text();
+        // 在"无 module、有 self"的上下文里执行 → 走 UMD 的浏览器分支
+        const sandbox = { self: {} };
+        vm.runInNewContext(text, sandbox);
+        const api = sandbox.self.ViewerJsonScan;
+        assert.ok(api, 'self.ViewerJsonScan 应被挂上');
+        assert.equal(api.apiVersion, 1, '浏览器分支应导出 apiVersion');
+        assert.equal(typeof api.scan, 'function', '应导出 scan 生成器');
+        assert.equal(typeof api.scanAll, 'function', '应导出 scanAll 便捷封装');
+        assert.equal(typeof api.toLogicalLines, 'function', '应导出 toLogicalLines 逻辑行消费者');
+        assert.equal(typeof api.formatScalar, 'function', '应导出 formatScalar 标量归一化');
+        // 浏览器分支与 node 分支是同一份实现：行为一致
+        // （vm 上下文里的对象跨 realm，比对用字符串拼接避开原型差异）
+        const lines = api.toLogicalLines('{"a":[1,"x"]}');
+        assert.strictEqual(lines.lines.map(l => l.text).join('\n'),
+            ['{', '  "a": [', '    1,', '    "x"', '  ]', '}'].join('\n'));
     });
 
     it('白名单外的文件名 404(不泄露 src/ 目录)', async () => {

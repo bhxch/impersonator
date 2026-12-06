@@ -440,13 +440,19 @@
      * （续扫要恢复容器栈，扫描器接口不承载该状态）。
      *
      * options.maxLines：至多产出这么多行 —— 增量路径（大文本只扫到可视窗）。
-     *   提前停止时 truncated 为 true：内容没有全部展示。
+     *   0 = 一行都不产出；undefined / 非数值 = 不限（扫完全文）。
+     *
+     * 返回形状 { lines, truncated, partial }：
+     *   truncated —— 只表示"输入本身非法 / 未闭合"（与 scanAll 同义）。
+     *                早停时为 false：早停时扫描器的判定尚未产生，"未证明非法"。
+     *   partial   —— 因 maxLines 早停，未覆盖全文（"你看到的不是全部"）。
+     *   两者合起来才能区分"body 本身是坏的"与"我们只渲染了一部分"。
      */
     function toLogicalLines(text, options) {
         const src = typeof text === 'string' ? text : '';
         const opt = options && typeof options === 'object' ? options : {};
-        const maxLines = (typeof opt.maxLines === 'number' && opt.maxLines > 0)
-            ? Math.floor(opt.maxLines) : Infinity;
+        const maxLines = (typeof opt.maxLines === 'number' && Number.isFinite(opt.maxLines))
+            ? Math.max(0, Math.floor(opt.maxLines)) : Infinity;
 
         const lines = [];
         const stack = [];   // 容器帧栈（不含顶层）
@@ -594,15 +600,21 @@
             else if (ev.type === 'endObject') endContainer(ev, '}');
             else if (ev.type === 'endArray') endContainer(ev, ']');
             else if (ev.type === 'key') beginMember(ev);
-            else scalarValue(ev, formatScalar(ev));
+            else if (ev.type === 'string' || ev.type === 'number'
+                || ev.type === 'bool' || ev.type === 'null') {
+                scalarValue(ev, formatScalar(ev));
+            }
+            // 其余事件类型：当前扫描器不会产出 —— 显式忽略，不产出空行
             if (stopped) break;
             step = it.next();
         }
 
         let truncated;
+        let partial = false;
         if (stopped) {
             it.return(); // 提前停止：显式收尾扫描器，后续内容不再处理
-            truncated = true;
+            truncated = false; // 早停时扫描器的判定尚未产生：未证明非法
+            partial = true;    // 但确实没覆盖全文
         } else {
             truncated = !!(step.value && step.value.truncated);
         }
@@ -614,7 +626,7 @@
             line.text = text;
         }
 
-        return { lines, truncated };
+        return { lines, truncated, partial };
     }
 
     return { apiVersion: API_VERSION, scan, scanAll, toLogicalLines, formatScalar };
