@@ -299,3 +299,53 @@ describe('周几(days)窗口', () => {
         assert.equal(peak.computeOnceUntilMs(all, Date.UTC(2026, 5, 15, 12, 0)), Date.UTC(2026, 5, 16, 10, 0));
     });
 });
+
+describe('节假日过滤(holiday:"cn")', () => {
+    // 2026-06-12 周五 / 06-13 周六 / 06-14 周日 / 06-15 周一;假定 06-13~14 为休息日、06-12/15 为工作日
+    const LOOKUP = (date) => (date === '2026-06-13' || date === '2026-06-14' ? true
+        : (date.startsWith('2026-') ? false : null)); // 未覆盖年份 → null(照拦方向)
+    const FRI_DAY = Date.UTC(2026, 5, 12, 9, 30);   // 周五 09:30(工作日,窗内)
+    const SAT_DAY = Date.UTC(2026, 5, 13, 9, 30);   // 周六 09:30(休息日,窗内时刻)
+
+    it('校验:holiday 仅接受 cn/缺省;其他值拒绝', () => {
+        const W = [{ start: '09:00', end: '10:00' }];
+        assert.doesNotThrow(() => peak.parsePeakConfig({ tz: 'UTC', windows: W }, 'x'));
+        assert.doesNotThrow(() => peak.parsePeakConfig({ tz: 'UTC', windows: W, holiday: 'cn' }, 'x'));
+        assert.throws(() => peak.parsePeakConfig({ tz: 'UTC', windows: W, holiday: 'us' }, 'x'), /holiday/);
+        assert.throws(() => peak.parsePeakConfig({ tz: 'UTC', windows: W, holiday: 1 }, 'x'), /holiday/);
+        assert.equal(peak.parsePeakConfig({ tz: 'UTC', windows: W, holiday: 'cn' }, 'x').holiday, 'cn');
+    });
+    it('闸门:休息日放行、工作日照拦、lookup 缺失/未知年份照拦(计费安全降级)', () => {
+        const mk = () => peak.parsePeakConfig(
+            { tz: 'UTC', windows: [{ start: '09:00', end: '10:00', days: [1, 2, 3, 4, 5, 6, 0] }], holiday: 'cn' }, 'x');
+        // 注:days 全周用 0 会拒——这里改用显式等价形态(全选省略 days)
+        const p = peak.parsePeakConfig({ tz: 'UTC', windows: [{ start: '09:00', end: '10:00' }], holiday: 'cn' }, 'x');
+        const hit = (now, lookup) => peak.pickGateHit(
+            [{ level: 'backend', key: 'b:x', peak: p }], now, () => 0, lookup);
+        assert.ok(hit(FRI_DAY, LOOKUP), '工作日 09:30 窗内照拦');
+        assert.equal(hit(SAT_DAY, LOOKUP), null, '休息日放行');
+        assert.ok(hit(SAT_DAY, () => null), '未知年份(lookup null)照拦');
+        assert.ok(hit(FRI_DAY, undefined), 'lookup 未接线照拦');
+        void mk;
+    });
+    it('跨午夜窗的凌晨段按起点日取节假日:周五夜窗溢出到周六凌晨,周五为工作日 → 照拦', () => {
+        const p = peak.parsePeakConfig(
+            { tz: 'UTC', windows: [{ start: '22:00', end: '02:00' }], holiday: 'cn' }, 'x');
+        const SAT_EARLY = Date.UTC(2026, 5, 13, 0, 30); // 周六 00:30,起点日=周五(工作日)
+        const hit = (now) => peak.pickGateHit(
+            [{ level: 'backend', key: 'b:x', peak: p }], now, () => 0, LOOKUP);
+        assert.ok(hit(SAT_EARLY), '发生日取起点日(周五工作日)→ 照拦');
+    });
+    it('once 跳过休息日窗次:Mon+Sat 双日窗,周六休息日被跳过 → 落到周一窗结束', () => {
+        const p = peak.parsePeakConfig({
+            tz: 'UTC',
+            windows: [{ start: '00:00', end: '12:00', days: [1, 6] }, { start: '12:00', end: '00:00', days: [1, 6] }],
+            holiday: 'cn',
+        }, 'x');
+        const FRI_NOON = Date.UTC(2026, 5, 12, 12, 0); // 周五 12:00(工作日,但周五不在 days → 窗外)
+        assert.equal(peak.activeWindow(p, FRI_NOON, LOOKUP), null, '周五非发生日,无活动窗');
+        // 窗外 once:offset1=周六(休息日)跳过 → 下一窗次=周一 00:00–12:00(第一窗),once=周一 12:00;
+        // 无跳过时会取周六窗(12:00 结束),本断言即休息日跳过的观测面
+        assert.equal(peak.computeOnceUntilMs(p, FRI_NOON, LOOKUP), Date.UTC(2026, 5, 15, 12, 0));
+    });
+});

@@ -163,11 +163,16 @@ function sanitizeTarget(t) {
     }
 }
 
-// _peak（parse 后 {tz, windows:[{startMin,endMin,days?}], windowsRaw:[{start,end,days?}]}）→ 生效原始值
-// {tz, windows:[{start,end,days?}]}（与配置输入同形态，管理页可直接回显/回写；days=ISO 周几
-// 1=周一..7=周日，缺省=每天）或 null
+// _peak（parse 后 {tz, holiday:'cn'|null, windows:[{startMin,endMin,days?}], windowsRaw:[{start,end,days?}]}）
+// → 生效原始值 {tz, holiday?, windows:[{start,end,days?}]}（与配置输入同形态，管理页可直接回显/回写；
+// days=ISO 周几 1=周一..7=周日缺省=每天；holiday='cn' = 排除中国法定节假日）或 null
 function displayPeak(p) {
-    return p ? { tz: p.tz, windows: p.windowsRaw } : null;
+    if (!p) return null;
+    return {
+        tz: p.tz,
+        ...(p.holiday ? { holiday: p.holiday } : {}),
+        windows: p.windowsRaw,
+    };
 }
 
 /**
@@ -215,7 +220,8 @@ const SERVER_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
  * backend 层：_peak 生效 → source=peakBackendSource/effective=true；仅被文件覆盖的 env peak
  * （peakOverriddenEnv[id]）→ source='env'/effective=false（不拦请求，仅展示）。
  * endpoint/mapping 层：source 随 ENDPOINTS_FILE 可用性（file|env）、effective 随自身 _peak。
- * exemptUntil 经注入的 exemptLookup 读取（0 = 无赦免），本模块不读全局状态。
+ * exemptUntil 经注入的 exemptLookup 读取（0 = 无赦免）；holiday:'cn' 绑定带 holiday 字段
+ * （前端结合 config.holiday.offDays 做本地休息日判定）。本模块不读全局状态。
  */
 function buildPeakBindings(BACKENDS, ENDPOINTS, peakBackendSource, peakOverriddenEnv, exemptLookup, endpointsFileAvailable) {
     const epSrc = endpointsFileAvailable ? 'file' : 'env';
@@ -228,6 +234,7 @@ function buildPeakBindings(BACKENDS, ENDPOINTS, peakBackendSource, peakOverridde
         tz: p.tz || SERVER_TZ,
         tzRaw: p.tz,
         windowsRaw: p.windowsRaw,
+        ...(p.holiday ? { holiday: p.holiday } : {}),
         exemptUntil: exemptLookup(key) || 0,
     });
     const out = [];
@@ -253,8 +260,9 @@ function buildPeakBindings(BACKENDS, ENDPOINTS, peakBackendSource, peakOverridde
 
 /**
  * playground 映射解析结果（只读预览，不发真实请求）。
- * peakCtx = {exemptLookup, nowMs} 缺省时结果.peak 恒 null（无判定）；有则按「当前时刻发起 POST」
- * 模拟细到粗三链：peak = null（无生效 peak 在窗）| {blocked, level, key, label, exemptUntil}——
+ * peakCtx = {exemptLookup, holidayLookup, nowMs} 缺省时结果.peak 恒 null（无判定）；有则按「当前
+ * 时刻发起 POST」模拟细到粗三链（holidayLookup 供 holiday:'cn' 绑定的休息日过滤，与热路径同源）：
+ * peak = null（无生效 peak 在窗）| {blocked, level, key, label, exemptUntil}——
  * blocked=true 即真实 POST 会被 429；blocked=false 即会被赦免放行，exemptUntil 为该层赦免截止。
  */
 function resolvePlayground(BACKENDS, ENDPOINTS, endpointPath, model, peakCtx) {
@@ -276,12 +284,12 @@ function resolvePlayground(BACKENDS, ENDPOINTS, endpointPath, model, peakCtx) {
         // pickGateHit 为热路径构件，返回 {level,key,peak,retryAfterSec} 不含展示名 label；
         // 此处按 key 回查 candidates 补齐（bindingKey 全局唯一，find 安全）
         const labelOf = key => { const c = candidates.find(x => x.key === key); return c ? c.label : key; };
-        const hit = peak.pickGateHit(candidates, peakCtx.nowMs, peakCtx.exemptLookup);
+        const hit = peak.pickGateHit(candidates, peakCtx.nowMs, peakCtx.exemptLookup, peakCtx.holidayLookup);
         if (hit) {
             peakVerdict = { blocked: true, level: hit.level, key: hit.key, label: labelOf(hit.key), exemptUntil: peakCtx.exemptLookup(hit.key) || 0 };
         } else {
             // 全链放行：用零豁免重查定位首个在窗层——被赦免时给出 blocked:false 与赦免截止
-            const target = peak.pickGateHit(candidates, peakCtx.nowMs, () => 0);
+            const target = peak.pickGateHit(candidates, peakCtx.nowMs, () => 0, peakCtx.holidayLookup);
             if (target) {
                 peakVerdict = { blocked: false, level: target.level, key: target.key, label: labelOf(target.key), exemptUntil: peakCtx.exemptLookup(target.key) || 0 };
             }

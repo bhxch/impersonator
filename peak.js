@@ -19,8 +19,10 @@ const MAX_WINDOWS = 16; // 窗口数上限(下限 1):封顶配置复杂度
 
 /**
  * 校验 peak 配置,非法抛 Error(消息以 label 开头);p 为 null/undefined 直接返回(未配置合法)。
- * 顺序:对象形状 → 未知键拒绝(白名单 tz/windows)→ windows 数组 1..16 → 每窗 HH:MM 严格两位
+ * 顺序:对象形状 → 未知键拒绝(白名单 tz/windows/holiday)→ windows 数组 1..16 → 每窗 HH:MM 严格两位
  * → start≠end → 重叠检测 → tz 经 Intl 校验(不自做白名单,别名交给 Intl)。
+ * holiday:可选 'cn'(排除中国法定节假日,休息日放行/补班与未知照拦,数据源 holiday-cn);
+ * 其他值/其他 Key 拒绝。
  */
 function validatePeakConfig(p, label) {
     if (p == null) return;
@@ -28,7 +30,12 @@ function validatePeakConfig(p, label) {
         throw new Error(`${label}: peak 配置须为对象,收到 [${typeof p}]`);
     }
     for (const k of Object.keys(p)) {
-        if (k !== 'tz' && k !== 'windows') throw new Error(`${label}: peak 含未知字段 [${k}](仅允许 tz/windows)`);
+        if (k !== 'tz' && k !== 'windows' && k !== 'holiday') {
+            throw new Error(`${label}: peak 含未知字段 [${k}](仅允许 tz/windows/holiday)`);
+        }
+    }
+    if (p.holiday != null && p.holiday !== 'cn') {
+        throw new Error(`${label}: peak holiday 仅支持 'cn'(排除中国法定节假日),收到 [${JSON.stringify(p.holiday)}]`);
     }
     parseWindowMinutes(p.windows, label); // windows 全部校验(数组/格式/相等/重叠),此处只问是否抛错
     if (p.tz != null) {
@@ -41,8 +48,9 @@ function validatePeakConfig(p, label) {
 }
 
 /**
- * 解析 peak 配置 → null | { tz: string|null, windows: [{startMin,endMin}], windowsRaw: [{start,end}] }。
- * null/undefined → null;先全量校验再解析;windowsRaw 保留原始 'HH:MM' 供管理页回显。
+ * 解析 peak 配置 → null | { tz, holiday: 'cn'|null, windows: [{startMin,endMin,days?}],
+ * windowsRaw: [{start,end,days?}] }。null/undefined → null;先全量校验再解析;
+ * windowsRaw 保留原始 'HH:MM'/days 供管理页回显。
  */
 function parsePeakConfig(p, label) {
     if (p == null) return null;
@@ -50,6 +58,7 @@ function parsePeakConfig(p, label) {
     const windows = parseWindowMinutes(p.windows, label);
     return {
         tz: p.tz || null,
+        holiday: p.holiday === 'cn' ? 'cn' : null,
         windows,
         windowsRaw: windows.map((w, i) => ({
             start: p.windows[i].start,
@@ -152,6 +161,23 @@ function windowDayMatch(win, m, isoWd) {
     return win.days.indexOf(startWd) !== -1;
 }
 
+// Y/M/D(+dayShift 天)→ 规范 'YYYY-MM-DD'(Date.UTC 归一跨月/跨年)
+function fmtYmd(y, mo, d, dayShift) {
+    const t = new Date(Date.UTC(y, mo - 1, d + (dayShift || 0)));
+    return `${t.getUTCFullYear()}-${String(t.getUTCMonth() + 1).padStart(2, '0')}-${String(t.getUTCDate()).padStart(2, '0')}`;
+}
+
+// 休息日过滤(holiday:'cn'):发生日为休息日(holidayLookup 返回 true)→ 放行;补班日/普通日照拦;
+// lookup 缺失或返回 null(该年数据缺失/拉取失败)→ 同向照拦(计费安全降级,见 holidays.js 头注释:
+// 真节假日误拦不亏钱——彼时上游本就错峰价;工作日误放行才是高峰价)。发生日按「起点日」取,
+// 跨午夜窗凌晨段取昨日的 Y-M-D。
+function windowHolidayMatch(win, m, parsedPeak, nowMs, holidayLookup) {
+    if (parsedPeak.holiday !== 'cn' || !holidayLookup) return true;
+    const { y, mo, d } = ymdInTz(parsedPeak.tz, nowMs);
+    const spill = win.startMin > win.endMin && m < win.endMin;
+    return holidayLookup(fmtYmd(y, mo, d, spill ? -1 : 0)) !== true;
+}
+
 // ms 时刻 tz(为 null 时本地)的 UTC 偏移毫秒数:tz 本地墙钟视作 UTC 与真实 epoch 之差
 function tzOffsetMs(tz, ms) {
     const opts = { year: 'numeric', month: '2-digit', day: '2-digit', hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' };
@@ -203,12 +229,16 @@ function inWindow(minute, win) {
 }
 
 /**
- * nowMs 所在的活动窗(当日墙钟分钟命中且发生日星期匹配即返回该窗),不在任何窗 → null。
+ * nowMs 所在的活动窗(墙钟分钟/发生日星期/休息日过滤全命中即返回该窗),不在任何窗 → null。
+ * holidayLookup 见 windowHolidayMatch(activeWindow/computeOnceUntilMs/retryAfterSec 为管理页
+ * 与赦免时点消费,同样按休息日放行)。
  */
-function activeWindow(parsedPeak, nowMs) {
+function activeWindow(parsedPeak, nowMs, holidayLookup) {
     const m = minuteOfDayInTz(parsedPeak.tz, nowMs);
     const wd = isoWeekdayInTz(parsedPeak.tz, nowMs);
-    return parsedPeak.windows.find(w => inWindow(m, w) && windowDayMatch(w, m, wd)) || null;
+    return parsedPeak.windows.find(
+        w => inWindow(m, w) && windowDayMatch(w, m, wd) && windowHolidayMatch(w, m, parsedPeak, nowMs, holidayLookup),
+    ) || null;
 }
 
 /**
@@ -239,9 +269,9 @@ function windowEndMs(parsedPeak, win, nowMs) {
 // 落点 ≥ 物理开窗(= 跳变时刻),now 已过跳变时回退值必落过去而被 >now 过滤,让位真实候选;
 // 起点仅影响窗次选择与结束过滤,计费口径(闸门分钟判定/豁免终点)不依赖它。
 // 全部结束候选不晚于开始时放弃该候选(Math.min 空集为 Infinity,不得入榜)。
-function nextWindowOccurrence(parsedPeak, nowMs) {
+function nextWindowOccurrence(parsedPeak, nowMs, holidayLookup) {
     const { y, mo, d } = ymdInTz(parsedPeak.tz, nowMs);
-    // 候选起点日的星期:锚点日 + dayOffset 天,按 UTC 日历反推 ISO 星期(days 过滤用)
+    // 候选起点日的星期与日期:锚点日 + dayOffset 天,按 UTC 日历反推(days 过滤 + 休息日跳过)
     const wdOfOffset = off => ((new Date(Date.UTC(y, mo - 1, d + off)).getUTCDay() + 6) % 7) + 1;
     let best = null;
     for (const win of parsedPeak.windows) {
@@ -249,7 +279,13 @@ function nextWindowOccurrence(parsedPeak, nowMs) {
         // (三日覆盖「起止同落缺口」的切换日极端配置)
         const maxOffset = win.days ? 7 : 2;
         for (let dayOffset = 0; dayOffset <= maxOffset; dayOffset++) {
-            if (win.days && win.days.indexOf(wdOfOffset(dayOffset)) === -1) continue;
+            const candidateWd = wdOfOffset(dayOffset);
+            if (win.days && win.days.indexOf(candidateWd) === -1) continue;
+            // 休息日跳过:该日闸门本就不触发(holiday:'cn'),once/Retry-After 不指向永不命中的窗次;
+            // lookup 缺失/null(数据缺失)按普通日参与(计费安全降级,与闸门同向)
+            const isRestDay = parsedPeak.holiday === 'cn' && holidayLookup
+                && holidayLookup(fmtYmd(y, mo, d, dayOffset)) === true;
+            if (isRestDay) continue;
             let starts = epochCandidatesForTzMinute(parsedPeak.tz, nowMs, win.startMin, dayOffset);
             if (!starts.length) starts = [gapFallbackEpoch(parsedPeak.tz, nowMs, win.startMin, dayOffset, nowMs)];
             for (const startMs of starts) {
@@ -271,10 +307,10 @@ function nextWindowOccurrence(parsedPeak, nowMs) {
  * 三日窗枚举下 nextWindowOccurrence 不会返回 null(任一合法配置的窗在任意非切换日必出现,
  * 三日中至少两日非切换日);null 守卫为纯防御,发生时即时过期(方向安全,不放大豁免)。
  */
-function computeOnceUntilMs(parsedPeak, nowMs) {
-    const win = activeWindow(parsedPeak, nowMs);
+function computeOnceUntilMs(parsedPeak, nowMs, holidayLookup) {
+    const win = activeWindow(parsedPeak, nowMs, holidayLookup);
     if (win) return windowEndMs(parsedPeak, win, nowMs);
-    const next = nextWindowOccurrence(parsedPeak, nowMs);
+    const next = nextWindowOccurrence(parsedPeak, nowMs, holidayLookup);
     return next ? next.endMs : nowMs;
 }
 
@@ -282,9 +318,9 @@ function computeOnceUntilMs(parsedPeak, nowMs) {
  * Retry-After 秒数:距「当前窗次(在窗时)或下一窗次(窗外时)结束」的秒数向上取整,
  * 钳制 ≥1(毫秒级余量也至少等 1 秒)。热路径只在窗内命中时调用,窗外分支为防御语义。
  */
-function retryAfterSec(parsedPeak, nowMs) {
-    const win = activeWindow(parsedPeak, nowMs);
-    const next = win ? null : nextWindowOccurrence(parsedPeak, nowMs);
+function retryAfterSec(parsedPeak, nowMs, holidayLookup) {
+    const win = activeWindow(parsedPeak, nowMs, holidayLookup);
+    const next = win ? null : nextWindowOccurrence(parsedPeak, nowMs, holidayLookup);
     const endMs = win ? windowEndMs(parsedPeak, win, nowMs) : (next ? next.endMs : nowMs);
     return Math.max(1, Math.ceil((endMs - nowMs) / 1000));
 }
@@ -301,17 +337,21 @@ function bindingKey(level, a, b) {
 }
 
 /**
- * 闸门命中:candidates 为细到粗有序的 [{level,key,peak}],返回首个「在窗且豁免已过期
- * (exemptLookup(key) ≤ now)」的 {level,key,peak,retryAfterSec};全被豁免/全不在窗 → null。
+ * 闸门命中:candidates 为细到粗有序的 [{level,key,peak}],返回首个「在窗(时刻+发生日星期+
+ * 休息日过滤)且豁免已过期(exemptLookup(key) ≤ now)」的 {level,key,peak,retryAfterSec};
+ * 全被豁免/全不在窗 → null。holidayLookup 见 windowHolidayMatch(impersonator 接线 holidays
+ * 模块的 isOffDay;缺失即按普通日照拦)。
  */
-function pickGateHit(candidates, nowMs, exemptLookup) {
+function pickGateHit(candidates, nowMs, exemptLookup, holidayLookup) {
     for (const c of candidates) {
         if (exemptLookup(c.key) > nowMs) continue; // 赦免未过期(含未来时点):该层放行,不再下探
         const m = minuteOfDayInTz(c.peak.tz, nowMs);
         const wd = isoWeekdayInTz(c.peak.tz, nowMs);
-        const win = c.peak.windows.find(w => inWindow(m, w) && windowDayMatch(w, m, wd));
-        if (!win) continue; // 不在窗(时刻或发生日不匹配):该层放行,下探更粗层
-        return { level: c.level, key: c.key, peak: c.peak, retryAfterSec: retryAfterSec(c.peak, nowMs) };
+        const win = c.peak.windows.find(
+            w => inWindow(m, w) && windowDayMatch(w, m, wd) && windowHolidayMatch(w, m, c.peak, nowMs, holidayLookup),
+        );
+        if (!win) continue; // 不在窗(时刻/发生日/休息日任一不匹配):该层放行,下探更粗层
+        return { level: c.level, key: c.key, peak: c.peak, retryAfterSec: retryAfterSec(c.peak, nowMs, holidayLookup) };
     }
     return null;
 }

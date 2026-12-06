@@ -315,3 +315,40 @@ test('高峰编辑器:周几选择(工作日窗)保存→面板摘要→恢复�
     await page.locator('#ep-save').click();
     await expect(page.locator('#peak-tbody tr', { hasText: '/mock/v1' })).toHaveCount(0, { timeout: 15_000 });
 });
+
+test('高峰编辑器:节假日过滤勾选持久化 + DeepSeek 预设一键填窗', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const card = page.locator('#endpoints-list .endpoint-card', { hasText: '/mock/v1' });
+    await card.locator('.ep-actions button', { hasText: '编辑' }).click();
+    await expect(page.locator('#edit-overlay')).toBeVisible();
+
+    // 方案二预设:一键填 UTC 双窗 + days 周一~五 + 勾节假日过滤(方案一)
+    await page.locator('#edit-form .cred-opt', { hasText: '配置时段' }).locator('input').check();
+    await page.locator('#edit-form button', { hasText: '套用 DeepSeek 高峰' }).click();
+    await expect(page.locator('#edit-form input[aria-label="peak 时区 tz"]')).toHaveValue('UTC');
+    await expect(page.locator('#edit-form input[aria-label="窗口开始"]').first()).toHaveValue('01:00');
+    await expect(page.locator('#edit-form input[aria-label="窗口开始"]').nth(1)).toHaveValue('06:00');
+    await expect(page.locator('#edit-form input[aria-label="窗口结束"]').first()).toHaveValue('04:00');
+    const row0 = page.locator('#edit-form .peak-window-row').first();
+    await expect(row0.locator('.peak-day input').first()).toBeChecked();  // 周一
+    await expect(row0.locator('.peak-day', { hasText: '六' }).locator('input')).not.toBeChecked();
+    await expect(page.locator('#edit-form input[aria-label="排除中国法定节假日"]')).toBeChecked();
+    await page.locator('#edit-form button[type=submit]').click();
+    await expect(page.locator('#edit-overlay')).not.toBeVisible();
+
+    await page.locator('#ep-save').click();
+    const row = page.locator('#peak-tbody tr', { hasText: '/mock/v1' });
+    await expect(row).toBeVisible({ timeout: 15_000 });
+    await expect(row).toContainText('01:00–04:00');
+    await expect(row).toContainText('06:00–10:00');
+    await expect(row).toContainText('周一至周五');
+    await expect(row).toContainText('免节假日');
+
+    // 保存后重开:勾选状态从已保存配置回显
+    await card.locator('.ep-actions button', { hasText: '编辑' }).click();
+    await expect(page.locator('#edit-form input[aria-label="排除中国法定节假日"]')).toBeChecked();
+    await page.locator('#edit-form .cred-opt', { hasText: '不限' }).locator('input').check();
+    await page.locator('#edit-form button[type=submit]').click();
+    await page.locator('#ep-save').click();
+    await expect(page.locator('#peak-tbody tr', { hasText: '/mock/v1' })).toHaveCount(0, { timeout: 15_000 });
+});

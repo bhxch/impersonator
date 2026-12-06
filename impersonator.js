@@ -13,6 +13,7 @@ const logbuf = require('./logbuf');
 const store = require('./endpoints-store');
 const capture = require('./capture');
 const peak = require('./peak');
+const holidays = require('./holidays'); // 中国法定节假日日历(peak holiday:'cn' 过滤的数据源)
 
 // --- 1. 配置加载(快照) ---
 const configMod = require('./config');
@@ -417,6 +418,9 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                     enabled: capture.isEnabled(capState),
                     expiresAt: capState.expiresAt,
                 },
+                // 节假日日历状态（peak holiday:'cn' 的数据源）：offDays 供管理页面板本地判定
+                // 「段内/段外」，ready/lastError 供亮「数据不可用照拦」告警徽标
+                holiday: holidays.status(),
             });
         }
         // PUT /_admin/api/endpoints:端点保存全链(spec §5.3,顺序固定)
@@ -523,9 +527,10 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             if (typeof body.endpointPath !== 'string' || typeof body.model !== 'string') {
                 return adminJson(res, 400, { error: 'endpointPath 与 model 为必填字符串' });
             }
-            // peakCtx 注入实时赦免表与当前时刻：resolve 结果带 peak 判定（null = 无生效 peak 在窗）
+            // peakCtx 注入实时赦免表、节假日表与当前时刻：resolve 结果带 peak 判定（null = 无生效 peak 在窗）
             const result = admin.resolvePlayground(cfg.backends, cfg.endpoints, body.endpointPath, body.model, {
                 exemptLookup: k => peakExempts.get(k) || 0,
+                holidayLookup: d => holidays.isOffDay(d),
                 nowMs: Date.now(),
             });
             if (result.error === 'ENDPOINT_NOT_FOUND') return adminJson(res, 404, result);
@@ -575,7 +580,7 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             if (body.mode === 'once') {
                 const bindingPeak = findBindingPeak(cfg, body.level, body.key);
                 if (!bindingPeak) return adminJson(res, 404, { error: '未找到该绑定的高峰配置' });
-                const exemptUntil = peak.computeOnceUntilMs(bindingPeak, Date.now());
+                const exemptUntil = peak.computeOnceUntilMs(bindingPeak, Date.now(), d => holidays.isOffDay(d));
                 peakExempts.set(body.key, exemptUntil);
                 console.log(`[${new Date().toISOString()}] 高峰赦免审计: exempt level=${body.level} key=${auditSafeKey(body.key)} mode=once until=${new Date(exemptUntil).toISOString()}`);
                 return adminJson(res, 200, { ok: true, exemptUntil });
@@ -872,7 +877,7 @@ const server = http.createServer(async (req, res) => {
         if (mapping && mapping._peak) candidates.push({ level: 'mapping', key: peak.bindingKey('mapping', endpoint.path, mapping.pattern), peak: mapping._peak });
         if (endpoint._peak) candidates.push({ level: 'endpoint', key: peak.bindingKey('endpoint', endpoint.path), peak: endpoint._peak });
         if (backendConfig._peak) candidates.push({ level: 'backend', key: peak.bindingKey('backend', targetBackendId), peak: backendConfig._peak });
-        const hit = candidates.length ? peak.pickGateHit(candidates, Date.now(), k => peakExempts.get(k) || 0) : null;
+        const hit = candidates.length ? peak.pickGateHit(candidates, Date.now(), k => peakExempts.get(k) || 0, d => holidays.isOffDay(d)) : null;
         if (hit) {
             if (cfg.log.rateLimit) {
                 const label = hit.level === 'mapping' ? `${endpoint.path} :: ${mapping.pattern}` : (hit.level === 'endpoint' ? endpoint.path : targetBackendId);
@@ -1230,4 +1235,19 @@ server.on('request', (rq, rs) => {
 server.listen(config.listen.port, config.listen.host, () => {
     console.log(`[${new Date().toISOString()}] Impersonator Proxy (Bun 极致伪装版) 启动成功`);
     console.log(`[监听地址] http://${config.listen.host}:${config.listen.port}`);
+    // 节假日日历后台拉取（peak holiday:'cn' 数据源）：启动取当年+次年，之后每 24h 硬刷新。
+    // 纯异步旁路：失败不抛出、不影响转发，闸门降级方向见 holidays.js 头注释（数据缺失照拦）
+    const holidayTick = () => {
+        const now = new Date();
+        holidays.refreshYears(now.getFullYear(), now.getFullYear() + 1).then(() => {
+            const st = holidays.status();
+            if (st.lastError) {
+                console.warn(`[${new Date().toISOString()}] 节假日日历拉取失败(holiday-cn): ${st.lastError.year} ${st.lastError.message}——按普通日照拦`);
+            } else {
+                console.log(`[${new Date().toISOString()}] 节假日日历就绪: ${st.offDays.length} 个休息日(${st.years.map(x => x.year).join('/')})`);
+            }
+        });
+    };
+    holidayTick();
+    setInterval(holidayTick, 24 * 3600 * 1000);
 });
