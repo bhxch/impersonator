@@ -1,7 +1,7 @@
 // 管理控制台 Playwright e2e:mock 上游 + impersonator 全链路。
 // 流程:登录 → 提权 → UI 新增端点 → 代理转发断言(mock 预置响应) → 批量换名生效
-//      → 抓包开窗 → 页 B 卡片/懒加载详情/JSON 虚拟滚动查看器。
-// (日志页用例 Task 9 起迁至 admin-log.spec.js)
+//      → 确认模态/叠层 Esc/脏关闭/beforeunload/Playground 模态。
+// (日志页用例 Task 9 起迁至 admin-log.spec.js;抓包全链路大用例 Task 10 起迁至 admin-capture.spec.js)
 // 用例按 serial 顺序依赖前置状态(workers=1)。
 const { test, expect, request } = require('@playwright/test');
 const fs = require('fs');
@@ -122,68 +122,10 @@ test('批量文本换名保存后映射生效', async ({ page, request: _r }) =>
     await page.locator('#ep-filter').fill('');
 });
 
-test('抓包开窗 → 代理请求 → 页 B 卡片/懒加载详情/JSON 查看器', async ({ page }) => {
-    await loginAndSudo(page, creds);
-    // 抓包控制走顶栏按钮 → #capture-modal(Task 8 模态化);状态行在模态内,顶栏徽标同步出现
-    await page.locator('#btn-capture').click();
-    await expect(page.locator('#capture-modal')).toBeVisible();
-    await page.locator('#capture-minutes').fill('1');
-    await page.locator('#capture-start').click();
-    await expect(page.locator('#capture-status')).toContainText('运行中', { timeout: 10_000 });
-    await expect(page.locator('#capture-badge')).toContainText('抓包中');
-    // Esc 关模态(无脏直关),后续用例需与 #cap-list 交互
-    await page.keyboard.press('Escape');
-    await expect(page.locator('#capture-modal')).not.toBeVisible();
-
-    // 三类请求:小 JSON(完整)、中 JSON 300KB(<1MB 不截断 → 查看器路径)、超大 3MB(截断标记)
-    await api.post(`${PROXY}/mock/e2e/chat`, {
-        headers: { authorization: 'Bearer inbound-e2e-token' },
-        data: { model: 'claude-z', messages: [] },
-    });
-    await api.get(`${PROXY}/mock/v1/__big?kb=300`);
-    await api.get(`${PROXY}/mock/v1/__big?kb=3072`);
-
-    await expect(page.locator('#cap-list .cap-item').first()).toBeVisible({ timeout: 15_000 });
-    const cards = page.locator('#cap-list .cap-item');
-    await expect(cards).toHaveCount(3, { timeout: 15_000 });
-
-    // 中 JSON 卡片:300KB 完整可 parse → JSON 虚拟滚动查看器
-    // 卡片序=完成序(chat, 300KB, 3MB);* 截断标记在隐藏节点,不能用文本过滤定位
-    const midCard = cards.nth(1);
-    await midCard.locator('.cap-expand').click();
-    // 展开默认 64KB 预览;"查看全文"按钮才挂 JSON 虚拟滚动查看器(Task 15/16 分级)
-    await midCard.locator('button', { hasText: '查看全文' }).click();
-    await expect(midCard.locator('.jv-scroller')).toBeVisible({ timeout: 15_000 });
-
-    // 虚拟滚动:DOM 行数受控(~300KB JSON ≈ 上万行,窗口+overscan 只渲染少量)
-    const rowCount = await midCard.locator('.jv-line').count();
-    expect(rowCount).toBeGreaterThan(10);
-    expect(rowCount).toBeLessThan(300);
-
-    // 滚到中部 → 窗口行内容变化(虚拟滚动生效)
-    const firstLineBefore = await midCard.locator('.jv-line').first().textContent();
-    await midCard.locator('.jv-scroller').evaluate(el => { el.scrollTop = el.scrollHeight / 2; });
-    await page.waitForTimeout(300);
-    const rows = midCard.locator('.jv-line');
-    const texts = [];
-    for (let i = 0; i < await rows.count(); i++) texts.push(await rows.nth(i).textContent());
-    expect(texts).not.toContain(firstLineBefore);
-
-    // 小 JSON 卡片:凭据掩码(原值不出现,掩码形态出现)+ 预置响应字段
-    const smallCard = cards.filter({ hasText: '/chat' }).first();
-    await smallCard.locator('.cap-expand').click();
-    await expect(smallCard).toContainText('mock-预置响应');
-    await expect(smallCard).toContainText('inbo...oken');            // maskToken 前4...后4
-    await expect(smallCard).not.toContainText('inbound-e2e-token');  // 完整值绝不出现
-
-    // 超大卡片:3MB > 1MB → 截断标记
-    const hugeCard = cards.nth(2);
-    await expect(hugeCard).toContainText('*');
-});
-
 test('抓包记录与落盘一致性(mock 侧请求计数)', async () => {
     const seen = await (await api.get(`${MOCK}/__requests`)).json();
-    expect(seen.entries.length).toBeGreaterThanOrEqual(3); // chat×3 + __big 至少
+    // 大用例(含 __big)Task 10 迁出后,本 spec 自产 2 条 chat:代理转发 + 批量换名各一发
+    expect(seen.entries.length).toBeGreaterThanOrEqual(2);
 });
 
 test('删除映射走确认模态:取消保留/确认删除', async ({ page }) => {

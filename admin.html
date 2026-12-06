@@ -62,13 +62,12 @@ h1 { font-size: 18px; margin: 0; font-weight: 600; }
 h2 { font-size: 14px; margin: 30px 0 10px; color: var(--muted); font-weight: 600; letter-spacing: 0.08em; }
 .hidden { display: none !important; }
 /* 页面分派（body[data-mode]）显隐：只对「不属于本模式」的区块补 display:none，
-   不强制显示、不碰现有 .hidden 门控。#page-content 限 config 独占；
-   #cap-block 今天仍活在 config 模式（抓包开关 .hidden 门控），故规则只压 capture
-   模式（log 模式已被 #page-content 规则覆盖），Task 10 迁移区块时翻转为终态规则；
-   #log-block 已迁出 #page-content 至 container 直下（Task 9），规则即终态接管 */
+   不强制显示、不碰现有 .hidden 门控。三区块终态各模式独占（均为 container 直下）：
+   #page-content=config、#log-block=log（Task 9 迁出）、#cap-block=capture（Task 10 迁出，
+   原 renderCaptureStreamGate 的 .hidden 门控随迁移一并退役，显隐纯靠本规则） */
 body:not([data-mode="config"]) #page-content { display: none !important; }
 body:not([data-mode="log"]) #log-block { display: none !important; }
-body[data-mode="capture"] #cap-block { display: none !important; }
+body:not([data-mode="capture"]) #cap-block { display: none !important; }
 /* #btn-playground 活在 header（三模式共享），但 Playground 依赖 config 模式拉到的端点数据
    （openPlayground → serverEndpoints），故除 config 外一律藏（Task 7） */
 body:not([data-mode="config"]) #btn-playground { display: none !important; }
@@ -296,7 +295,7 @@ body[data-mode="log"] .container { padding: 0; }
         <!-- 抓包运行徽标：仅运行中显示（renderCapture 每 tick 写「抓包中·剩余 mm:ss」），停止即隐藏 -->
         <span id="capture-badge" class="badge badge-warn hidden"></span>
         <span class="flex-spacer"></span>
-        <!-- 观测页直链（log/capture 模式页面 Task 9/10 落地前先给入口） -->
+        <!-- 观测页直链（config 页通往观测页的入口；log/capture 模式自身即目标页，经 body[data-mode] 门控隐藏） -->
         <a id="link-log" class="hdr-link" href="/_admin/log" target="_blank">日志</a>
         <a id="link-capture" class="hdr-link" href="/_admin/capture" target="_blank">请求流</a>
     </header>
@@ -311,11 +310,6 @@ body[data-mode="log"] .container { padding: 0; }
             <button type="submit" id="login-btn">登录</button>
         </form>
         <p id="login-error" class="error-line hidden"></p>
-    </div>
-
-    <!-- capture 模式占位：登录态检查通过后显示（真实区块 Task 10 迁入；log 模式 Task 9 起为 #log-block 真实区块） -->
-    <div id="mode-placeholder" class="card hidden">
-        <p class="ctrl-note">页面建设中</p>
     </div>
 
     <div id="page-content" class="hidden">
@@ -367,20 +361,6 @@ body[data-mode="log"] .container { padding: 0; }
         </div>
         <div id="endpoints-list"></div>
         <p id="endpoints-empty" class="empty-note hidden">无端点配置</p>
-
-        <div id="cap-block" class="hidden">
-            <h2>请求流</h2>
-            <div class="card">
-                <div class="cap-head">
-                    <span id="cap-active" class="badge">活跃连接 -</span>
-                    <span id="cap-status" class="ctrl-note"></span>
-                </div>
-                <p class="ctrl-note">实时流从打开本页开始（服务端内存缓冲仅在有页面轮询时填充，此前的记录只写入落盘文件）；本地最多保留 200 条，超出丢最旧</p>
-                <p id="cap-error" class="error-line hidden"></p>
-                <div id="cap-list" class="cap-list mono"></div>
-                <p id="cap-empty" class="empty-note">暂无抓包记录（实时流从打开页面开始）</p>
-            </div>
-        </div>
     </div>
 
     <!-- 日志页区块（Task 9 迁出 #page-content 至 container 直下）：仅 log 模式显示（顶部
@@ -416,6 +396,24 @@ body[data-mode="log"] .container { padding: 0; }
             <div id="log-stream" class="log-stream mono"></div>
             <p id="log-empty" class="empty-note hidden"></p>
             <p id="log-count" class="ctrl-note"></p>
+        </div>
+    </div>
+
+    <!-- 请求流页区块（Task 10 迁出 #page-content 至 container 直下，结构对齐 #log-block）：
+         仅 capture 模式显示（顶部 body[data-mode] 门控），无 .hidden 门控。状态行/顶栏徽标由
+         stream 轮询的 enabled/expiresAt 驱动（applyCaptureStreamState），空态两支按 config 的
+         capture.available 分流（updateCaptureEmptyState，经 updateCapMeta 路由） -->
+    <div id="cap-block">
+        <h2>请求流</h2>
+        <div class="card">
+            <div class="cap-head">
+                <span id="cap-active" class="badge">活跃连接 -</span>
+                <span id="cap-status" class="ctrl-note"></span>
+            </div>
+            <p class="ctrl-note">实时流从打开本页开始（服务端内存缓冲仅在有页面轮询时填充，此前的记录只写入落盘文件）；本地最多保留 200 条，超出丢最旧</p>
+            <p id="cap-error" class="error-line hidden"></p>
+            <div id="cap-list" class="cap-list mono"></div>
+            <p id="cap-empty" class="empty-note">暂无抓包记录（实时流从打开页面开始）</p>
         </div>
     </div>
 </div>
@@ -603,7 +601,6 @@ body[data-mode="log"] .container { padding: 0; }
     var loginBtn = document.getElementById('login-btn');
     var loginError = document.getElementById('login-error');
     var pageContent = document.getElementById('page-content');
-    var modePlaceholder = document.getElementById('mode-placeholder');
     var logBlock = document.getElementById('log-block'); // log 模式全高区块（Task 9 迁出 #page-content）
     var globalError = document.getElementById('global-error');
 
@@ -1153,9 +1150,8 @@ body[data-mode="log"] .container { padding: 0; }
     function renderAdminState() {
         renderBadge();
         renderSudo();
-        renderCapture();
+        renderCapture(); // 顶栏 #btn-capture/#capture-badge 与模态控件门控（请求流视图已迁出，Task 10）
         renderEditGate();
-        renderCaptureStreamGate();
         renderPeakPanel(); // 高峰状态面板（区块 13）：每 tick 重算状态本地判定
     }
 
@@ -1193,7 +1189,12 @@ body[data-mode="log"] .container { padding: 0; }
             if (res.status === 200 && res.data && res.data.ok) {
                 sudoPassword.value = '';
                 closeModal(sudoModal); // 提权成功即收模态（徽标承担状态展示）；未入栈时仅确保隐藏
-                await loadConfig(); // 立即重拉 config：徽标倒计时 + 抓包区解除只读
+                if (ADMIN_MODE === 'config') {
+                    await loadConfig(); // 立即重拉 config：徽标倒计时 + 模态控件门控即时刷新
+                } else if (captureConfigPoller) {
+                    // capture 页（Task 10）：config 慢轮询立即重拉，徽标/提权态不等下一个 5s tick
+                    captureConfigPoller.refreshNow();
+                }
             } else if (res.status === 401) {
                 setError(sudoError, '口令错误');
             } else if (res.status === 429) {
@@ -2346,7 +2347,8 @@ body[data-mode="log"] .container { padding: 0; }
                 show(globalError);
             }
             ensureTicker();
-            // 日志轮询不再挂 config 页（Task 9）：log 模式由 resumeLogPage 起表，config 页只看请求流
+            // 日志/请求流轮询均不挂 config 页（Task 9/10）：log 页由 resumeLogPage 起表，
+            // capture 页由 resumeCapturePage 的 startConfigPoller 首拉 + onCaptureConfig 起流轮询
             return;
         }
         if (res.status === 401) {
@@ -2372,7 +2374,8 @@ body[data-mode="log"] .container { padding: 0; }
         setError(globalError, '加载配置失败（HTTP ' + res.status + '）', res.data);
     }
 
-    // --- log/capture 页骨架：共享登录态检查（401 → 登录卡；成功回调按模式恢复真实区块） ---
+    // --- log 页 boot（Task 10 起 capture 页 boot 由 startConfigPoller 首拉承担，本函数仅 log 消费）：
+    // 共享登录态检查（401 → 登录卡；200 → 调用方 resumeLogPage 接管收卡/亮区块/起轮询） ---
     async function bootModePage() {
         hide(globalError);
         var res;
@@ -2384,19 +2387,39 @@ body[data-mode="log"] .container { padding: 0; }
             return false;
         }
         if (res.status === 401) {
-            hide(modePlaceholder);
             show(authCard);
             passwordInput.focus();
             return false;
         }
-        if (res.status === 200) {
-            hide(authCard);
-            // capture 沿用占位到 Task 10 迁入真实区块；log 模式的真实区块由 resumeLogPage 接管
-            if (ADMIN_MODE === 'capture') show(modePlaceholder);
-            return true;
-        }
+        if (res.status === 200) return true; // 收登录卡/亮区块由 resumeLogPage 统一承担
         setError(globalError, '加载配置失败（HTTP ' + res.status + '）', res.data);
         return false;
+    }
+
+    // 请求流页登录成功恢复（wireLoginCard onAuthed → bootCurrentMode；含 401 中断后的原地恢复）：
+    // 收登录卡、清轮询错误横幅、重启 config 慢轮询。区块点亮与流轮询由 poller 的 200 回调
+    //（onCaptureConfig → show(capBlock) + ensureCapPoller）承担，boot 语义单出处不双写；
+    // ensureCaptureConfigPoller 无条件重启（旧句柄可能已被 401 内停，先 stop 防叠加）
+    function resumeCapturePage() {
+        hide(authCard);
+        hide(globalError);
+        clearCapError();
+        ensureCaptureConfigPoller();
+    }
+
+    function initLogPage() {
+        return bootModePage().then(function (ok) { if (ok) resumeLogPage(); });
+    }
+    // boot = startConfigPoller 首拉（401 → 登录卡；200 → applyAdminState + renderBadge +
+    // onCaptureConfig）；恢复与首发共用同一入口
+    function initCapturePage() { resumeCapturePage(); }
+
+    // 登录成功后的恢复按当前模式分派：config 走完整 loadConfig，log 原地恢复日志轮询，
+    // capture 原地恢复 config 慢轮询 + 流轮询（onCaptureConfig 承担）
+    function bootCurrentMode() {
+        if (ADMIN_MODE === 'config') return loadConfig();
+        if (ADMIN_MODE === 'log') return resumeLogPage();
+        return resumeCapturePage();
     }
 
     // 日志页启动成功/登录成功的恢复路径（含 401 中断后的原地恢复）：收登录卡、亮区块、
@@ -2405,26 +2428,12 @@ body[data-mode="log"] .container { padding: 0; }
     function resumeLogPage() {
         hide(authCard);
         hide(globalError);
-        show(logBlock);        // 401 中断时区块被收起，恢复时亮回（常规路径本就门控可见，幂等）
-        hide(modePlaceholder); // 占位退役：log 模式不再使用（capture 仍用）
+        show(logBlock);   // 401 中断时区块被收起，恢复时亮回（常规路径本就门控可见，幂等）
         clearLogError();
         loadLogPrefs();        // 先应用偏好再重绘：DOM 即时反映已存筛选，不等首个 2s 轮询
         rerenderLog();
         ensureLogPoller();
         pollLogs();
-    }
-
-    function initLogPage() {
-        return bootModePage().then(function (ok) { if (ok) resumeLogPage(); });
-    }
-    function initCapturePage() { return bootModePage(); }
-
-    // 登录成功后的恢复按当前模式分派：config 走完整 loadConfig，log 原地恢复轮询，
-    // capture 只重跑登录态检查（Task 10 迁真实区块后换恢复逻辑）
-    function bootCurrentMode() {
-        if (ADMIN_MODE === 'config') return loadConfig();
-        if (ADMIN_MODE === 'log') return resumeLogPage();
-        return bootModePage();
     }
 
     // --- 页面入口分派（命名总表）：config 模式行为与分派引入前完全一致 ---
@@ -2469,6 +2478,44 @@ body[data-mode="log"] .container { padding: 0; }
         });
     }
     wireLoginCard(bootCurrentMode);
+
+    // --- 共享 config 慢轮询（命名总表 startConfigPoller）：boot 首拉承担登录态检查
+    //（401 → 停表出共享登录卡，登录成功经 wireLoginCard(onAuthed) 原地恢复；200 →
+    // applyAdminState + renderBadge + onUpdate），随后 setInterval 慢频重拉；非 200 与
+    // 网络异常一律静默跳过（下轮自愈，命名总表「连续失败静默重试」）。inFlight 防重入
+    //（慢响应不堆叠请求）；refreshNow 供提权成功等需即时刷新的场景复用。
+    // Task 10 capture 页唯一消费者，签名按命名总表保持通用
+    function startConfigPoller(intervalMs, onUpdate) {
+        var timer = null;
+        var inFlight = false;
+        async function pollOnce() {
+            if (inFlight) return;
+            inFlight = true;
+            try {
+                var res = await fetchJSON('/_admin/api/config');
+                if (res.status === 401) { // 会话过期（§5.3 401 统一）：停表 + 出共享登录卡
+                    stop();
+                    show(authCard);
+                    passwordInput.focus();
+                    return;
+                }
+                if (res.status === 200 && res.data) {
+                    applyAdminState(res.data);
+                    renderBadge();
+                    onUpdate(res.data);
+                }
+            } catch (e) { /* 静默重试：下轮自愈 */ } finally {
+                inFlight = false;
+            }
+        }
+        function stop() {
+            if (timer) { clearInterval(timer); timer = null; }
+        }
+        stop();     // 双起防御：复用入口（登录恢复）先清旧表再起
+        pollOnce(); // boot 首拉，成功即回调 onUpdate（区块点亮/起流轮询由消费方承担）
+        timer = setInterval(pollOnce, intervalMs);
+        return { stop: stop, refreshNow: pollOnce };
+    }
 
     pgBtn.addEventListener('click', function () { doResolve(); });
     pgModel.addEventListener('keydown', function (ev) {
@@ -2937,9 +2984,14 @@ body[data-mode="log"] .container { padding: 0; }
     });
 
     // --- 区块 12：请求流视图（GET capture/stream 元数据增量 + 懒加载 capture/detail） ---
-    // 与日志轮询同模式：单例 2s 定时器、401 停表、连续失败只提示一次、纪元倒退清空重拉。
-    // 区块显隐由 state.captureEnabled 驱动（renderCaptureStreamGate，随 renderAdminState
-    // 每 tick 走）：抓包关闭即隐藏区块并停轮询——页面轮询本身是服务端内存缓冲的惰性开关。
+    // Task 10 起宿主为 /_admin/capture 请求流页：区块显隐纯靠 body[data-mode] CSS 门控
+    //（capture 模式恒显），config 页不再承载本视图也不再起本轮询。与日志轮询同模式：
+    // 单例 2s 定时器、401 出共享登录卡、连续失败只提示一次、纪元倒退清空重拉。
+    // 运行态（#cap-status/顶栏 #capture-badge/流渲染）由 stream 响应新增的 enabled/expiresAt
+    // 驱动（applyCaptureStreamState，spec §5.7 观测页状态唯一来源）；关闭态保持轮询等开启
+    //（只读一个状态位，页面轮询本身是服务端内存缓冲的惰性开关），空态文案按 config 的
+    // capture.available 分两支（updateCapMeta → updateCaptureEmptyState）。sudo 徽标三态由
+    // config 慢轮询（startConfigPoller，5s）承担，与本流轮询互不触碰对方状态。
     var CAP_CAP = 200;                      // 本地缓存上限：超出丢最旧（UI 注明）
     var CAP_POLL_MS = 2000;
     var CAP_PREVIEW = 64 * 1024;            // 单侧 body 预览长度（字符）
@@ -2955,7 +3007,9 @@ body[data-mode="log"] .container { padding: 0; }
     var capExpanded = new Set();    // 当前展开的 id 集合（重绘时恢复详情区）
     var capDetailCache = new Map(); // id → 详情记录（插入序即近期序，命中重插刷新）
     var capLastSudoLive = null;     // sudo 翻转检测（翻转即收起全部已展开详情并重绘）
+    var capStreamRunning = false;   // stream enabled/expiresAt 推算的运行态（本页状态/徽标唯一来源）
     var capEpoch = 0;               // 纪元代：lastSeq 倒退清空重拉时自增，丢弃跨越重置的在途详情响应
+    var captureConfigPoller = null; // capture 页 config 慢轮询句柄（startConfigPoller 返回值）
 
     var capBlock = document.getElementById('cap-block');
     var capActive = document.getElementById('cap-active');
@@ -3016,8 +3070,88 @@ body[data-mode="log"] .container { padding: 0; }
         hide(capErrorLine);
     }
 
+    // 空态文案单一路由：关闭态（stream 未运行）走 spec §5.7 两支；运行中回落「暂无记录」常规态
+    //（textContent 复位顺带清掉关闭态可能残留的引导链接）。所有显隐/文案改写统一经此
     function updateCapMeta() {
-        if (capEntries.length === 0) show(capEmpty); else hide(capEmpty);
+        if (!capStreamRunning) { updateCaptureEmptyState(); return; }
+        if (capEntries.length === 0) {
+            capEmpty.textContent = '暂无抓包记录（实时流从打开页面开始）';
+            show(capEmpty);
+        } else {
+            hide(capEmpty);
+        }
+    }
+
+    // 空态两支（spec §5.7，以 config 的 capture.available 区分，避免死胡同引导）：
+    // available=false → 未配 CAPTURE_DIR 说明文案（无链接，配置页此时本就隐藏抓包按钮）；
+    // 否则 → 引导去配置页顶栏「抓包」开启（附配置页新开链接）。纯 DOM API（textContent +
+    // createElement），零 innerHTML（XSS 纪律同全局注释）；链接重建前 textContent 复位，
+    // 任意时刻至多一枚 #link-config
+    function updateCaptureEmptyState() {
+        if (!state.captureAvailable) {
+            capEmpty.textContent = '服务端未配置 CAPTURE_DIR，无法开启抓包';
+        } else {
+            capEmpty.textContent = '抓包未开启——到配置页顶栏「抓包」开启';
+            capEmpty.appendChild(document.createTextNode(' '));
+            var link = document.createElement('a');
+            link.id = 'link-config';
+            link.href = '/_admin';
+            link.target = '_blank';
+            link.textContent = '配置页';
+            capEmpty.appendChild(link);
+        }
+        show(capEmpty);
+    }
+
+    // capture 页 config 慢轮询 200 回调（boot 与每 5s tick 共用）：徽标已由 poller 刷新，
+    // 这里管区块点亮（401 中断后被收起时恢复）与空态文案（available 翻转 ≤5s 修正），
+    // 并保证流轮询存活（单例幂等；被 401 停表后随下一个 config 200 自愈重启）
+    function onCaptureConfig() {
+        show(capBlock);
+        updateCapMeta();
+        ensureCapPoller();
+    }
+
+    function ensureCaptureConfigPoller() {
+        // 无条件重启：旧句柄可能已被 401 内部 stop，先 stop 再起新表，保证任意时刻至多一张
+        if (captureConfigPoller) captureConfigPoller.stop();
+        captureConfigPoller = startConfigPoller(5000, onCaptureConfig);
+    }
+
+    // 401 统一落点（stream 轮询 / detail 拉取探测到时）：停双表 + 收区块 + 出共享登录卡。
+    // 登录成功经 wireLoginCard(onAuthed) → bootCurrentMode → resumeCapturePage 原地恢复
+    function captureEnterLogin() {
+        stopCapPoller();
+        if (captureConfigPoller) { captureConfigPoller.stop(); captureConfigPoller = null; }
+        clearCapError();
+        hide(capBlock);
+        show(authCard);
+        passwordInput.focus();
+    }
+
+    // stream 状态字段消费（Task 1 产出，spec §5.7 观测页状态/徽标唯一来源）：enabled +
+    // expiresAt 本地推算运行态，驱动 #cap-status「运行中·剩余 mm:ss」与顶栏 #capture-badge
+    //「抓包中·剩余 mm:ss」（随流轮询每 2s 重算，非 1s ticker）。翻转沿同步流视图：
+    // 开→关清列表为空态（capEntries 缓存保留，仅停渲染），关→开从缓存重绘续显
+    function applyCaptureStreamState(enabled, expiresAtMs) {
+        var running = !!enabled && expiresAtMs > Date.now();
+        if (running) {
+            setText(capStatus, '运行中·剩余 ' + fmtMMSS(expiresAtMs - Date.now()));
+            setText(captureBadge, '抓包中·剩余 ' + fmtMMSS(expiresAtMs - Date.now()));
+            show(captureBadge);
+        } else {
+            setText(capStatus, '');
+            hide(captureBadge);
+        }
+        if (running !== capStreamRunning) {
+            capStreamRunning = running;
+            if (running) {
+                rerenderCapList(); // 关→开：缓存续显（内含 updateCapMeta）
+            } else {
+                capList.textContent = ''; // 开→关：停流渲染，空态两支接管
+                updateCapMeta();
+            }
+        }
     }
 
     // 服务端元数据行白名单整形入库（异常结构静默丢弃）；返回 {added, trimmed}——
@@ -3403,13 +3537,9 @@ body[data-mode="log"] .container { padding: 0; }
         detail.appendChild(el('p', 'muted', '详情加载中…'));
         try {
             var res = await fetchJSON('/_admin/api/capture/detail?id=' + e.id);
-            if (res.status === 401) { // 会话过期：停轮询（loadConfig 401 分支亦兜底）
-                stopCapPoller();
-                setCapError('会话已过期，请刷新页面重新登录');
-                if (detail.isConnected) {
-                    detail.textContent = '';
-                    detail.appendChild(el('p', 'muted', '会话已过期'));
-                }
+            if (res.status === 401) { // 会话过期（§5.3 401 统一）：停双表 + 出共享登录卡，
+                // 登录成功经 resumeCapturePage 原地恢复（Task 10 起 401 不再落错误横幅）
+                captureEnterLogin();
                 return;
             }
             if (res.status === 403) { // 未提权/已过期：弹提权模态 + 明示受限
@@ -3481,6 +3611,7 @@ body[data-mode="log"] .container { padding: 0; }
         var btn = el('button', 'btn-sm cap-expand', expanded ? '收起' : '展开');
         btn.type = 'button';
         btn.disabled = !sudoLive(); // detail 属 sudo 门禁：过期即禁用，仅剩元数据行
+        btn.title = '需提权后查看完整报文'; // 发现⑮：禁用原因就地可发现（启用态保留无害）
         var detail = el('div', 'cap-detail hidden');
         btn.addEventListener('click', function () {
             if (capExpanded.has(e.id)) {
@@ -3545,9 +3676,9 @@ body[data-mode="log"] .container { padding: 0; }
         capFetching = true;
         try {
             var res = await fetchJSON('/_admin/api/capture/stream?since=' + (capSince === null ? 0 : capSince));
-            if (res.status === 401) { // 会话过期：停表提示一次（loadConfig 401 分支亦兜底停表）
-                stopCapPoller();
-                setCapError('会话已过期，请刷新页面重新登录');
+            if (res.status === 401) { // 会话过期（§5.3 401 统一）：停双表 + 收区块 + 出共享登录卡，
+                // 登录成功经 wireLoginCard(onAuthed) → resumeCapturePage 原地恢复（Task 10）
+                captureEnterLogin();
                 return;
             }
             if (res.status !== 200 || !res.data || !Array.isArray(res.data.entries)) {
@@ -3559,6 +3690,16 @@ body[data-mode="log"] .container { padding: 0; }
                 capActive.textContent = '活跃连接 ' + (typeof res.data.activeConnections === 'number'
                     && isFinite(res.data.activeConnections) ? res.data.activeConnections : '-');
             }
+            // stream 状态字段先行消费：翻转沿在入库/渲染前生效，后随视图操作都在其语义内
+            applyCaptureStreamState(res.data.enabled, toMs(res.data.expiresAt || 0));
+            // sudo 翻转检测（原 renderCaptureStreamGate 每 tick 逻辑迁入，config 页职责随迁移上收）：
+            // 翻转即收起全部已展开详情并重绘（新状态下重开按钮可用性已重建）
+            var live = sudoLive();
+            if (capLastSudoLive !== null && capLastSudoLive !== live) {
+                capExpanded.clear();
+                rerenderCapList();
+            }
+            capLastSudoLive = live;
             var lastSeq = typeof res.data.lastSeq === 'number' && isFinite(res.data.lastSeq)
                 ? res.data.lastSeq : null;
             // seq 纪元倒退（服务端进程重启缓冲清空）：本地视图与详情缓存（id 同样归零，
@@ -3575,8 +3716,10 @@ body[data-mode="log"] .container { padding: 0; }
             var ingested = ingestCapEntries(res.data.entries);
             if (lastSeq !== null) capSince = Math.max(capSince, lastSeq);
             else if (ingested.added.length) capSince = Math.max(capSince, ingested.added[ingested.added.length - 1].seq);
-            if (ingested.trimmed) pruneCapDomStart(ingested.removed); // 裁剪走增量裁首，不全量重建
-            appendCapRows(ingested.added);
+            if (capStreamRunning) { // 关闭态只进缓存与游标、不渲染（DOM 已是空态，重开翻转沿续显）
+                if (ingested.trimmed) pruneCapDomStart(ingested.removed); // 裁剪走增量裁首，不全量重建
+                appendCapRows(ingested.added);
+            }
         } catch (e) {
             capFailMsg('抓包流拉取失败（' + e.message + '），将持续重试');
         } finally {
@@ -3588,27 +3731,6 @@ body[data-mode="log"] .container { padding: 0; }
         if (capTimer) return; // 单一 2s 定时器：已存在则复用，绝不叠加
         capTimer = setInterval(pollCapture, CAP_POLL_MS);
         pollCapture(); // 起表即拉一次
-    }
-
-    // 区块显隐 + 状态行 + sudo 翻转处理（renderAdminState 每 tick 走）：
-    // capture.enabled===true 显示区块并起轮询；关闭即隐藏停表（已加载数据保留在内存，
-    // 重开后随缓冲续显）；sudo 翻转即收起全部展开（新状态下重开按钮可用性已重建）
-    function renderCaptureStreamGate() {
-        var on = !!state.captureEnabled;
-        setHidden(capBlock, !on);
-        if (!on) {
-            stopCapPoller();
-            capLastSudoLive = null;
-            return;
-        }
-        setText(capStatus, '运行中·剩余 ' + fmtMMSS(state.captureExpiresAtMs - Date.now()));
-        var live = sudoLive();
-        if (capLastSudoLive !== null && capLastSudoLive !== live) {
-            capExpanded.clear();
-            rerenderCapList();
-        }
-        capLastSudoLive = live;
-        ensureCapPoller();
     }
 
     // --- 区块 13：高峰时段状态面板（peak.bindings 只读展示 + 赦免/撤销操作） ---
@@ -3896,12 +4018,10 @@ body[data-mode="log"] .container { padding: 0; }
 
     // exempt/revoke 共用：POST + 成功后 loadConfig 刷新面板（赦免状态经 config 回读）。
     // 403（未提权/过期）由 fetchJSON 全局挂钩自动弹提权表单；400 的服务端 error 随前缀展示。
-    // loadConfig 会连带 hide(pgResult)，赦免动作不应藏掉刚看到的 Playground 判定行：
-    // 调 loadConfig 前记录可见性，成功刷新后按原样恢复，并在判定行旁补一句
-    // 「请重新解析刷新判定」的提示（判定行内容是赦免动作前的模拟输出，已滞后）
+    //（原「Playground 判定行恢复」支路已随 Task 7 模态化删除：模态直关后 loadConfig 的
+    // hide(pgResult) 不再产生跨区块观感问题，判定行随下次解析自然刷新）
     async function peakPost(path, body, failPrefix) {
         hide(peakError);
-        var pgWasVisible = !pgResult.classList.contains('hidden');
         var res;
         try {
             res = await fetchJSON(path, {
@@ -3922,13 +4042,6 @@ body[data-mode="log"] .container { padding: 0; }
             return;
         }
         await loadConfig();
-        if (pgWasVisible) {
-            show(pgResult);
-            // C5：连续赦免不重复堆叠提示——追加前移除旧提示节点
-            var oldHint = pgPeak.querySelector('.peak-reshow-note');
-            if (oldHint) oldHint.remove();
-            pgPeak.appendChild(el('span', 'ctrl-note muted peak-reshow-note', '（赦免后请重新解析刷新判定）'));
-        }
     }
 
     if (ADMIN_MODE === 'config') {
