@@ -65,13 +65,17 @@ h2 { font-size: 14px; margin: 30px 0 10px; color: var(--muted); font-weight: 600
    不强制显示、不碰现有 .hidden 门控。#page-content 限 config 独占；
    #cap-block 今天仍活在 config 模式（抓包开关 .hidden 门控），故规则只压 capture
    模式（log 模式已被 #page-content 规则覆盖），Task 10 迁移区块时翻转为终态规则；
-   #log-block 区块 Task 9 才迁出 #page-content，规则先立好届时接管 */
+   #log-block 已迁出 #page-content 至 container 直下（Task 9），规则即终态接管 */
 body:not([data-mode="config"]) #page-content { display: none !important; }
 body:not([data-mode="log"]) #log-block { display: none !important; }
 body[data-mode="capture"] #cap-block { display: none !important; }
 /* #btn-playground 活在 header（三模式共享），但 Playground 依赖 config 模式拉到的端点数据
    （openPlayground → serverEndpoints），故除 config 外一律藏（Task 7） */
 body:not([data-mode="config"]) #btn-playground { display: none !important; }
+/* 日志页无 sudo 门禁功能（spec §5.3）：徽标藏（该页不做提权/编辑） */
+body[data-mode="log"] #sudo-badge { display: none !important; }
+/* 顶栏观测链接是 config 页通往观测页的入口；log/capture 页自身即目标页，直链无意义 */
+body:not([data-mode="config"]) #link-log, body:not([data-mode="config"]) #link-capture { display: none !important; }
 .muted { color: var(--muted); }
 .card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
 .badge {
@@ -218,11 +222,22 @@ input[type="checkbox"], input[type="radio"] {
 .log-lv-info { border-left-color: var(--border); }
 .log-lv-warn { border-left-color: var(--warn-fg); }
 .log-lv-error { border-left-color: var(--danger-fg); }
-.log-time { color: var(--muted); }
+.log-time { color: var(--muted); margin-right: 5px; } /* 时间戳无方括号（e2e 精确匹配），间隔由 margin 承担 */
 .log-level { color: var(--muted); margin: 0 3px 0 5px; }
 .log-lv-warn .log-level { color: var(--warn-fg); }
 .log-lv-error .log-level { color: var(--danger-fg); }
 .log-line strong { font-weight: 700; }
+/* 日志页全高布局（Task 9）：#log-block 自身接管 container 观感（1100px 居中 + 24/16 留白），
+   log 模式下 container 让出 padding，height:100vh 恰满视口、页面不生滚动。
+   区块仅 log 模式显示（顶部 mode 门控 display:none!important 压制），故 display:flex 直接写 */
+body[data-mode="log"] .container { padding: 0; }
+#log-block {
+    display: flex; flex-direction: column; height: 100vh;
+    padding: 24px 16px; max-width: 1100px; margin: 0 auto; box-sizing: border-box;
+}
+#log-block .card { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+#log-block .log-stream { flex: 1; max-height: none; }
+#log-search { width: 180px; padding: 3px 10px; font-size: 12px; }
 /* 请求流视图 */
 .cap-head { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; margin-bottom: 8px; }
 .cap-list { max-height: 480px; overflow-y: auto; }
@@ -298,7 +313,7 @@ input[type="checkbox"], input[type="radio"] {
         <p id="login-error" class="error-line hidden"></p>
     </div>
 
-    <!-- log/capture 模式占位：登录态检查通过后显示（真实区块 Task 9/10 迁入） -->
+    <!-- capture 模式占位：登录态检查通过后显示（真实区块 Task 10 迁入；log 模式 Task 9 起为 #log-block 真实区块） -->
     <div id="mode-placeholder" class="card hidden">
         <p class="ctrl-note">页面建设中</p>
     </div>
@@ -353,34 +368,6 @@ input[type="checkbox"], input[type="radio"] {
         <div id="endpoints-list"></div>
         <p id="endpoints-empty" class="empty-note hidden">无端点配置</p>
 
-        <h2>日志</h2>
-        <div class="card">
-            <p class="ctrl-note">页面仅保留最近 5000 条（进程内存缓冲，超出丢最旧），完整日志见 journald</p>
-            <div class="log-filters">
-                <label><input type="checkbox" id="log-lvl-info" checked> info</label>
-                <label><input type="checkbox" id="log-lvl-warn" checked> warn</label>
-                <label><input type="checkbox" id="log-lvl-error" checked> error</label>
-                <span class="log-filter-sep" aria-hidden="true"></span>
-                <label><input type="checkbox" id="log-type-mapping" checked> 模型映射</label>
-                <label><input type="checkbox" id="log-type-proto" checked> 协议转换</label>
-                <label><input type="checkbox" id="log-type-ratelimit" checked> 限流</label>
-                <label><input type="checkbox" id="log-type-endpoint" checked> 端点变更</label>
-                <label><input type="checkbox" id="log-type-auth" checked> 鉴权变更</label>
-                <label><input type="checkbox" id="log-type-reload" checked> 配置重载</label>
-                <label><input type="checkbox" id="log-type-capture" checked> 抓包</label>
-                <label><input type="checkbox" id="log-type-audit" checked> 审计</label>
-                <label><input type="checkbox" id="log-type-other" checked> 其他</label>
-                <span class="flex-spacer"></span>
-                <label><input type="checkbox" id="log-autoscroll" checked> 自动滚底</label>
-                <button type="button" id="log-pause" class="btn-sm">暂停</button>
-                <button type="button" id="log-clear" class="btn-sm btn-plain">清屏</button>
-            </div>
-            <p id="log-error" class="error-line hidden"></p>
-            <div id="log-stream" class="log-stream mono"></div>
-            <p id="log-empty" class="empty-note hidden"></p>
-            <p id="log-count" class="ctrl-note"></p>
-        </div>
-
         <div id="cap-block" class="hidden">
             <h2>请求流</h2>
             <div class="card">
@@ -393,6 +380,42 @@ input[type="checkbox"], input[type="radio"] {
                 <div id="cap-list" class="cap-list mono"></div>
                 <p id="cap-empty" class="empty-note">暂无抓包记录（实时流从打开页面开始）</p>
             </div>
+        </div>
+    </div>
+
+    <!-- 日志页区块（Task 9 迁出 #page-content 至 container 直下）：仅 log 模式显示（顶部
+         body[data-mode] 门控），全高布局见样式注释。筛选行 = 级别组尾/类型组尾「全选/全不选」
+         开关 + 文本搜索；勾选/搜索/滚底偏好持久化 localStorage impersonator.log.filters -->
+    <div id="log-block">
+        <h2>日志</h2>
+        <div class="card">
+            <p class="ctrl-note">页面仅保留最近 5000 条（进程内存缓冲，超出丢最旧），完整日志见 journald</p>
+            <div class="log-filters">
+                <label><input type="checkbox" id="log-lvl-info" checked> info</label>
+                <label><input type="checkbox" id="log-lvl-warn" checked> warn</label>
+                <label><input type="checkbox" id="log-lvl-error" checked> error</label>
+                <button type="button" id="log-lvl-all" class="btn-sm btn-plain">全选/全不选</button>
+                <span class="log-filter-sep" aria-hidden="true"></span>
+                <label><input type="checkbox" id="log-type-mapping" checked> 模型映射</label>
+                <label><input type="checkbox" id="log-type-proto" checked> 协议转换</label>
+                <label><input type="checkbox" id="log-type-ratelimit" checked> 限流</label>
+                <label><input type="checkbox" id="log-type-endpoint" checked> 端点变更</label>
+                <label><input type="checkbox" id="log-type-auth" checked> 鉴权变更</label>
+                <label><input type="checkbox" id="log-type-reload" checked> 配置重载</label>
+                <label><input type="checkbox" id="log-type-capture" checked> 抓包</label>
+                <label><input type="checkbox" id="log-type-audit" checked> 审计</label>
+                <label><input type="checkbox" id="log-type-other" checked> 其他</label>
+                <button type="button" id="log-type-all" class="btn-sm btn-plain">全选/全不选</button>
+                <input type="text" id="log-search" placeholder="搜索消息…" aria-label="搜索日志消息">
+                <span class="flex-spacer"></span>
+                <label><input type="checkbox" id="log-autoscroll" checked> 自动滚底</label>
+                <button type="button" id="log-pause" class="btn-sm">暂停</button>
+                <button type="button" id="log-clear" class="btn-sm btn-plain">清屏</button>
+            </div>
+            <p id="log-error" class="error-line hidden"></p>
+            <div id="log-stream" class="log-stream mono"></div>
+            <p id="log-empty" class="empty-note hidden"></p>
+            <p id="log-count" class="ctrl-note"></p>
         </div>
     </div>
 </div>
@@ -581,6 +604,7 @@ input[type="checkbox"], input[type="radio"] {
     var loginError = document.getElementById('login-error');
     var pageContent = document.getElementById('page-content');
     var modePlaceholder = document.getElementById('mode-placeholder');
+    var logBlock = document.getElementById('log-block'); // log 模式全高区块（Task 9 迁出 #page-content）
     var globalError = document.getElementById('global-error');
 
     var backendsTable = document.getElementById('backends-table');
@@ -2322,7 +2346,7 @@ input[type="checkbox"], input[type="radio"] {
                 show(globalError);
             }
             ensureTicker();
-            ensureLogPoller(); // 日志 2s 增量轮询（单例，401/登出时由 stopLogPoller 停表）
+            // 日志轮询不再挂 config 页（Task 9）：log 模式由 resumeLogPage 起表，config 页只看请求流
             return;
         }
         if (res.status === 401) {
@@ -2348,7 +2372,7 @@ input[type="checkbox"], input[type="radio"] {
         setError(globalError, '加载配置失败（HTTP ' + res.status + '）', res.data);
     }
 
-    // --- log/capture 页骨架：共享登录态检查 + 占位（真实区块逻辑 Task 9/10 迁入） ---
+    // --- log/capture 页骨架：共享登录态检查（401 → 登录卡；成功回调按模式恢复真实区块） ---
     async function bootModePage() {
         hide(globalError);
         var res;
@@ -2357,27 +2381,49 @@ input[type="checkbox"], input[type="radio"] {
         } catch (e) {
             globalError.textContent = e.message;
             show(globalError);
-            return;
+            return false;
         }
         if (res.status === 401) {
             hide(modePlaceholder);
             show(authCard);
             passwordInput.focus();
-            return;
+            return false;
         }
         if (res.status === 200) {
             hide(authCard);
-            show(modePlaceholder); // 页面建设中
-            return;
+            // capture 沿用占位到 Task 10 迁入真实区块；log 模式的真实区块由 resumeLogPage 接管
+            if (ADMIN_MODE === 'capture') show(modePlaceholder);
+            return true;
         }
         setError(globalError, '加载配置失败（HTTP ' + res.status + '）', res.data);
+        return false;
     }
-    function initLogPage() { return bootModePage(); }
+
+    // 日志页启动成功/登录成功的恢复路径（含 401 中断后的原地恢复）：收登录卡、亮区块、
+    // 载偏好、重启轮询。ensureLogPoller 单例（logTimer 已被 401 停表置空）保证恢复不双起；
+    // 紧随的 pollLogs 在 ensureLogPoller 起表即拉的前提下被 logFetching 防重入吞掉，仅作兜底
+    function resumeLogPage() {
+        hide(authCard);
+        hide(globalError);
+        show(logBlock);        // 401 中断时区块被收起，恢复时亮回（常规路径本就门控可见，幂等）
+        hide(modePlaceholder); // 占位退役：log 模式不再使用（capture 仍用）
+        clearLogError();
+        loadLogPrefs();        // 先应用偏好再重绘：DOM 即时反映已存筛选，不等首个 2s 轮询
+        rerenderLog();
+        ensureLogPoller();
+        pollLogs();
+    }
+
+    function initLogPage() {
+        return bootModePage().then(function (ok) { if (ok) resumeLogPage(); });
+    }
     function initCapturePage() { return bootModePage(); }
 
-    // 登录成功后的重查按当前模式分派：config 走完整 loadConfig，log/capture 只重跑登录态检查
+    // 登录成功后的恢复按当前模式分派：config 走完整 loadConfig，log 原地恢复轮询，
+    // capture 只重跑登录态检查（Task 10 迁真实区块后换恢复逻辑）
     function bootCurrentMode() {
         if (ADMIN_MODE === 'config') return loadConfig();
+        if (ADMIN_MODE === 'log') return resumeLogPage();
         return bootModePage();
     }
 
@@ -2386,37 +2432,43 @@ input[type="checkbox"], input[type="radio"] {
         loadConfig();
     }
 
-    loginForm.addEventListener('submit', async function (ev) {
-        ev.preventDefault();
-        hide(loginError);
-        loginBtn.disabled = true;
-        loginBtn.textContent = '登录中…';
-        try {
-            var res = await fetchJSON('/_admin/api/login', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ password: passwordInput.value }),
-            });
-            if (res.status === 200) {
-                passwordInput.value = '';
-                await bootCurrentMode();
-            } else if (res.status === 401) {
-                loginError.textContent = '口令错误';
+    // 登录卡提交接线参数化（Task 9 wireLoginCard(onAuthed)，Task 10 capture 复用同款）：
+    // POST login 成功后回调 onAuthed()——config 页经 bootCurrentMode 即 loadConfig，log 页
+    // 即 resumeLogPage；按钮忙态（禁用+文案）保留在本体，不进回调
+    function wireLoginCard(onAuthed) {
+        loginForm.addEventListener('submit', async function (ev) {
+            ev.preventDefault();
+            hide(loginError);
+            loginBtn.disabled = true;
+            loginBtn.textContent = '登录中…';
+            try {
+                var res = await fetchJSON('/_admin/api/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ password: passwordInput.value }),
+                });
+                if (res.status === 200) {
+                    passwordInput.value = '';
+                    await onAuthed();
+                } else if (res.status === 401) {
+                    loginError.textContent = '口令错误';
+                    show(loginError);
+                } else if (res.status === 429) {
+                    // verifyPasswordGate IP 锁定：与 sudo 提权 429 分支同文案形态
+                    setError(loginError, '尝试过多，' + (res.data && res.data.retryAfter ? res.data.retryAfter : '?') + 's 后重试');
+                } else {
+                    setError(loginError, '登录失败（HTTP ' + res.status + '）', res.data);
+                }
+            } catch (e) {
+                loginError.textContent = e.message;
                 show(loginError);
-            } else if (res.status === 429) {
-                // verifyPasswordGate IP 锁定：与 sudo 提权 429 分支同文案形态
-                setError(loginError, '尝试过多，' + (res.data && res.data.retryAfter ? res.data.retryAfter : '?') + 's 后重试');
-            } else {
-                setError(loginError, '登录失败（HTTP ' + res.status + '）', res.data);
+            } finally {
+                loginBtn.disabled = false;
+                loginBtn.textContent = '登录';
             }
-        } catch (e) {
-            loginError.textContent = e.message;
-            show(loginError);
-        } finally {
-            loginBtn.disabled = false;
-            loginBtn.textContent = '登录';
-        }
-    });
+        });
+    }
+    wireLoginCard(bootCurrentMode);
 
     pgBtn.addEventListener('click', function () { doResolve(); });
     pgModel.addEventListener('keydown', function (ev) {
@@ -2520,6 +2572,9 @@ input[type="checkbox"], input[type="radio"] {
     var logPauseBtn = document.getElementById('log-pause');
     var logClearBtn = document.getElementById('log-clear');
     var logAutoBox = document.getElementById('log-autoscroll');
+    var logSearchInput = document.getElementById('log-search');
+    var logLvlAllBtn = document.getElementById('log-lvl-all');
+    var logTypeAllBtn = document.getElementById('log-type-all');
     var logLvlBoxes = {
         info: document.getElementById('log-lvl-info'),
         warn: document.getElementById('log-lvl-warn'),
@@ -2550,6 +2605,42 @@ input[type="checkbox"], input[type="radio"] {
         { key: 'other', words: null },
     ];
 
+    // --- 筛选偏好持久化（Task 9）：levels/types/search/autoScroll 存 localStorage，
+    // 读写均 try/catch 静默降级（隐私模式/禁用存储不得崩页，偏好仅退化为本会话内生效） ---
+    var LOG_PREFS_KEY = 'impersonator.log.filters';
+
+    function saveLogPrefs() {
+        try {
+            var levels = {}, types = {};
+            Object.keys(logLvlBoxes).forEach(function (lv) { levels[lv] = logLvlBoxes[lv].checked; });
+            Object.keys(logTypeBoxes).forEach(function (k) { types[k] = logTypeBoxes[k].checked; });
+            window.localStorage.setItem(LOG_PREFS_KEY, JSON.stringify({
+                levels: levels,
+                types: types,
+                search: logSearchInput.value,
+                autoScroll: logAutoScroll,
+            }));
+        } catch (e) { /* 存储不可用：静默跳过 */ }
+    }
+
+    function loadLogPrefs() {
+        var prefs = null;
+        try {
+            var raw = window.localStorage.getItem(LOG_PREFS_KEY);
+            prefs = raw ? JSON.parse(raw) : null;
+        } catch (e) { prefs = null; } // 存储不可用/内容损坏：整体回落默认（全开/无搜索/滚底开）
+        prefs = prefs && typeof prefs === 'object' ? prefs : {};
+        Object.keys(logLvlBoxes).forEach(function (lv) {
+            logLvlBoxes[lv].checked = !(prefs.levels && prefs.levels[lv] === false);
+        });
+        Object.keys(logTypeBoxes).forEach(function (k) {
+            logTypeBoxes[k].checked = !(prefs.types && prefs.types[k] === false);
+        });
+        logSearchInput.value = typeof prefs.search === 'string' ? prefs.search : '';
+        logAutoScroll = prefs.autoScroll !== false;
+        logAutoBox.checked = logAutoScroll;
+    }
+
     function classifyType(msg) {
         if (typeof msg !== 'string') return 'other';
         for (var i = 0; i < LOG_TYPE_DEFS.length; i++) {
@@ -2562,13 +2653,15 @@ input[type="checkbox"], input[type="radio"] {
         return 'other';
     }
 
-    // t 解析为本地 HH:MM:SS；缺失或解析失败显示占位/原始 t
+    // t 解析为本地 MM-DD HH:MM:SS（Task 9 起带日期：跨天排查不翻页即知时序）；
+    // 缺失或解析失败显示占位/原始 t（兜底形态维持旧观感）
     function logTimeText(t) {
         if (typeof t !== 'string' || !t) return '--:--:--';
         var d = new Date(t);
         if (isNaN(d.getTime())) return t;
         var p = function (n) { return n < 10 ? '0' + n : String(n); };
-        return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+        return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' '
+            + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
     }
 
     // 行内强调区间收集（只读正则扫描，命中区间合并后统一构建节点）：
@@ -2617,7 +2710,8 @@ input[type="checkbox"], input[type="radio"] {
 
     function buildLogLine(e) {
         var div = el('div', 'log-line log-lv-' + e.level);
-        div.appendChild(el('span', 'log-time', '[' + logTimeText(e.t) + ']'));
+        // 时间戳裸文本（无方括号）：e2e 对 .log-time 精确匹配 MM-DD HH:MM:SS，间隔由 margin 承担
+        div.appendChild(el('span', 'log-time', logTimeText(e.t)));
         div.appendChild(el('span', 'log-level', '[' + e.level + ']'));
         var msg = el('span', 'log-msg');
         try {
@@ -2634,6 +2728,9 @@ input[type="checkbox"], input[type="radio"] {
         if (lvBox && !lvBox.checked) return false;
         var tpBox = logTypeBoxes[e.type];
         if (tpBox && !tpBox.checked) return false;
+        // 文本搜索（Task 9）：非空时要求 msg 含子串（大小写不敏感）
+        var q = logSearchInput.value.toLowerCase();
+        if (q && String(e.msg).toLowerCase().indexOf(q) === -1) return false;
         return true;
     }
 
@@ -2740,9 +2837,13 @@ input[type="checkbox"], input[type="radio"] {
         logFetching = true;
         try {
             var res = await fetchJSON('/_admin/api/logs?since=' + (logSince === null ? 0 : logSince));
-            if (res.status === 401) { // 会话过期：停表提示一次（loadConfig 401 分支亦兜底停表）
+            if (res.status === 401) { // 会话过期（§5.3 401 统一）：停表 + 收区块出共享登录卡，
+                // 登录成功经 wireLoginCard(onAuthed) → bootCurrentMode → resumeLogPage 原地恢复
                 stopLogPoller();
-                showLogError('会话已过期，请刷新页面重新登录');
+                clearLogError();
+                hide(logBlock);
+                show(authCard);
+                passwordInput.focus();
                 return;
             }
             if (res.status !== 200 || !res.data || !Array.isArray(res.data.entries)) {
@@ -2803,19 +2904,36 @@ input[type="checkbox"], input[type="radio"] {
     logAutoBox.addEventListener('change', function () {
         logAutoScroll = logAutoBox.checked;
         if (logAutoScroll) stickBottom(true);
+        saveLogPrefs();
     });
     logStream.addEventListener('scroll', function () {
         var nb = nearBottom();
         if (nb !== logAutoScroll) { // 上滚暂停滚底 / 滚回底部恢复，开关状态随动
             logAutoScroll = nb;
             logAutoBox.checked = nb;
+            saveLogPrefs();
         }
     });
+    // 筛选类变化统一走此处：重绘视图 + 偏好落盘
+    function onLogFilterChange() {
+        rerenderLog();
+        saveLogPrefs();
+    }
+    // 组全选开关（Task 9）：整组全勾 ↔ 全不勾（按当前态翻转：全勾→全不勾，否则全勾）
+    function toggleLogGroup(boxes) {
+        var keys = Object.keys(boxes);
+        var allChecked = keys.every(function (k) { return boxes[k].checked; });
+        keys.forEach(function (k) { boxes[k].checked = !allChecked; });
+        onLogFilterChange();
+    }
+    logLvlAllBtn.addEventListener('click', function () { toggleLogGroup(logLvlBoxes); });
+    logTypeAllBtn.addEventListener('click', function () { toggleLogGroup(logTypeBoxes); });
+    logSearchInput.addEventListener('input', onLogFilterChange);
     Object.keys(logLvlBoxes).forEach(function (lv) {
-        logLvlBoxes[lv].addEventListener('change', rerenderLog);
+        logLvlBoxes[lv].addEventListener('change', onLogFilterChange);
     });
     Object.keys(logTypeBoxes).forEach(function (k) {
-        logTypeBoxes[k].addEventListener('change', rerenderLog);
+        logTypeBoxes[k].addEventListener('change', onLogFilterChange);
     });
 
     // --- 区块 12：请求流视图（GET capture/stream 元数据增量 + 懒加载 capture/detail） ---

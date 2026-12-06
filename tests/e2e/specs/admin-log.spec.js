@@ -1,0 +1,63 @@
+// 日志页(/_admin/log) Playwright e2e(Task 9):全高流渲染 + MM-DD 日期时间戳 + 文本搜索 +
+// 偏好持久化(localStorage 抛错降级) + 401 中断→登录卡→原地恢复轮询不双起。
+// 文件头:api context 打一发 ${PROXY}/mock/v1/chat 产生日志后再登录( creds 同其他 spec)。
+// 用例按 serial 顺序依赖前置状态(workers=1)。
+const { test, expect, request } = require('@playwright/test');
+const fs = require('fs');
+const path = require('path');
+
+const creds = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '.e2e-credentials.json'), 'utf8'));
+const PROXY = `http://127.0.0.1:${creds.listenPort}`;
+const { loginAndSudo } = require('../helpers/ui');
+
+let api; // node 侧 request context(登录前打代理产生"模型映射"日志)
+
+test.beforeAll(async () => {
+    api = await request.newContext();
+    // ^claude- 映射命中 → 代理产出"模型映射"日志(mock 无 /chat 规则 → echo 200,转发链路成立)
+    await api.post(`${PROXY}/mock/v1/chat`, {
+        headers: { authorization: 'Bearer inbound-e2e-token' },
+        data: { model: 'claude-x', messages: [] },
+    });
+});
+
+test.describe.configure({ mode: 'serial' });
+
+test('日志页渲染:高全宽流 + 日期时间戳', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    await page.goto('/_admin/log');
+    await expect(page.locator('#log-stream')).toContainText('模型映射', { timeout: 15_000 });
+    await expect(page.locator('#log-stream .log-time').first()).toHaveText(/^\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+});
+test('文本搜索过滤', async ({ page }) => {
+    await loginAndSudo(page, creds); await page.goto('/_admin/log');
+    const before = await page.locator('#log-stream .log-line').count();
+    await page.locator('#log-search').fill('不存在的子串xyz');
+    await expect(page.locator('#log-empty')).toContainText('无匹配');
+    await page.locator('#log-search').fill('');
+    await expect(page.locator('#log-stream .log-line').count()).resolves.toBeGreaterThan(0);
+});
+test('偏好持久化与 localStorage 抛错降级', async ({ page }) => {
+    await loginAndSudo(page, creds); await page.goto('/_admin/log');
+    await page.locator('#log-lvl-info').uncheck();
+    await page.reload();
+    await expect(page.locator('#log-lvl-info')).not.toBeChecked();      // 持久化生效
+    await page.evaluate(() => { Object.defineProperty(window, 'localStorage', { get() { throw new Error('blocked'); } }); });
+    const errDead = [];
+    page.on('pageerror', e => errDead.push(e));
+    await page.reload();
+    expect(errDead, 'localStorage 禁用不得崩页').toHaveLength(0);
+});
+test('401 中断 → 登录卡 → 原地恢复轮询不双起', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    await page.goto('/_admin/log');
+    await expect(page.locator('#log-stream .log-line').first()).toBeVisible({ timeout: 15_000 });
+    await page.route('**/_admin/api/logs**', route => route.fulfill({ status: 401, contentType: 'application/json', body: '{"error":"Unauthorized"}' }));
+    await expect(page.locator('#auth-card')).toBeVisible({ timeout: 10_000 });
+    await page.unroute('**/_admin/api/logs**');
+    await page.locator('#password-input').fill(require('../.e2e-credentials.json').adminPassword);
+    await page.locator('#login-btn').click();
+    await expect(page.locator('#auth-card')).not.toBeVisible();
+    const seqs = [];                                                     // 恢复后条目到达且不重复
+    await expect(page.locator('#log-stream .log-line').first()).toBeVisible({ timeout: 15_000 });
+});

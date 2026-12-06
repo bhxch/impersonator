@@ -1,6 +1,7 @@
 // 管理控制台 Playwright e2e:mock 上游 + impersonator 全链路。
 // 流程:登录 → 提权 → UI 新增端点 → 代理转发断言(mock 预置响应) → 批量换名生效
-//      → 日志条目流渲染 → 抓包开窗 → 页 B 卡片/懒加载详情/JSON 虚拟滚动查看器。
+//      → 抓包开窗 → 页 B 卡片/懒加载详情/JSON 虚拟滚动查看器。
+// (日志页用例 Task 9 起迁至 admin-log.spec.js)
 // 用例按 serial 顺序依赖前置状态(workers=1)。
 const { test, expect, request } = require('@playwright/test');
 const fs = require('fs');
@@ -119,13 +120,6 @@ test('批量文本换名保存后映射生效', async ({ page, request: _r }) =>
     expect(JSON.parse(last.body).model).toBe('renamed-model');
     // 清理筛选,避免影响后续用例视图
     await page.locator('#ep-filter').fill('');
-});
-
-test('日志条目流渲染映射日志', async ({ page }) => {
-    await loginAndSudo(page, creds);
-    // 转发已产生"模型映射"日志;等 2s 轮询拉到
-    await expect(page.locator('#log-stream')).toContainText('模型映射', { timeout: 15_000 });
-    await expect(page.locator('#log-stream .log-line').first()).toBeVisible();
 });
 
 test('抓包开窗 → 代理请求 → 页 B 卡片/懒加载详情/JSON 查看器', async ({ page }) => {
