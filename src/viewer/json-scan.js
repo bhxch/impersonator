@@ -383,5 +383,239 @@
         return { events, truncated: !!(status && status.truncated) };
     }
 
-    return { apiVersion: API_VERSION, scan, scanAll };
+    // ---- 逻辑行消费者：事件流 → 缩进后的逻辑行 + token 片段 ----
+    //
+    // 这是扫描器的"消费者 A"：把 SAX 事件流排版成与 JSON.stringify(_, null, 2)
+    // 逐行等价的逻辑行，每行带 token 片段（供高亮）与原文区间（供大 body 页建行索引）。
+    // 族解析器（消费者 B）不走这条路径，但两者共用同一个扫描器。
+
+    // 缩进单位：JSON.stringify(_, null, 2) 用 2 空格
+    const INDENT_UNIT = '  ';
+
+    /**
+     * 标量 token 的归一化与着色。
+     *   字符串 → JSON.stringify(value)：转义规则与 JSON.stringify 一致
+     *   数字   → JSON.stringify(Number(raw))：与 JSON.parse→JSON.stringify 的归一化一致
+     *             （1.0 → 1、1e3 → 1000、-0 → 0；非有限数按 JSON.stringify 记为 null）
+     *   true/false/null → 字面量
+     *   key    → 按键处理（键也是字符串字面量，只是位置特殊）
+     *   其余（容器事件）→ 空片段，由调用方自行处理
+     */
+    function formatScalar(event) {
+        if (!event || typeof event !== 'object') return { cls: null, text: '' };
+        const value = event.value;
+        if (event.type === 'string' || event.type === 'key') {
+            const s = typeof value === 'string' ? value : String(value);
+            return { cls: event.type === 'key' ? 'jv-key' : 'jv-str', text: JSON.stringify(s) };
+        }
+        if (event.type === 'number') {
+            return { cls: 'jv-num', text: JSON.stringify(Number(value)) };
+        }
+        if (event.type === 'bool' || event.type === 'null') {
+            return { cls: 'jv-lit', text: String(value) };
+        }
+        return { cls: null, text: '' };
+    }
+
+    // 在 [from, to) 区间内找第一个逗号（把上一行的原文区间延到逗号末尾用）
+    function findComma(src, from, to) {
+        for (let i = from; i < to; i++) {
+            if (src.charCodeAt(i) === CH_COMMA) return i;
+        }
+        return -1;
+    }
+
+    /**
+     * 逻辑行消费者：把 SAX 事件流转成"缩进后的逻辑行 + token 片段"。
+     *
+     * 排版严格对齐 JSON.stringify(value, null, 2)：
+     *   - 缩进 = 2 空格 × 容器深度（成员行用"入栈后"的深度，闭合行用"出栈后"的深度）
+     *   - 对象成员行 `"key": value`；数组元素行 `value`
+     *   - 容器跟在键后时开括号与键同行（"a": {）；容器作为数组元素时另起一行
+     *   - 空容器闭合括号与开括号同行（{} / []）；非空容器闭合括号另起一行
+     *   - 逗号补在下一个成员/元素开始之前（即上一行末尾）
+     *
+     * 每行带 srcStart/srcEnd（该行覆盖的原文区间，不含缩进）与 indent（缩进层数）：
+     * 大 body 页据此建行索引即可随机渲染任意行，不必"从字节偏移续扫"
+     * （续扫要恢复容器栈，扫描器接口不承载该状态）。
+     *
+     * options.maxLines：至多产出这么多行 —— 增量路径（大文本只扫到可视窗）。
+     *   提前停止时 truncated 为 true：内容没有全部展示。
+     */
+    function toLogicalLines(text, options) {
+        const src = typeof text === 'string' ? text : '';
+        const opt = options && typeof options === 'object' ? options : {};
+        const maxLines = (typeof opt.maxLines === 'number' && opt.maxLines > 0)
+            ? Math.floor(opt.maxLines) : Infinity;
+
+        const lines = [];
+        const stack = [];   // 容器帧栈（不含顶层）
+        // 容器帧状态：
+        //   object：key(等键) / awaitValue(已有键、等值) / inValue(值是未闭合的容器) / afterMember(成员已完成)
+        //   array ：value(等元素) / inValue(元素是未闭合的容器) / afterElement(元素已完成)
+        let cur = null;     // 当前行
+        let rootState = 'value'; // 顶层值状态：value(待取值) / open(容器已开) / done(已完成)
+        let stopped = false;
+
+        // 开一行；达到 maxLines 上限时拒绝开行并置停止标志（该行之后的内容不再排版）
+        function newLine(indent) {
+            if (lines.length >= maxLines) { stopped = true; cur = null; return; }
+            cur = { text: '', tokens: [], srcStart: -1, srcEnd: -1, indent };
+            if (indent > 0) cur.tokens.push({ cls: null, text: INDENT_UNIT.repeat(indent) });
+            lines.push(cur);
+        }
+
+        // 追加一个 token 片段；带原文偏移时同步维护本行的原文区间
+        function addToken(cls, str, start, end) {
+            if (!str || !cur) return;
+            cur.tokens.push({ cls, text: str });
+            if (typeof start === 'number' && start >= 0) {
+                if (cur.srcStart < 0) cur.srcStart = start;
+                if (typeof end === 'number' && end > cur.srcEnd) cur.srcEnd = end;
+            }
+        }
+
+        // 给上一行补逗号，并把上一行的原文区间延到逗号末尾
+        // （逗号在原文中位于上一行内容与下一个成员/元素之间）
+        function appendComma(nextStart) {
+            const prev = lines[lines.length - 1];
+            if (!prev) return;
+            prev.tokens.push({ cls: 'jv-pun', text: ',' });
+            if (prev.srcEnd < 0) return;
+            const at = findComma(src, prev.srcEnd, nextStart);
+            if (at >= 0) prev.srcEnd = at + 1;
+        }
+
+        // 容器开始：顶层另起一行；对象成员与键同行；数组元素另起一行
+        function beginContainer(ev, open) {
+            const top = stack[stack.length - 1];
+            if (!top) {
+                if (rootState !== 'value') return;
+                newLine(0);
+                rootState = 'open';
+            } else if (top.type === 'object') {
+                if (top.state === 'awaitValue') {
+                    // 成员的值是容器：开括号与键同行（"a": {）
+                    addToken('jv-pun', ':');
+                    addToken(null, ' ');
+                } else {
+                    // 畸形输入：键位上直接出现容器（无键）→ 当作一个无键成员
+                    if (top.state === 'afterMember') appendComma(ev.start);
+                    newLine(stack.length);
+                    top.count++;
+                }
+                top.state = 'inValue';
+            } else {
+                // 数组元素是容器：另起一行
+                if (top.state === 'afterElement') appendComma(ev.start);
+                newLine(stack.length);
+                top.count++;
+                top.state = 'inValue';
+            }
+            addToken('jv-pun', open, ev.start, ev.end);
+            stack.push({
+                type: open === '{' ? 'object' : 'array',
+                state: open === '{' ? 'key' : 'value',
+                count: 0, // 成员/元素数：0 表示空容器
+            });
+        }
+
+        // 容器结束：空容器的闭合括号与开括号同行；非空容器的闭合括号另起一行
+        function endContainer(ev, close) {
+            if (!stack.length) return;
+            const frame = stack.pop();
+            if (frame.count === 0) {
+                addToken('jv-pun', close, ev.start, ev.end);
+            } else {
+                newLine(stack.length);
+                addToken('jv-pun', close, ev.start, ev.end);
+            }
+            const parent = stack[stack.length - 1];
+            if (!parent) rootState = 'done';
+            else if (parent.type === 'object') parent.state = 'afterMember';
+            else parent.state = 'afterElement';
+        }
+
+        // 对象的键：开成员行，键本身着 jv-key
+        function beginMember(ev) {
+            const top = stack[stack.length - 1];
+            if (!top || top.type !== 'object' || top.state === 'awaitValue') {
+                // 顶层/数组里的 key 事件，或对象值位上的 key 事件（畸形）→ 当作字符串值
+                // （值位上的 key 事件不是键，按字符串着色更贴近其实际含义）
+                scalarValue(ev, { cls: 'jv-str', text: JSON.stringify(String(ev.value)) });
+                return;
+            }
+            if (top.state === 'afterMember') appendComma(ev.start);
+            newLine(stack.length);
+            top.count++;
+            const key = formatScalar(ev);
+            addToken(key.cls, key.text, ev.start, ev.end);
+            top.state = 'awaitValue';
+        }
+
+        // 标量值：对象的值跟在 ": " 之后；数组元素独占一行
+        function scalarValue(ev, token) {
+            const top = stack[stack.length - 1];
+            if (!top) {
+                if (rootState !== 'value') return;
+                newLine(0);
+                rootState = 'done';
+                addToken(token.cls, token.text, ev.start, ev.end);
+                return;
+            }
+            if (top.type === 'object') {
+                if (top.state === 'awaitValue') {
+                    addToken('jv-pun', ':');
+                    addToken(null, ' ');
+                    addToken(token.cls, token.text, ev.start, ev.end);
+                } else {
+                    // 畸形输入：键位上的标量（无键）→ 当作一个无键成员
+                    if (top.state === 'afterMember') appendComma(ev.start);
+                    newLine(stack.length);
+                    top.count++;
+                    addToken(token.cls, token.text, ev.start, ev.end);
+                }
+                top.state = 'afterMember';
+            } else {
+                if (top.state === 'afterElement') appendComma(ev.start);
+                newLine(stack.length);
+                top.count++;
+                addToken(token.cls, token.text, ev.start, ev.end);
+                top.state = 'afterElement';
+            }
+        }
+
+        const it = scan(src);
+        let step = it.next();
+        while (!step.done) {
+            const ev = step.value;
+            if (ev.type === 'beginObject') beginContainer(ev, '{');
+            else if (ev.type === 'beginArray') beginContainer(ev, '[');
+            else if (ev.type === 'endObject') endContainer(ev, '}');
+            else if (ev.type === 'endArray') endContainer(ev, ']');
+            else if (ev.type === 'key') beginMember(ev);
+            else scalarValue(ev, formatScalar(ev));
+            if (stopped) break;
+            step = it.next();
+        }
+
+        let truncated;
+        if (stopped) {
+            it.return(); // 提前停止：显式收尾扫描器，后续内容不再处理
+            truncated = true;
+        } else {
+            truncated = !!(step.value && step.value.truncated);
+        }
+
+        // 行文本 = token 片段逐字拼接（保证 tokens 与 text 永不失配）
+        for (const line of lines) {
+            let text = '';
+            for (const t of line.tokens) text += t.text;
+            line.text = text;
+        }
+
+        return { lines, truncated };
+    }
+
+    return { apiVersion: API_VERSION, scan, scanAll, toLogicalLines, formatScalar };
 });

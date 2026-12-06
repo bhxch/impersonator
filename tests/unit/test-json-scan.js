@@ -5,7 +5,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { scan, scanAll } = require('../../src/viewer/json-scan');
+const { scan, scanAll, toLogicalLines, formatScalar } = require('../../src/viewer/json-scan');
 
 test('scan 产出完整事件序列', () => {
     const { events } = scanAll('{"a":[1,true,null],"b":"x\\ny"}');
@@ -233,4 +233,170 @@ test('顶层未闭合的裸字符串按截断处理', () => {
 test('顶层闭合的裸字符串判为完整（回归护栏）', () => {
     assert.strictEqual(scanAll('"abc"').truncated, false);
     assert.strictEqual(scanAll('   "abc"  ').truncated, false);
+});
+
+// ---- 逻辑行消费者（T4）：事件流 → 缩进后的逻辑行 + token 片段 ----
+
+const EQUIV_FIXTURES = [
+    '{"a":1}',
+    '{"a":[1,2,3],"b":{"c":null}}',
+    '{"s":"x\\ny\\u00e9\\ud83d\\ude00","n":1.0,"m":1e3,"z":-0}',
+    '[]', '{}', '[[],{}]',
+    '"plain"', '42', 'true', 'null',
+    '{"arr":[{"x":[1,{"y":"z"}]}],"t":true}',
+];
+
+test('逻辑行与 JSON.stringify(_, null, 2) 逐行等价', () => {
+    for (const fixture of EQUIV_FIXTURES) {
+        const expected = JSON.stringify(JSON.parse(fixture), null, 2).split('\n');
+        const { lines } = toLogicalLines(fixture);
+        assert.deepStrictEqual(lines.map(l => l.text), expected, `fixture=${fixture}`);
+    }
+});
+
+test('token 片段拼回等于该行文本', () => {
+    const { lines } = toLogicalLines('{"a":[1,"x"]}');
+    for (const line of lines) {
+        const joined = line.tokens.map(t => t.text).join('');
+        assert.strictEqual(joined, line.text);
+    }
+});
+
+test('键与值分别着色', () => {
+    const { lines } = toLogicalLines('{"a":1}');
+    const keyTokens = lines.flatMap(l => l.tokens).filter(t => t.cls === 'jv-key');
+    assert.strictEqual(keyTokens.length, 1);
+    assert.strictEqual(keyTokens[0].text, '"a"');
+});
+
+test('截断输入返回已完成部分且不抛', () => {
+    const { lines, truncated } = toLogicalLines('{"a":1,"b":');
+    assert.strictEqual(truncated, true);
+    assert.ok(lines.length >= 1);
+});
+
+// ---- 以下为 T4 追加用例 ----
+
+const MORE_EQUIV_FIXTURES = [
+    '{"a":{},"b":[]}',                       // 空容器
+    '{"nested":{"deep":{"deeper":[1,2,{"x":null}]}}}', // 多层嵌套
+    '[{"a":1},{"b":[true,false,null]}]',     // 数组套对象
+    '{"n":[0,-0,1.0,1e3,1E3,-1.5,0.5,1e-3,123456789012345678901234567890]}', // 数字各种写法
+    '{"esc":"tab\\there\\u0000nul\\"q\\\\b"}', // 转义与控制字符
+    '{"":1}',                                // 空键名
+    '[[[[[1]]]]]',                           // 深层数组
+    '{"mix":[{},[],{"x":{}},[{"y":[]}]]}',    // 空/非空容器混排
+    '  {"pad" : 1 }  ',                      // 原文带空白
+];
+
+test('更多形态的夹具同样逐行等价', () => {
+    for (const fixture of MORE_EQUIV_FIXTURES) {
+        const expected = JSON.stringify(JSON.parse(fixture), null, 2).split('\n');
+        const { lines } = toLogicalLines(fixture);
+        assert.deepStrictEqual(lines.map(l => l.text), expected, `fixture=${fixture}`);
+    }
+});
+
+test('数字按 JSON.parse→JSON.stringify 的口径归一化', () => {
+    const { lines } = toLogicalLines('{"a":1.0,"b":1e3,"c":-0,"d":1.50}');
+    const expected = JSON.stringify(JSON.parse('{"a":1.0,"b":1e3,"c":-0,"d":1.50}'), null, 2).split('\n');
+    assert.deepStrictEqual(lines.map(l => l.text), expected);
+    assert.ok(lines[1].text.includes('"a": 1'), `实际=${lines[1].text}`);
+    assert.ok(lines[2].text.includes('"b": 1000'), `实际=${lines[2].text}`);
+    assert.ok(lines[3].text.includes('"c": 0'), `实际=${lines[3].text}`);
+    assert.ok(lines[4].text.includes('"d": 1.5'), `实际=${lines[4].text}`);
+});
+
+test('每行带原文区间与缩进层数', () => {
+    const text = '{"a":[1,"x"]}';
+    const { lines } = toLogicalLines(text);
+    assert.deepStrictEqual(lines.map(l => l.indent), [0, 1, 2, 2, 1, 0]);
+    assert.deepStrictEqual(lines.map(l => [l.srcStart, l.srcEnd]),
+        [[0, 1], [1, 6], [6, 8], [8, 11], [11, 12], [12, 13]]);
+    for (const line of lines) {
+        const slice = text.slice(line.srcStart, line.srcEnd);
+        assert.ok(slice.length > 0, '原文区间应切出非空片段');
+    }
+    // 区间切回原文能看到该行的全部内容（末尾的逗号也计入区间）
+    assert.strictEqual(text.slice(lines[2].srcStart, lines[2].srcEnd), '1,');
+});
+
+test('token 分类齐全：键/串/数/字面量/标点/纯文本', () => {
+    const { lines } = toLogicalLines('{"k":"v","n":1,"t":true,"z":null}');
+    const seen = new Set(lines.flatMap(l => l.tokens).map(t => t.cls));
+    for (const cls of ['jv-key', 'jv-str', 'jv-num', 'jv-lit', 'jv-pun', null]) {
+        assert.ok(seen.has(cls), `缺少分类 ${cls}`);
+    }
+});
+
+test('formatScalar 归一化与分类', () => {
+    assert.deepStrictEqual(formatScalar({ type: 'string', value: 'a"b' }),
+        { cls: 'jv-str', text: '"a\\"b"' });
+    assert.deepStrictEqual(formatScalar({ type: 'number', value: '1.0' }),
+        { cls: 'jv-num', text: '1' });
+    assert.deepStrictEqual(formatScalar({ type: 'number', value: '1e3' }),
+        { cls: 'jv-num', text: '1000' });
+    assert.deepStrictEqual(formatScalar({ type: 'number', value: '-0' }),
+        { cls: 'jv-num', text: '0' });
+    assert.deepStrictEqual(formatScalar({ type: 'bool', value: true }),
+        { cls: 'jv-lit', text: 'true' });
+    assert.deepStrictEqual(formatScalar({ type: 'null', value: null }),
+        { cls: 'jv-lit', text: 'null' });
+    assert.deepStrictEqual(formatScalar({ type: 'key', value: 'a' }),
+        { cls: 'jv-key', text: '"a"' });
+});
+
+test('空容器闭合括号与开括号同行', () => {
+    const { lines } = toLogicalLines('{"a":{},"b":[]}');
+    assert.deepStrictEqual(lines.map(l => l.text), [
+        '{', '  "a": {},', '  "b": []', '}',
+    ]);
+});
+
+test('maxLines 提前停止：只产出前 N 行且标记截断', () => {
+    const text = JSON.stringify({ items: Array.from({ length: 50 }, (_, i) => ({ i })) });
+    const { lines, truncated } = toLogicalLines(text, { maxLines: 5 });
+    assert.ok(lines.length <= 5, `至多 5 行，实际 ${lines.length}`);
+    assert.strictEqual(truncated, true, '提前停止应标记为未全部展示');
+    // 前若干行与全量结果的前若干行一致
+    const full = toLogicalLines(text);
+    assert.deepStrictEqual(lines.map(l => l.text), full.lines.slice(0, lines.length).map(l => l.text));
+});
+
+test('空输入不抛且无行', () => {
+    assert.deepStrictEqual(toLogicalLines('').lines, []);
+    assert.doesNotThrow(() => toLogicalLines(null));
+    assert.doesNotThrow(() => toLogicalLines(undefined));
+});
+
+test('性能护栏：只扫前 100 行远快于扫完全文', () => {
+    // 约 1MB、十万行量级的 JSON（形状贴近抓包 body：对象数组）
+    const parts = ['{"items":['];
+    let bytes = parts[0].length;
+    for (let i = 0; bytes < 1024 * 1024; i++) {
+        const item = '{"id":' + i + ',"model":"claude-sonnet-4","role":"assistant",'
+            + '"text":"性能测试用的响应文本","tokens":' + (100 + (i % 900))
+            + ',"ok":true,"score":1.5,"tags":["a","b","c"]}';
+        if (i > 0) { parts.push(','); bytes += 1; }
+        parts.push(item);
+        bytes += item.length;
+    }
+    parts.push(']}');
+    const text = parts.join('');
+
+    // 预热：避免首次调用的 JIT 冷启动污染两边的对比
+    toLogicalLines(text, { maxLines: 100 });
+    toLogicalLines(text.slice(0, 50000));
+
+    const t0 = process.hrtime.bigint();
+    const part = toLogicalLines(text, { maxLines: 100 });
+    const t1 = process.hrtime.bigint();
+    const full = toLogicalLines(text);
+    const t2 = process.hrtime.bigint();
+    const partMs = Number(t1 - t0) / 1e6;
+    const fullMs = Number(t2 - t1) / 1e6;
+
+    assert.ok(part.lines.length <= 100, `增量路径至多 100 行，实际 ${part.lines.length}`);
+    assert.ok(fullMs > partMs * 10,
+        `全扫 ${fullMs.toFixed(1)}ms 应远大于只扫前 100 行的 ${partMs.toFixed(1)}ms`);
 });
