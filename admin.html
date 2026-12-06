@@ -229,7 +229,8 @@ input[type="checkbox"], input[type="radio"] {
 .bulk-note { flex-basis: 100%; margin: 0; }
 .bulk-sep { width: 1px; height: 24px; background: var(--border); }
 /* 日志条目流 */
-.log-filters { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; margin: 10px 0 8px; }
+.log-filters-bar { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin: 10px 0 8px; }
+.log-filters { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; margin: 4px 0 8px; }
 .log-filters label { font-size: 13px; white-space: nowrap; }
 .log-filter-sep { width: 1px; height: 18px; background: var(--border); }
 .log-stream {
@@ -392,28 +393,34 @@ body[data-mode="log"] .container {
     <div id="log-block" class="hidden">
         <h2>日志</h2>
         <div class="card">
-            <p class="ctrl-note">页面仅保留最近 5000 条（进程内存缓冲，超出丢最旧），完整日志见 journald</p>
-            <div class="log-filters">
-                <label><input type="checkbox" id="log-lvl-info" checked> info</label>
-                <label><input type="checkbox" id="log-lvl-warn" checked> warn</label>
-                <label><input type="checkbox" id="log-lvl-error" checked> error</label>
-                <button type="button" id="log-lvl-all" class="btn-sm btn-plain">全选/全不选</button>
-                <span class="log-filter-sep" aria-hidden="true"></span>
-                <label><input type="checkbox" id="log-type-mapping" checked> 模型映射</label>
-                <label><input type="checkbox" id="log-type-proto" checked> 协议转换</label>
-                <label><input type="checkbox" id="log-type-ratelimit" checked> 限流</label>
-                <label><input type="checkbox" id="log-type-endpoint" checked> 端点变更</label>
-                <label><input type="checkbox" id="log-type-auth" checked> 鉴权变更</label>
-                <label><input type="checkbox" id="log-type-reload" checked> 配置重载</label>
-                <label><input type="checkbox" id="log-type-capture" checked> 抓包</label>
-                <label><input type="checkbox" id="log-type-audit" checked> 审计</label>
-                <label><input type="checkbox" id="log-type-other" checked> 其他</label>
-                <button type="button" id="log-type-all" class="btn-sm btn-plain">全选/全不选</button>
-                <input type="text" id="log-search" placeholder="搜索消息…" aria-label="搜索日志消息">
+            <div class="log-filters-bar">
+                <button type="button" id="log-filter-toggle" class="btn-sm btn-plain" aria-expanded="false" aria-controls="log-filter-panel">筛选 ▸</button>
+                <span id="log-filter-summary" class="badge badge-warn hidden"></span>
                 <span class="flex-spacer"></span>
                 <label><input type="checkbox" id="log-autoscroll" checked> 自动滚底</label>
                 <button type="button" id="log-pause" class="btn-sm">暂停</button>
                 <button type="button" id="log-clear" class="btn-sm btn-plain">清屏</button>
+            </div>
+            <div id="log-filter-panel" class="hidden">
+                <p class="ctrl-note">页面仅保留最近 5000 条（进程内存缓冲，超出丢最旧），完整日志见 journald</p>
+                <div class="log-filters">
+                    <label><input type="checkbox" id="log-lvl-info" checked> info</label>
+                    <label><input type="checkbox" id="log-lvl-warn" checked> warn</label>
+                    <label><input type="checkbox" id="log-lvl-error" checked> error</label>
+                    <button type="button" id="log-lvl-all" class="btn-sm btn-plain">全选/全不选</button>
+                    <span class="log-filter-sep" aria-hidden="true"></span>
+                    <label><input type="checkbox" id="log-type-mapping" checked> 模型映射</label>
+                    <label><input type="checkbox" id="log-type-proto" checked> 协议转换</label>
+                    <label><input type="checkbox" id="log-type-ratelimit" checked> 限流</label>
+                    <label><input type="checkbox" id="log-type-endpoint" checked> 端点变更</label>
+                    <label><input type="checkbox" id="log-type-auth" checked> 鉴权变更</label>
+                    <label><input type="checkbox" id="log-type-reload" checked> 配置重载</label>
+                    <label><input type="checkbox" id="log-type-capture" checked> 抓包</label>
+                    <label><input type="checkbox" id="log-type-audit" checked> 审计</label>
+                    <label><input type="checkbox" id="log-type-other" checked> 其他</label>
+                    <button type="button" id="log-type-all" class="btn-sm btn-plain">全选/全不选</button>
+                    <input type="text" id="log-search" placeholder="搜索消息…" aria-label="搜索日志消息">
+                </div>
             </div>
             <p id="log-error" class="error-line hidden"></p>
             <div id="log-stream" class="log-stream mono"></div>
@@ -2683,6 +2690,9 @@ body[data-mode="log"] .container {
     var logClearBtn = document.getElementById('log-clear');
     var logAutoBox = document.getElementById('log-autoscroll');
     var logSearchInput = document.getElementById('log-search');
+    var logFilterToggle = document.getElementById('log-filter-toggle');
+    var logFilterSummary = document.getElementById('log-filter-summary');
+    var logFilterPanel = document.getElementById('log-filter-panel');
     var logLvlAllBtn = document.getElementById('log-lvl-all');
     var logTypeAllBtn = document.getElementById('log-type-all');
     var logLvlBoxes = {
@@ -2729,9 +2739,36 @@ body[data-mode="log"] .container {
                 types: types,
                 search: logSearchInput.value,
                 autoScroll: logAutoScroll,
+                filtersOpen: logFiltersOpen,
             }));
         } catch (e) { /* 存储不可用：静默跳过 */ }
     }
+
+    var logFiltersOpen = false; // 筛选面板默认收起（「筛选区太大」可折叠改造）；开合随偏好持久化
+
+    // 筛选激活摘要：未勾选级别数 + 未勾选类型数 + 搜索词非空，>0 即亮「自定义 N」徽标
+    function updateLogFilterSummary() {
+        var n = 0;
+        Object.keys(logLvlBoxes).forEach(function (lv) { if (!logLvlBoxes[lv].checked) n++; });
+        Object.keys(logTypeBoxes).forEach(function (k) { if (!logTypeBoxes[k].checked) n++; });
+        if (logSearchInput.value.trim() !== '') n++;
+        if (n > 0) { setText(logFilterSummary, '自定义 ' + n); show(logFilterSummary); }
+        else hide(logFilterSummary);
+    }
+
+    // 开合收展：aria-expanded 同步给读屏，箭头方向随态；状态进 saveLogPrefs 持久化
+    function applyLogFiltersOpen(open) {
+        logFiltersOpen = open;
+        setHidden(logFilterPanel, !open);
+        logFilterToggle.setAttribute('aria-expanded', String(open));
+        setText(logFilterToggle, open ? '筛选 ▾' : '筛选 ▸');
+        updateLogFilterSummary();
+    }
+    function toggleLogFilters() {
+        applyLogFiltersOpen(!logFiltersOpen);
+        saveLogPrefs();
+    }
+    logFilterToggle.addEventListener('click', toggleLogFilters);
 
     function loadLogPrefs() {
         var prefs = null;
@@ -2749,6 +2786,7 @@ body[data-mode="log"] .container {
         logSearchInput.value = typeof prefs.search === 'string' ? prefs.search : '';
         logAutoScroll = prefs.autoScroll !== false;
         logAutoBox.checked = logAutoScroll;
+        applyLogFiltersOpen(prefs.filtersOpen === true); // 缺省收起
     }
 
     function classifyType(msg) {
@@ -3027,6 +3065,7 @@ body[data-mode="log"] .container {
     // 筛选类变化统一走此处：重绘视图 + 偏好落盘
     function onLogFilterChange() {
         rerenderLog();
+        updateLogFilterSummary();
         saveLogPrefs();
     }
     // 组全选开关（Task 9）：整组全勾 ↔ 全不勾（按当前态翻转：全勾→全不勾，否则全勾）

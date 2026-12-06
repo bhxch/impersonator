@@ -32,16 +32,23 @@ test('日志页渲染:高全宽流 + 日期时间戳', async ({ page }) => {
 });
 test('文本搜索过滤', async ({ page }) => {
     await loginAndSudo(page, creds); await page.goto('/_admin/log');
+    // 筛选面板默认收起：先展开再搜索
+    await page.locator('#log-filter-toggle').click();
+    await expect(page.locator('#log-filter-panel')).toBeVisible();
     await page.locator('#log-search').fill('不存在的子串xyz');
     await expect(page.locator('#log-empty')).toContainText('无匹配');
+    await expect(page.locator('#log-filter-summary')).toContainText('自定义 1'); // 搜索词计入摘要
     await page.locator('#log-search').fill('');
+    await expect(page.locator('#log-filter-summary')).toBeHidden();     // 归零即隐
     await expect(page.locator('#log-stream .log-line').count()).resolves.toBeGreaterThan(0);
 });
 test('偏好持久化与 localStorage 抛错降级', async ({ page }) => {
     await loginAndSudo(page, creds); await page.goto('/_admin/log');
+    await page.locator('#log-filter-toggle').click();                    // 展开面板再操作复选框
     await page.locator('#log-lvl-info').uncheck();
     await page.reload();
-    await expect(page.locator('#log-lvl-info')).not.toBeChecked();      // 持久化生效
+    await expect(page.locator('#log-lvl-info')).not.toBeChecked();      // 勾选持久化生效
+    await expect(page.locator('#log-filter-panel')).toBeVisible();      // 开合状态持久化生效
     // 抛错劫持必须 addInitScript 前置注入：evaluate 劫持随旧 document 消亡，reload 后
     // 空转。init script 在页面任何脚本前运行且跨导航存活——reload 后页面 IIFE 访问
     // localStorage 即抛，loadLogPrefs/saveLogPrefs 的 try/catch 须接住（回落默认、不崩页）
@@ -52,6 +59,7 @@ test('偏好持久化与 localStorage 抛错降级', async ({ page }) => {
     expect(errDead, 'localStorage 禁用不得崩页').toHaveLength(0);
     await expect(page.locator('#log-stream .log-line').first()).toBeVisible({ timeout: 15_000 }); // 页面照常渲染
     await expect(page.locator('#log-lvl-info')).toBeChecked();          // 读取降级：筛选回落默认全开
+    await expect(page.locator('#log-filter-panel')).toBeHidden();       // 开合也回落默认收起
 });
 test('401 中断 → 登录卡 → 原地恢复轮询不双起', async ({ page }) => {
     await loginAndSudo(page, creds);
