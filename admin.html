@@ -271,8 +271,10 @@ input[type="checkbox"], input[type="radio"] {
 .edit-actions { display: flex; gap: 8px; margin-top: 14px; }
 /* 高峰时段控件（buildPeakEditor）：窗口行 = 两个 time 输入 + 行删除钮 */
 .peak-windows { margin: 6px 0; }
-.peak-window-row { display: flex; align-items: center; gap: 6px; margin: 4px 0; }
+.peak-window-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 0; }
 .peak-window-row input[type="time"] { width: 104px; }
+.peak-days { display: flex; flex-wrap: wrap; gap: 2px 6px; flex: 1 1 100%; }
+.peak-day { font-size: 12px; white-space: nowrap; margin-right: 2px; }
 .peak-summary { font-size: 13px; }
 /* 高峰状态面板（区块 13）：行内展开的「赦免至指定时刻」输入行 */
 .peak-ops { white-space: normal; }
@@ -1633,14 +1635,17 @@ try {
     function setHidden(node, hid) { if (hid) hide(node); else show(node); }
 
     // peak 原始值白名单整形：null/undefined → null（= 不限制）；对象 → 固定键序
-    // {tz, windows:[{start,end}]}，保证 JSON 比较稳定。服务端校验权威（HH:MM 严格两位、
-    // 窗口 1..16、重叠、tz），此处只管形状与键序
+    // {tz, windows:[{start,end,days?}]}，保证 JSON 比较稳定。服务端校验权威（HH:MM 严格两位、
+    // 窗口 1..16、重叠、tz、days 1..7），此处只管形状与键序；days 全选/缺省由编辑器 value()
+    // 已省略，此处原样透传
     function normalizePeakRaw(p) {
         if (isNull(p)) return null;
         return {
             tz: isNull(p.tz) ? null : p.tz,
             windows: (Array.isArray(p.windows) ? p.windows : []).map(function (w) {
-                return { start: w.start, end: w.end };
+                var entry = { start: w.start, end: w.end };
+                if (w.days && w.days.length) entry.days = w.days;
+                return entry;
             }),
         };
     }
@@ -1656,12 +1661,29 @@ try {
         return out;
     }
 
-    // peak 原始值 → 摘要文本：'08:30–00:30 Asia/Shanghai'（多窗逗号连接）；
+    // days(ISO 1..7 升序) → 摘要后缀：连跑 ≥3 天用「周一至周五」范围，其余逐个「周一/周四」；
+    // 缺省/全 7 天 → 空串（=每天不必标注）
+    function daysLabel(days) {
+        if (!days || days.length === 7) return '';
+        var names = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+        var parts = [];
+        var i = 0;
+        while (i < days.length) {
+            var j = i;
+            while (j + 1 < days.length && days[j + 1] === days[j] + 1) j++;
+            if (j - i >= 2) parts.push(names[days[i] - 1] + '至' + names[days[j] - 1]);
+            else for (var k = i; k <= j; k++) parts.push(names[days[k] - 1]);
+            i = j + 1;
+        }
+        return '（' + parts.join('/') + '）';
+    }
+
+    // peak 原始值 → 摘要文本：'08:30–00:30（周一至周五） Asia/Shanghai'（多窗逗号连接）；
     // 无绑定 → '不限'；tz 留空（null）→ 显示 '服务器本地'
     function peakSummary(p) {
         if (!p) return '不限';
         var wins = (Array.isArray(p.windows) ? p.windows : [])
-            .map(function (w) { return w.start + '–' + w.end; }).join(', ');
+            .map(function (w) { return w.start + '–' + w.end + daysLabel(w.days); }).join(', ');
         return wins + ' ' + (p.tz ? p.tz : '服务器本地');
     }
 
@@ -2018,7 +2040,8 @@ try {
 
         // 窗口行增删直接操作 DOM（value() 时现查现取，不维护平行数组，避免删除后索引错位）
         var winList = el('div', 'peak-windows');
-        var addRow = function (startVal, endVal) {
+        var DAY_CHIPS = ['一', '二', '三', '四', '五', '六', '日']; // ISO 1..7 对应周一..周日
+        var addRow = function (startVal, endVal, days) {
             var row = el('div', 'peak-window-row');
             var sIn = document.createElement('input');
             sIn.type = 'time';
@@ -2032,15 +2055,28 @@ try {
             del.type = 'button';
             del.title = '删除该时段窗口';
             del.addEventListener('click', function () { row.remove(); });
+            // 周几 chips（ISO 1..7）：days 缺省/全选 = 每天；行内第二行整行铺开
+            var daysWrap = el('div', 'peak-days');
+            DAY_CHIPS.forEach(function (d, i) {
+                var lab = el('label', 'peak-day');
+                var cb = document.createElement('input');
+                cb.type = 'checkbox';
+                cb.checked = !days || days.indexOf(i + 1) !== -1;
+                cb.setAttribute('aria-label', '周' + d);
+                lab.appendChild(cb);
+                lab.appendChild(document.createTextNode(d));
+                daysWrap.appendChild(lab);
+            });
             row.appendChild(sIn);
             row.appendChild(el('span', 'muted', '–'));
             row.appendChild(eIn);
             row.appendChild(del);
+            row.appendChild(daysWrap);
             winList.appendChild(row);
         };
         var wins = initial && Array.isArray(initial.windows) ? initial.windows : [];
         if (wins.length) {
-            wins.forEach(function (w) { addRow(w.start, w.end); });
+            wins.forEach(function (w) { addRow(w.start, w.end, w.days); });
         } else {
             addRow('', ''); // 配置模式下始终有可填行；空行由 value() 拦「时间未填全」
         }
@@ -2068,7 +2104,15 @@ try {
                     var s = ins[0] ? ins[0].value : '';
                     var e = ins[1] ? ins[1].value : '';
                     if (!s || !e) return { error: 'peak 窗口的开始/结束时间须填写完整（或切换为「不限」）' };
-                    windows.push({ start: s, end: e });
+                    var dayBoxes = winList.children[i].querySelectorAll('.peak-day input');
+                    var days = [];
+                    for (var di = 0; di < dayBoxes.length; di++) {
+                        if (dayBoxes[di].checked) days.push(di + 1); // DOM 序即 ISO 1..7
+                    }
+                    if (days.length === 0) return { error: '窗口须至少勾选一个星期（全选 = 每天）' };
+                    var entry = { start: s, end: e };
+                    if (days.length !== 7) entry.days = days; // 全选 = 每天 = 不带 days（与服务端缺省语义对齐）
+                    windows.push(entry);
                 }
                 if (windows.length === 0) return { error: '配置时段模式下至少需要一个时间窗口' };
                 var tz = tzInput.value.trim();
@@ -3994,15 +4038,32 @@ try {
         return best;
     }
 
+    // ms 时刻 tz 的 ISO 星期（1=周一..7=周日）：复用 peakYmdInTz 取墙钟日期按 UTC 日历反推
+    function peakIsoWeekdayInTz(tz, nowMs) {
+        var d = peakYmdInTz(tz, nowMs);
+        return ((new Date(Date.UTC(d.y, d.mo - 1, d.d)).getUTCDay() + 6) % 7) + 1;
+    }
+
+    // 窗口发生日星期匹配（days=ISO 1..7 数组，缺省=每天）：归属按「起点日」——跨午夜窗的
+    // 凌晨段（m < eMin）归昨日起点日，与服务器 peak.js windowDayMatch 同语义
+    function peakWindowDayMatch(w, sMin, eMin, m, wd) {
+        if (!w.days || !w.days.length) return true;
+        var startWd = (sMin > eMin && m < eMin) ? (wd === 1 ? 7 : wd - 1) : wd;
+        return w.days.indexOf(startWd) !== -1;
+    }
+
     // 绑定 b 的在窗状态 {inside, endMs}（endMs 仅 inside 时有意义）
     function peakWindowStatus(b, nowMs) {
         var m = peakMinuteOfDay(b.tz, nowMs);
+        var wd = peakIsoWeekdayInTz(b.tz, nowMs);
         var wins = Array.isArray(b.windowsRaw) ? b.windowsRaw : [];
         for (var i = 0; i < wins.length; i++) {
             var s = peakParseHHMM(wins[i].start);
             var e = peakParseHHMM(wins[i].end);
             if (s === null || e === null || s === e) continue;
-            if (peakInWindow(m, s, e)) return { inside: true, endMs: peakWindowEndMs(b.tz, e, nowMs) };
+            if (peakInWindow(m, s, e) && peakWindowDayMatch(wins[i], s, e, m, wd)) {
+                return { inside: true, endMs: peakWindowEndMs(b.tz, e, nowMs) };
+            }
         }
         return { inside: false, endMs: 0 };
     }

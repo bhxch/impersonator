@@ -246,3 +246,56 @@ describe('DST 结束时刻歧义（真实时区 America/New_York）', () => {
         assert.equal(peak.windowEndMs(wrap, wrap.windows[0], Date.UTC(2026, 5, 15, 1, 40)), Date.UTC(2026, 5, 15, 9, 0));
     });
 });
+
+describe('周几(days)窗口', () => {
+    const MON = Date.UTC(2026, 5, 15, 9, 30);  // 2026-06-15 周一 09:30(窗内)
+    const SAT = Date.UTC(2026, 5, 13, 12, 0);  // 2026-06-13 周六
+    const SUN = Date.UTC(2026, 5, 14, 12, 0);  // 2026-06-14 周日
+
+    it('days 校验:缺省=每天;合法值归一排序去重;空数组/越界/非整数/非数组拒绝', () => {
+        const r = peak.parsePeakConfig({ tz: 'UTC', windows: [{ start: '09:00', end: '10:00', days: [5, 1, 5] }] }, 'x');
+        assert.deepEqual(r.windows, [{ startMin: 540, endMin: 600, days: [1, 5] }]);
+        assert.deepEqual(r.windowsRaw, [{ start: '09:00', end: '10:00', days: [1, 5] }]);
+        assert.deepEqual(
+            peak.parsePeakConfig({ tz: 'UTC', windows: [{ start: '09:00', end: '10:00' }] }, 'x').windows,
+            [{ startMin: 540, endMin: 600 }], // 缺 days 不带键(回显/深比较稳定)
+        );
+        for (const bad of [[], [0], [8], ['1'], [1.5], '135', 5]) { // null 与缺省同义(=每天),不拒
+            assert.throws(
+                () => peak.parsePeakConfig({ tz: 'UTC', windows: [{ start: '09:00', end: '10:00', days: bad }] }, 'x'),
+                /days/,
+                `days=${JSON.stringify(bad)} 应拒绝`,
+            );
+        }
+    });
+    it('isoWeekdayInTz:周一..周日 + 时区换日(UTC 周一 23:00 在上海是周二)', () => {
+        assert.equal(peak.isoWeekdayInTz('UTC', Date.UTC(2026, 5, 15)), 1);
+        assert.equal(peak.isoWeekdayInTz('UTC', Date.UTC(2026, 5, 13)), 6);
+        assert.equal(peak.isoWeekdayInTz('UTC', Date.UTC(2026, 5, 14)), 7);
+        assert.equal(peak.isoWeekdayInTz('Asia/Shanghai', Date.UTC(2026, 5, 15, 23, 0)), 2);
+    });
+    it('闸门:工作日窗周一拦周六放;跨午夜夜窗按起点日归属(周五窗周六凌晨仍在窗,周六晚不在)', () => {
+        const wd = { tz: 'UTC', windows: [{ startMin: 540, endMin: 600, days: [1, 2, 3, 4, 5] }] };
+        assert.equal(peak.activeWindow(wd, MON), wd.windows[0]);   // 周一 09:30 在窗
+        assert.equal(peak.activeWindow(wd, SAT), null);            // 周六 12:00 不在窗
+        const night = { tz: 'UTC', windows: [{ startMin: 22 * 60, endMin: 2 * 60, days: [5] }] };
+        const FRI_NIGHT = Date.UTC(2026, 5, 12, 23, 0);           // 周五 23:00
+        const SAT_EARLY = Date.UTC(2026, 5, 13, 0, 30);           // 周六 00:30(周五窗溢出段)
+        const SAT_NIGHT = Date.UTC(2026, 5, 13, 22, 0);           // 周六 22:00(周六自己的发生日不在 days)
+        assert.equal(peak.activeWindow(night, FRI_NIGHT), night.windows[0]);
+        assert.equal(peak.activeWindow(night, SAT_EARLY), night.windows[0]);
+        assert.equal(peak.activeWindow(night, SAT_NIGHT), null);
+        const hit = (win, now) => peak.pickGateHit(
+            [{ level: 'backend', key: 'b:x', peak: { tz: 'UTC', windows: [win] } }], now, () => 0);
+        assert.ok(hit({ startMin: 540, endMin: 600, days: [1] }, MON));
+        assert.equal(hit({ startMin: 540, endMin: 600, days: [2] }, MON), null);
+    });
+    it('nextWindowOccurrence 跨周:周日看周一窗;赦免一次到周一窗结束', () => {
+        const wd = { tz: 'UTC', windows: [{ startMin: 540, endMin: 600, days: [1] }] };
+        // nextWindowOccurrence 未导出:经 computeOnceUntilMs 钉「窗外 once = 跨周到周一窗结束」
+        assert.equal(peak.computeOnceUntilMs(wd, SUN), Date.UTC(2026, 5, 15, 10, 0));
+        // 无 days 窗回归:窗外 once 仍是次日窗结束(0..2 偏移行为不变)
+        const all = { tz: 'UTC', windows: [{ startMin: 540, endMin: 600 }] };
+        assert.equal(peak.computeOnceUntilMs(all, Date.UTC(2026, 5, 15, 12, 0)), Date.UTC(2026, 5, 16, 10, 0));
+    });
+});

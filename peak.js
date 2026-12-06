@@ -1,7 +1,10 @@
 // peak.js — 高峰时段(peak hours)纯函数核心
 // 职责:peak 配置校验/解析(validatePeakConfig/parsePeakConfig)、时区墙钟分钟(minuteOfDayInTz)、
-//       窗口数学(inWindow/activeWindow/windowEndMs/computeOnceUntilMs/retryAfterSec)、
-//       绑定键与闸门命中(bindingKey/pickGateHit)。
+//       ISO 星期(isoWeekdayInTz)、窗口数学(inWindow/windowDayMatch/activeWindow/windowEndMs/
+//       computeOnceUntilMs/retryAfterSec)、绑定键与闸门命中(bindingKey/pickGateHit)。
+// 周几(days):每窗可选 ISO 星期数组 1=周一..7=周日,缺省=每天。归属按「起点日」——跨午夜窗的
+//       凌晨段归昨日起点日(周五 22:00–次日 02:00 days=[5]:周六 00:30 仍在窗,周六 22:00 不在窗,
+//       那属于周六自己的发生日)。
 // 零依赖:不 require 任何模块,时区运算只用 Intl.DateTimeFormat(tz 别名如 'utc' 一并交给 Intl 处理);
 //       config 接线(Task 2)与请求热路径闸门、管理路由(后续任务)消费。
 // 近似取舍(DST):tz 墙钟分钟 ↔ epoch 的互算采用「首估 + ±1h 三点采样 offset + 回读合法性校验」的
@@ -44,10 +47,15 @@ function validatePeakConfig(p, label) {
 function parsePeakConfig(p, label) {
     if (p == null) return null;
     validatePeakConfig(p, label);
+    const windows = parseWindowMinutes(p.windows, label);
     return {
         tz: p.tz || null,
-        windows: parseWindowMinutes(p.windows, label),
-        windowsRaw: p.windows.map(w => ({ start: w.start, end: w.end })),
+        windows,
+        windowsRaw: windows.map((w, i) => ({
+            start: p.windows[i].start,
+            end: p.windows[i].end,
+            ...(w.days ? { days: w.days } : {}),
+        })),
     };
 }
 
@@ -62,15 +70,23 @@ function parseWindowMinutes(windows, label) {
         if (!w || typeof w !== 'object' || !HHMM_RE.test(w.start) || !HHMM_RE.test(w.end)) {
             throw new Error(`${label}: 窗口须为 'HH:MM' 形态的 {start,end}(严格两位),收到 [${JSON.stringify(w)}]`);
         }
-        for (const k of Object.keys(w)) { // 每窗对象白名单:只允许 start/end,未知键拒绝(T1-1)
-            if (k !== 'start' && k !== 'end') {
-                throw new Error(`${label}: 窗口含未知字段 [${k}](仅允许 start/end)`);
+        for (const k of Object.keys(w)) { // 每窗对象白名单:start/end/days,未知键拒绝(T1-1)
+            if (k !== 'start' && k !== 'end' && k !== 'days') {
+                throw new Error(`${label}: 窗口含未知字段 [${k}](仅允许 start/end/days)`);
             }
+        }
+        let days;
+        if (w.days != null) {
+            if (!Array.isArray(w.days) || w.days.length < 1 || w.days.length > 7
+                || w.days.some(x => !Number.isInteger(x) || x < 1 || x > 7)) {
+                throw new Error(`${label}: 窗口 days 须为 1..7 的整数数组(1=周一..7=周日),收到 [${JSON.stringify(w.days)}]`);
+            }
+            days = [...new Set(w.days)].sort((a, b) => a - b);
         }
         const startMin = Number(w.start.slice(0, 2)) * 60 + Number(w.start.slice(3));
         const endMin = Number(w.end.slice(0, 2)) * 60 + Number(w.end.slice(3));
         if (startMin === endMin) throw new Error(`${label}: 窗口 start 不得等于 end [${w.start}]`);
-        return { startMin, endMin };
+        return { startMin, endMin, ...(days ? { days } : {}) };
     });
     // 归一化为线段后两两判交(线段记录来源窗口下标,重叠报错回显两窗原始 HH:MM);
     // 跨午夜窗的两段来自同窗,因 startMin>endMin 恒不相交,混入无碍
@@ -117,6 +133,23 @@ function ymdInTz(tz, ms) {
         map[part.type] = part.value;
     }
     return { y: Number(map.year), mo: Number(map.month), d: Number(map.day) };
+}
+
+// ms 时刻 tz(为 null 时本地)的 ISO 星期(1=周一..7=周日):取墙钟 Y/M/D 后按 UTC 日历反推,
+// 不需要额外的 Intl 调用。
+function isoWeekdayInTz(tz, ms) {
+    const { y, mo, d } = ymdInTz(tz, ms);
+    return ((new Date(Date.UTC(y, mo - 1, d)).getUTCDay() + 6) % 7) + 1;
+}
+
+// 窗口发生日的星期匹配(days 缺省=每天):归属按「起点日」——跨午夜窗的凌晨段(m < endMin)
+// 归昨日起点日(isoWd=1 的昨日=周日 7)。inWindow 已确保 m 在窗,此处只问发生日。
+function windowDayMatch(win, m, isoWd) {
+    if (!win.days) return true;
+    const startWd = win.startMin > win.endMin && m < win.endMin
+        ? (isoWd === 1 ? 7 : isoWd - 1)
+        : isoWd;
+    return win.days.indexOf(startWd) !== -1;
 }
 
 // ms 时刻 tz(为 null 时本地)的 UTC 偏移毫秒数:tz 本地墙钟视作 UTC 与真实 epoch 之差
@@ -170,11 +203,12 @@ function inWindow(minute, win) {
 }
 
 /**
- * nowMs 所在的活动窗(当日墙钟分钟命中即返回该窗),不在任何窗 → null。
+ * nowMs 所在的活动窗(当日墙钟分钟命中且发生日星期匹配即返回该窗),不在任何窗 → null。
  */
 function activeWindow(parsedPeak, nowMs) {
     const m = minuteOfDayInTz(parsedPeak.tz, nowMs);
-    return parsedPeak.windows.find(w => inWindow(m, w)) || null;
+    const wd = isoWeekdayInTz(parsedPeak.tz, nowMs);
+    return parsedPeak.windows.find(w => inWindow(m, w) && windowDayMatch(w, m, wd)) || null;
 }
 
 /**
@@ -206,9 +240,16 @@ function windowEndMs(parsedPeak, win, nowMs) {
 // 起点仅影响窗次选择与结束过滤,计费口径(闸门分钟判定/豁免终点)不依赖它。
 // 全部结束候选不晚于开始时放弃该候选(Math.min 空集为 Infinity,不得入榜)。
 function nextWindowOccurrence(parsedPeak, nowMs) {
+    const { y, mo, d } = ymdInTz(parsedPeak.tz, nowMs);
+    // 候选起点日的星期:锚点日 + dayOffset 天,按 UTC 日历反推 ISO 星期(days 过滤用)
+    const wdOfOffset = off => ((new Date(Date.UTC(y, mo - 1, d + off)).getUTCDay() + 6) % 7) + 1;
     let best = null;
     for (const win of parsedPeak.windows) {
-        for (const dayOffset of [0, 1, 2]) {
+        // 周几窗最长间隔 7 天(全周单日窗),offset 0..7 覆盖「今日+7」;无 days 窗保持 0..2
+        // (三日覆盖「起止同落缺口」的切换日极端配置)
+        const maxOffset = win.days ? 7 : 2;
+        for (let dayOffset = 0; dayOffset <= maxOffset; dayOffset++) {
+            if (win.days && win.days.indexOf(wdOfOffset(dayOffset)) === -1) continue;
             let starts = epochCandidatesForTzMinute(parsedPeak.tz, nowMs, win.startMin, dayOffset);
             if (!starts.length) starts = [gapFallbackEpoch(parsedPeak.tz, nowMs, win.startMin, dayOffset, nowMs)];
             for (const startMs of starts) {
@@ -267,8 +308,9 @@ function pickGateHit(candidates, nowMs, exemptLookup) {
     for (const c of candidates) {
         if (exemptLookup(c.key) > nowMs) continue; // 赦免未过期(含未来时点):该层放行,不再下探
         const m = minuteOfDayInTz(c.peak.tz, nowMs);
-        const win = c.peak.windows.find(w => inWindow(m, w));
-        if (!win) continue; // 不在窗:该层放行,下探更粗层
+        const wd = isoWeekdayInTz(c.peak.tz, nowMs);
+        const win = c.peak.windows.find(w => inWindow(m, w) && windowDayMatch(w, m, wd));
+        if (!win) continue; // 不在窗(时刻或发生日不匹配):该层放行,下探更粗层
         return { level: c.level, key: c.key, peak: c.peak, retryAfterSec: retryAfterSec(c.peak, nowMs) };
     }
     return null;
@@ -278,7 +320,9 @@ module.exports = {
     validatePeakConfig,
     parsePeakConfig,
     minuteOfDayInTz,
+    isoWeekdayInTz,
     inWindow,
+    windowDayMatch,
     activeWindow,
     windowEndMs,
     computeOnceUntilMs,

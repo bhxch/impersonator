@@ -163,8 +163,9 @@ function sanitizeTarget(t) {
     }
 }
 
-// _peak（parse 后 {tz, windows:[{startMin,endMin}], windowsRaw:[{start,end}]}）→ 生效原始值
-// {tz, windows:[{start,end}]}（与配置输入同形态，管理页可直接回显/回写）或 null
+// _peak（parse 后 {tz, windows:[{startMin,endMin,days?}], windowsRaw:[{start,end,days?}]}）→ 生效原始值
+// {tz, windows:[{start,end,days?}]}（与配置输入同形态，管理页可直接回显/回写；days=ISO 周几
+// 1=周一..7=周日，缺省=每天）或 null
 function displayPeak(p) {
     return p ? { tz: p.tz, windows: p.windowsRaw } : null;
 }

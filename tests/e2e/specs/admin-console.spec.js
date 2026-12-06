@@ -285,3 +285,33 @@ test('区块标题层级与 JSON 字面量配色', async ({ page }) => {
     });
     expect(lit).toBe('var(--muted)');
 });
+
+test('高峰编辑器:周几选择(工作日窗)保存→面板摘要→恢复不限', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const card = page.locator('#endpoints-list .endpoint-card', { hasText: '/mock/v1' });
+    await card.locator('.ep-actions button', { hasText: '编辑' }).click();
+    await expect(page.locator('#edit-overlay')).toBeVisible();
+
+    // peak 配置时段:窗口 09:00–10:00,仅周一~周五(去掉周六/周日两枚 chips)
+    await page.locator('#edit-form .cred-opt', { hasText: '配置时段' }).locator('input').check();
+    await page.locator('#edit-form input[aria-label="窗口开始"]').fill('09:00');
+    await page.locator('#edit-form input[aria-label="窗口结束"]').fill('10:00');
+    await page.locator('#edit-form .peak-day', { hasText: '六' }).locator('input').uncheck();
+    await page.locator('#edit-form .peak-day', { hasText: '日' }).locator('input').uncheck();
+    await page.locator('#edit-form button[type=submit]').click();
+    await expect(page.locator('#edit-overlay')).not.toBeVisible();
+
+    await page.locator('#ep-save').click();
+    // 高峰面板(区块 13)出现 /mock/v1 绑定,时段摘要带周几范围(daysLabel 连跑 ≥3 天 → 周一至周五)
+    const row = page.locator('#peak-tbody tr', { hasText: '/mock/v1' });
+    await expect(row).toBeVisible({ timeout: 15_000 });
+    await expect(row).toContainText('09:00–10:00（周一至周五）');
+
+    // 恢复不限并保存:绑定消失,不留残余影响后续 spec
+    await card.locator('.ep-actions button', { hasText: '编辑' }).click();
+    await expect(page.locator('#edit-overlay')).toBeVisible();
+    await page.locator('#edit-form .cred-opt', { hasText: '不限' }).locator('input').check();
+    await page.locator('#edit-form button[type=submit]').click();
+    await page.locator('#ep-save').click();
+    await expect(page.locator('#peak-tbody tr', { hasText: '/mock/v1' })).toHaveCount(0, { timeout: 15_000 });
+});
