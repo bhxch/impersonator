@@ -21,6 +21,14 @@ describe('目录探测', () => {
         const r = capture.resolveCaptureDir('/proc/nope/deeper');
         assert.ok(r.error);
     });
+    it('resolveCaptureDirPath: 纯路径解析, 不建目录(只读侧用)', () => {
+        const missing = path.join(os.tmpdir(), 'does-not-exist-xyz');
+        const p = capture.resolveCaptureDirPath(path.join(missing, 'impersonator'));
+        assert.equal(p, path.join(missing, 'impersonator'));      // 末段 impersonator → 直接用
+        assert.equal(capture.resolveCaptureDirPath(path.join(missing, 'other')),
+            path.join(missing, 'other', 'impersonator'));         // 共享父目录 → 追加子目录
+        assert.equal(fs.existsSync(missing), false);               // 纯解析: 零 IO 副作用
+    });
 });
 
 describe('header 掩码', () => {
@@ -272,6 +280,13 @@ const readZst = (p) => new Promise((resolve, reject) => {
         .on('error', reject);
 });
 
+// 解压 .zst 并解析首行记录(归档侧定位: 文件名 + id → 行)
+const readFirstRecord = async (dir, name) => {
+    const text = await readZst(path.join(dir, name));
+    const line = text.split('\n').filter(Boolean)[0];
+    return JSON.parse(line);
+};
+
 // 轮询等待条件成立(createWriteStream 的 open 是异步的,文件名在盘上有时延)
 const until = async (fn, ms = 2000) => {
     const t0 = Date.now();
@@ -321,6 +336,97 @@ describe('写盘链', () => {
                 assert.ok(!all.includes(leak), `明文凭据泄漏: ${leak}`);
             }
             assert.ok(all.includes('Bearer sk-s...3456'));            // 掩码形态在盘
+        } finally { capture.disable(s); }
+    });
+
+    it('ingest 回填 captureFile 与各侧字节数字段', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cap-fields-'));
+        const s = capture.createState();
+        capture.enable(s, 10);
+        s.dirResolved = dir;                                    // 固定目录(跳过目录探测)
+        try {
+            capture.ingest(s, { capture: { dir, maxFileSize: 0, keepDays: 7 } }, {
+                v: 1, t: '2026-12-06T00:00:00.000Z', id: 1, method: 'POST', path: '/x',
+                requestBody: 'ab', responseBody: 'cde',
+            });
+            await capture.closeCurrent(s);                       // 排空写队列再读盘
+            const files = fs.readdirSync(dir);
+            assert.equal(files.length, 1);
+            assert.match(files[0], /^capture-\d{8}-\d{3,}\.zst$/);
+            const rec = await readFirstRecord(dir, files[0]);
+            assert.equal(rec.captureFile, files[0]);             // 归档页按 (file, id) 定位
+            assert.equal(rec.requestBodyBytes, 2);
+            assert.equal(rec.responseBodyBytes, 3);
+            assert.equal(rec.upstreamRequestBodyBytes, 0);       // 无该侧 body → 0(字段恒存在)
+        } finally { capture.disable(s); }
+    });
+
+    it('ingest: captureFile 与所在文件一致(同文件多条相同, 滚动后变更)', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cap-file-'));
+        const s = capture.createState();
+        capture.enable(s, 10);
+        s.dirResolved = dir;
+        try {
+            const cfg = { capture: { dir, maxFileSize: 1e9, keepDays: 7 } };
+            capture.ingest(s, cfg, mkRecord('r1', 'A'));
+            capture.ingest(s, cfg, mkRecord('r2', 'B'));
+            await capture.closeCurrent(s);
+            const files = fs.readdirSync(dir).filter(n => n.endsWith('.zst')).sort();
+            assert.equal(files.length, 1, '大阈值: 两条同文件');
+            const recs = (await readZst(path.join(dir, files[0]))).split('\n').filter(Boolean)
+                .map(l => JSON.parse(l));
+            assert.equal(recs.length, 2);
+            for (const r of recs) assert.equal(r.captureFile, files[0]);   // 同文件 → 同名
+        } finally { capture.disable(s); }
+
+        const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'cap-file2-'));
+        const s2 = capture.createState();
+        capture.enable(s2, 10);
+        s2.dirResolved = dir2;
+        try {
+            const cfg = { capture: { dir: dir2, maxFileSize: 1, keepDays: 7 } };  // 必滚动
+            capture.ingest(s2, cfg, mkRecord('r1', 'A'));
+            capture.ingest(s2, cfg, mkRecord('r2', 'B'));
+            await capture.closeCurrent(s2);
+            const files = fs.readdirSync(dir2).filter(n => n.endsWith('.zst')).sort();
+            assert.equal(files.length, 2, '小阈值: 每条独占文件');
+            const names = new Set();
+            for (const f of files) {
+                const line = (await readZst(path.join(dir2, f))).split('\n').filter(Boolean)[0];
+                const rec = JSON.parse(line);
+                assert.equal(rec.captureFile, f);                        // 名字即所在文件
+                names.add(rec.captureFile);
+            }
+            assert.equal(names.size, 2, '滚动后 captureFile 变更');
+        } finally { capture.disable(s2); }
+    });
+
+    it('flushCurrent: 强制收尾当前文件(记录不丢), 收尾后继续写新序号文件, 无活动文件幂等', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cap-flush-'));
+        const cfg = { capture: { dir, maxFileSize: 0, keepDays: 7 } };
+        const s = capture.createState();
+        capture.enable(s, 10);
+        s.dirResolved = dir;
+        try {
+            capture.ingest(s, cfg, mkRecord('f1', 'FLUSH-ONE'));
+            const r = capture.flushCurrent(s);
+            assert.ok(r.flushed, '有活动文件 → 返回 flushed');
+            assert.match(r.flushed.name, /^capture-\d{8}-\d{3,}\.zst$/);
+            assert.ok(r.flushed.bytes > 0, '已入队记录计入字节数');
+            assert.equal(s.files, null, '收尾后当前文件置空');
+            capture.ingest(s, cfg, mkRecord('f2', 'FLUSH-TWO'));  // 收尾后继续写 → 新序号文件
+            await r.done;                                        // 收尾完成 → 文件可读
+            await capture.closeCurrent(s);
+            const files = fs.readdirSync(dir).filter(n => n.endsWith('.zst')).sort();
+            assert.equal(files.length, 2);
+            const other = files.find(f => f !== r.flushed.name);
+            const t1 = await readZst(path.join(dir, r.flushed.name));
+            assert.ok(t1.includes('FLUSH-ONE'));
+            assert.ok(!t1.includes('FLUSH-TWO'), '收尾后新记录不得写回已收尾文件(一文件一条 zstd 流)');
+            assert.ok((await readZst(path.join(dir, other))).includes('FLUSH-TWO'));
+            const r2 = capture.flushCurrent(s);                  // 幂等: 无活动文件
+            assert.equal(r2.flushed, null);
+            await r2.done;
         } finally { capture.disable(s); }
     });
 
