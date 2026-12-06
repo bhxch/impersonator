@@ -378,7 +378,7 @@ body[data-mode="log"] .container {
     <!-- 日志页区块（Task 9 迁出 #page-content 至 container 直下）：仅 log 模式显示（顶部
          body[data-mode] 门控），全高布局见样式注释。筛选行 = 级别组尾/类型组尾「全选/全不选」
          开关 + 文本搜索；勾选/搜索/滚底偏好持久化 localStorage impersonator.log.filters -->
-    <div id="log-block">
+    <div id="log-block" class="hidden">
         <h2>日志</h2>
         <div class="card">
             <p class="ctrl-note">页面仅保留最近 5000 条（进程内存缓冲，超出丢最旧），完整日志见 journald</p>
@@ -1440,7 +1440,8 @@ body[data-mode="log"] .container {
     function modalRequestClose(entry) {
         var opts = entry.opts;
         if (typeof opts.isDirty === 'function' && opts.isDirty()) {
-            // 脏关闭确认（Task 4 给编辑器接线 isDirty；当前无调用方传入 → Esc/遮罩直关）
+            // 脏关闭确认（Task 4 给三个编辑器接线 isDirty；sudo/capture/playground/confirm
+            // 等无 isDirty 的模态走下方直关）
             confirmDialog({ title: '放弃未保存的修改？', body: '模态内存在未保存的修改，确认放弃并关闭？', tone: 'warning' })
                 .then(function (ok) { if (ok) closeModal(entry.overlay); });
             return;
@@ -1483,7 +1484,8 @@ body[data-mode="log"] .container {
             confirmCancel.addEventListener('click', onCancel);
             setText(confirmTitle, opts.title);
             setText(confirmBody, opts.body);
-            setClass(confirmOk, opts.tone === 'danger' ? 'btn-danger' : 'btn-plain');
+            confirmOk.classList.remove('btn-danger', 'btn-plain'); // 修饰类细化替换，保留 HTML 常驻类
+            confirmOk.classList.add(opts.tone === 'danger' ? 'btn-danger' : 'btn-plain');
             openModal(confirmModal, {
                 initialFocus: confirmOk,
                 labelledBy: 'confirm-title',
@@ -2539,8 +2541,9 @@ body[data-mode="log"] .container {
             inFlight = true;
             try {
                 var res = await fetchJSON('/_admin/api/config');
-                if (res.status === 401) { // 会话过期（§5.3 401 统一）：停表 + 出共享登录卡
+                if (res.status === 401) { // 会话过期（§5.3 401 统一）：停表 + 清错误行 + 出共享登录卡
                     stop();
+                    hide(globalError);
                     show(authCard);
                     passwordInput.focus();
                     return;
@@ -2550,7 +2553,8 @@ body[data-mode="log"] .container {
                     applyAdminState(res.data);
                     renderBadge();
                     onUpdate(res.data);
-                } else if (res.status !== 200) { // 非 200（401 除外）：出错误行，下轮成功即清
+                } else if (res.status !== 200) { // 非 200（401 除外）：收空壳区块出错误行，下轮成功即清并亮回
+                    hide(capBlock);
                     setError(globalError, '加载配置失败（HTTP ' + res.status + '）', res.data);
                 }
             } catch (e) { /* 静默重试：下轮自愈 */ } finally {
@@ -2560,7 +2564,6 @@ body[data-mode="log"] .container {
         function stop() {
             if (timer) { clearInterval(timer); timer = null; }
         }
-        stop();     // 双起防御：复用入口（登录恢复）先清旧表再起
         pollOnce(); // boot 首拉，成功即回调 onUpdate（区块点亮/起流轮询由消费方承担）
         timer = setInterval(pollOnce, intervalMs);
         return { stop: stop, refreshNow: pollOnce };
@@ -3140,7 +3143,7 @@ body[data-mode="log"] .container {
         if (!state.captureAvailable) {
             capEmpty.textContent = '服务端未配置 CAPTURE_DIR，无法开启抓包';
         } else {
-            capEmpty.textContent = '抓包未开启——到配置页顶栏「抓包」开启';
+            capEmpty.textContent = '抓包未开启——到配置页顶栏『抓包』开启';
             capEmpty.appendChild(document.createTextNode(' '));
             var link = document.createElement('a');
             link.id = 'link-config';
@@ -4097,9 +4100,9 @@ body[data-mode="log"] .container {
         initConfigPage();
     } else {
         // 泄漏防御（Task 12 清理）：log/capture 页无批量栏，清掉容器可能残留的内联底
-        // padding（内联值会压过 log 页全高布局的 `padding: 0`），交还样式表控制
-        var pc = document.querySelector('.container');
-        if (pc) pc.style.paddingBottom = '';
+        // padding（内联值会压过两页样式表的容器 padding），交还样式表控制
+        var c = document.querySelector('.container');
+        if (c) c.style.paddingBottom = '';
         if (ADMIN_MODE === 'log') initLogPage();
         else initCapturePage();
     }
