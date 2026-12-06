@@ -1,14 +1,27 @@
 // holidays.js — 中国法定节假日日历（holiday-cn 数据源）
-// 职责：从 jsDelivr CDN 拉取 NateScarlet/holiday-cn 按年 JSON（{ days: [{name, date:'YYYY-MM-DD',
-//       isOffDay: true=休息日|false=调休补班日}, ...] }），解析出各年休息日集合，提供 O(1) 的
-//       isOffDay(dateStr) 查询与状态快照。热路径（peak 闸门节假日过滤）只做内存 Set 查表；
-//       网络拉取只发生在启动与每日刷新（异步旁路，失败不抛出、不阻塞转发）。
+// 职责：按序从多源（网络 URL 模板 / 本地目录）拉取 NateScarlet/holiday-cn 按年 JSON
+//       （{ days: [{name, date:'YYYY-MM-DD', isOffDay: true=休息日|false=调休补班日}, ...] }），
+//       解析出各年休息日集合，提供 O(1) 的 isOffDay(dateStr) 查询与状态快照。热路径（peak
+//       闸门节假日过滤）只做内存 Set 查表；拉取只发生在启动与每日刷新（异步旁路，失败不抛出、
+//       不阻塞转发），网络源带 10s 超时。
+// 多源回退：sources 为有序数组，每年拉取逐源尝试、首个成功即用，全部失败才记该年失败，
+//       各源错误聚合成一条消息（源1[network]: …; 源2[local]: …）。
 // 降级方向（计费安全）：数据缺失/不可达/未覆盖的年份一律按「普通日」处理（isOffDay 返回 null，
 //       调用方照拦）——真节假日误拦不亏钱（彼时 DeepSeek 本就按错峰价计费），工作日误放行
-//       才是真金白银的高峰价。lastError/状态经 status() 暴露给管理页亮告警。
-// 可注入：createHolidayCalendar(fetchImpl) 便于测试与未来替换数据源。
+//       才是真金白银的高峰价。任何失败都不回滚已缓存数据（沿用上次成功版本，告警含义是
+//       「数据陈旧化、跟进不到年中调整」，不是「数据没了」），lastError 经 status() 暴露给
+//       管理页亮告警。
+// pending 语义：未来年份全源 404/ENOENT 且无缓存 → 属「国务院未公布」的预期态，归入 pending
+//       中性集合、不计告警（公布当日由每日刷新自动收录）；跨年翻转成当前年后仍缺数据 →
+//       转 lastError 照常告警。pending 与 lastError 可并存（pending 年份遇网络故障照记）。
+// 可注入：createHolidayCalendar(sources, io)，io = { fetch?, readFile?, now? }，
+//       缺省全局 fetch / fs.promises.readFile / new Date()。
 
-const HOLIDAY_CN_URL = 'https://cdn.jsdelivr.net/gh/NateScarlet/holiday-cn@master';
+const fs = require('fs');
+const path = require('path');
+
+const HOLIDAY_CN_URL = 'https://cdn.jsdelivr.net/gh/NateScarlet/holiday-cn@master/{year}.json';
+const FETCH_TIMEOUT_MS = 10000;
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -40,26 +53,64 @@ function parseYearPayload(year, payload) {
 }
 
 /**
- * 日历实例工厂。fetchImpl 可注入（测试/换源），缺省全局 fetch（Bun 原生）。
+ * 日历实例工厂。sources 为有序数据源（每年按序逐源尝试，首个成功即用）：
+ *   [{ type:'network', urlTemplate:'…{year}…' } | { type:'local', dir:'…' }, ...]，
+ *   非数组/空数组 → 缺省 jsDelivr 单源。io 可注入（测试）：fetch/readFile/now 缺省
+ *   全局 fetch / fs.promises.readFile / new Date()。
  * 线程模型：单线程事件循环内 Set 读写原子；refreshYear 并发由 refreshing Promise 收敛。
  */
-function createHolidayCalendar(fetchImpl) {
-    const fetchFn = fetchImpl || ((u) => fetch(u));
-    const years = new Map(); // year → { off: Set<'YYYY-MM-DD'>, fetchedAt: ms }
-    let lastError = null;    // 最近一次拉取失败 { year, message, at }；成功即清
+function createHolidayCalendar(sources, io) {
+    const srcs = Array.isArray(sources) && sources.length > 0
+        ? sources
+        : [{ type: 'network', urlTemplate: HOLIDAY_CN_URL }];
+    const hooks = io || {};
+    const fetchFn = hooks.fetch || ((u, o) => fetch(u, o));
+    const readFileFn = hooks.readFile || ((p) => fs.promises.readFile(p, 'utf8'));
+    const nowFn = hooks.now || (() => new Date());
+    const years = new Map();   // year → { off: Set<'YYYY-MM-DD'>, fetchedAt: ms }
+    const pending = new Set(); // 「未公布」年份（未来年全源 404/ENOENT 且无缓存）
+    let lastError = null;      // 最近一次拉取失败 { year, message, at }；成功即清
 
     async function refreshYear(year) {
-        try {
-            const resp = await fetchFn(`${HOLIDAY_CN_URL}/${year}.json`);
-            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-            const payload = await resp.json();
-            years.set(year, parseYearPayload(year, payload));
-            lastError = null;
-            return true;
-        } catch (e) {
-            lastError = { year, message: e.message, at: Date.now() };
+        const errors = [];
+        for (const src of srcs) {
+            try {
+                let parsed;
+                if (src.type === 'local') {
+                    // 尾随斜杠交给 path.join 消化；JSON 解析失败同样算该源失败，继续下一源
+                    parsed = parseYearPayload(year, JSON.parse(await readFileFn(path.join(src.dir, `${year}.json`))));
+                } else {
+                    const url = src.urlTemplate.split('{year}').join(String(year));
+                    const resp = await fetchFn(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+                    if (!resp.ok) {
+                        throw Object.assign(new Error(`HTTP ${resp.status}`), { notFound: resp.status === 404 });
+                    }
+                    parsed = parseYearPayload(year, await resp.json());
+                }
+                years.set(year, parsed);
+                pending.delete(year);
+                lastError = null;
+                return true;
+            } catch (e) {
+                // 单源失败记入本轮尝试、继续下一源；404/ENOENT 打 notFound 标记供全源
+                // 失败后分类（注入的 readFile 可能抛非 Error 形态，统一容错取 message）
+                errors.push({
+                    message: e && e.message ? e.message : String(e),
+                    notFound: Boolean(e && (e.notFound === true || e.code === 'ENOENT')),
+                });
+            }
+        }
+        // 全源失败：缓存不回滚，按聚合错误分类——
+        //   全源 404/ENOENT（未公布类）且是无缓存的未来年 → pending 中性态，不告警；
+        //   其余（任一源网络/5xx/解析故障、当前年 404、已有缓存年数据消失）→ lastError
+        const message = errors.map((e, i) => `源${i + 1}[${srcs[i].type}]: ${e.message}`).join('; ');
+        const allNotFound = errors.every((e) => e.notFound);
+        if (allNotFound && year > nowFn().getFullYear() && !years.has(year)) {
+            pending.add(year);
             return false;
         }
+        lastError = { year, message, at: Date.now() };
+        return false;
     }
 
     // 确保 [fromYear, toYear] 各年有数据；已有数据的年跳过（刷新节奏由调用方定时全量重拉）
@@ -93,9 +144,20 @@ function createHolidayCalendar(fetchImpl) {
         return isWeekend ? true : false;          // 未登记：周末=休息，其余=工作日
     }
 
-    // 状态快照（管理页 config 暴露）：offDays 供前端面板做本地「段内/段外」判定
+    // 状态快照（管理页 config 暴露）：offDays 供前端面板做本地「段内/段外」判定；
+    // pending 为「未公布」年份中性集合（升序，不亮告警）；sources 回显生效数据源次序
     function status() {
-        const out = { provider: 'cn', ready: years.size > 0, years: [], offDays: [], lastError };
+        const out = {
+            provider: 'cn',
+            ready: years.size > 0,
+            years: [],
+            offDays: [],
+            pending: [...pending].sort((a, b) => a - b),
+            sources: srcs.map((s) => (s.type === 'local'
+                ? { type: s.type, dir: s.dir }
+                : { type: s.type, urlTemplate: s.urlTemplate })),
+            lastError,
+        };
         for (const [year, y] of years) {
             out.years.push({ year, fetchedAt: y.fetchedAt, count: y.off.size });
             for (const d of y.off) out.offDays.push(d);
@@ -107,8 +169,8 @@ function createHolidayCalendar(fetchImpl) {
     return { ensureYears, refreshYears, isOffDay, status };
 }
 
-// 默认单例（impersonator 直接消费 isOffDay/status/refreshYears/ensureYears）；
-// createHolidayCalendar 供测试注入 fetch
+// 默认单例（impersonator 直接消费 isOffDay/status/refreshYears/ensureYears，走缺省 jsDelivr 源）；
+// createHolidayCalendar 供测试与换源部署注入 sources/io
 module.exports = {
     createHolidayCalendar,
     parseYearPayload,
