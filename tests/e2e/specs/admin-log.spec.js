@@ -14,7 +14,8 @@ let api; // node 侧 request context(登录前打代理产生"模型映射"日�
 
 test.beforeAll(async () => {
     api = await request.newContext();
-    // ^claude- 映射命中 → 代理产出"模型映射"日志(mock 无 /chat 规则 → echo 200,转发链路成立)
+    // ^claude- 映射命中 → 代理产出"模型映射"日志(mock-rules 预置 /mock/v1/chat 规则应答,
+    // 转发链路成立;本用例只看日志流,不断言上游响应体)
     await api.post(`${PROXY}/mock/v1/chat`, {
         headers: { authorization: 'Bearer inbound-e2e-token' },
         data: { model: 'claude-x', messages: [] },
@@ -31,7 +32,6 @@ test('日志页渲染:高全宽流 + 日期时间戳', async ({ page }) => {
 });
 test('文本搜索过滤', async ({ page }) => {
     await loginAndSudo(page, creds); await page.goto('/_admin/log');
-    const before = await page.locator('#log-stream .log-line').count();
     await page.locator('#log-search').fill('不存在的子串xyz');
     await expect(page.locator('#log-empty')).toContainText('无匹配');
     await page.locator('#log-search').fill('');
@@ -63,6 +63,5 @@ test('401 中断 → 登录卡 → 原地恢复轮询不双起', async ({ page }
     await page.locator('#password-input').fill(require('../.e2e-credentials.json').adminPassword);
     await page.locator('#login-btn').click();
     await expect(page.locator('#auth-card')).not.toBeVisible();
-    const seqs = [];                                                     // 恢复后条目到达且不重复
     await expect(page.locator('#log-stream .log-line').first()).toBeVisible({ timeout: 15_000 });
 });

@@ -1450,5 +1450,12 @@ describe('抓包路由与热路径', () => {
         const after = await (await q(r => r)).json();
         assert.equal(after.enabled, true);
         assert.ok(after.expiresAt > Date.now());
+        // 收尾关窗(与本文件其他开窗用例惯例一致):显式停抓包并以流端点回读确认
+        await fetch(`${capUrl}/_admin/api/capture`, { method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: `${capAdmin}; ${capSudo}` },
+            body: JSON.stringify({ enabled: false }) });
+        const closed = await (await q(r => r)).json();
+        assert.equal(closed.enabled, false);
+        assert.equal(closed.expiresAt, 0);
     });
 });

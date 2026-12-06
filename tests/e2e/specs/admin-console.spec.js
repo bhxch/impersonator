@@ -31,24 +31,29 @@ test('登录 → 提权,徽标三态', async ({ page }) => {
     await page.locator('#btn-sudo').click();
     await expect(page.locator('#sudo-modal')).toBeVisible();
     await page.locator('#sudo-password').fill(creds.sudoPassword);
-    await page.locator('#sudo-submit').click();
+    await page.locator('#sudo-modal button[type=submit]').click();
     await expect(page.locator('#sudo-modal')).not.toBeVisible();
     await expect(page.locator('#sudo-badge')).toContainText(BADGE.SUDO);
 });
 
-// route 改写配置:sudoEnabled=false → 徽标只读态(能力开关缺失即不可编辑,与登录态无关)
+// route 改写配置:sudoEnabled=false → 徽标只读态(能力开关缺失即不可编辑,与登录态无关)。
+// 判别力加固:先以未改写态断言「可编辑·未提权」,再套 route 重载,徽标须翻「只读」——
+// 改写未生效时登录态徽标恒为 EDITABLE,用例必失败,消除「401 预置只读」的假通过面
 test('徽标只读态(route 改写 sudoEnabled=false)', async ({ page }) => {
+    await page.goto('/_admin');
+    await page.locator('#password-input').fill(creds.adminPassword);
+    await page.locator('#login-btn').click();
+    await expect(page.locator('#sudo-badge')).toHaveText(BADGE.EDITABLE); // 未改写基线
+
     await page.route('**/_admin/api/config', async route => {
         const resp = await route.fetch();
         const data = await resp.json();
-        if (!data.admin) return route.fulfill({ response: resp }); // 登录前 401 响应无 admin 字段,原样放行
+        if (!data.admin) return route.fulfill({ response: resp }); // 401 等无 admin 响应原样放行
         data.admin.sudoEnabled = false;
         await route.fulfill({ response: resp, body: JSON.stringify(data) });
     });
-    await page.goto('/_admin');
-    await page.locator('#password-input').fill(require('../.e2e-credentials.json').adminPassword);
-    await page.locator('#login-btn').click();
-    await expect(page.locator('#sudo-badge')).toHaveText('只读');
+    await page.reload();
+    await expect(page.locator('#sudo-badge')).toHaveText(BADGE.RO);
 });
 // 后续用例各自独立 page,serial 顺序下先走幂等登录+提权
 
@@ -80,6 +85,8 @@ test('UI 新增端点并保存', async ({ page }) => {
     // 保存成功 = config 重拉后端点列表出现新 path 与映射
     await expect(page.locator('#endpoints-list')).toContainText('/mock/e2e', { timeout: 15_000 });
     await expect(page.locator('#endpoints-list')).toContainText('mock-model', { timeout: 15_000 });
+    // 保存成功反馈行(Task 5):成功必须可见,而非仅靠徽标消失的负空间
+    await expect(page.locator('#save-ok')).toContainText('已保存');
 });
 
 test('代理转发命中 mock 预置响应,凭据透传', async () => {
