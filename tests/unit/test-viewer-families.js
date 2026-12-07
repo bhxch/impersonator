@@ -539,6 +539,34 @@ test('Chat:缺 role 的消息也把内容成段(兜底 flush)', () => {
     assert.strictEqual(ir.blocks[0].segments[0].text, 'hi');
 });
 
+test('Chat:混型 content 数组的段序按 JSON 序(文本与非文本块交错)', () => {
+    // 内容数组里文本块与非文本块交错时，段序必须跟 JSON 成员序一致 ——
+    // 逐段攒（只记数组起始下标）会把文本块全挤到非文本块前面
+    const img = { type: 'image_url', image_url: { url: 'https://x/y.png' } };
+    const cases = [
+        { content: [img, { type: 'text', text: 'x' }], role: 'assistant' },
+        { role: 'assistant', content: [img, { type: 'text', text: 'x' }] },
+        { content: [{ type: 'text', text: 'a' }, img, { type: 'text', text: 'b' }], role: 'assistant' },
+    ];
+    const expect = [['image', 'text'], ['image', 'text'], ['text', 'image', 'text']];
+    for (let i = 0; i < cases.length; i++) {
+        const ir = parseRequestFamily('openai-chat', JSON.stringify({ messages: [cases[i]] }));
+        assert.deepStrictEqual(ir.blocks[0].segments.map(s => s.kind), expect[i],
+            '段序应与 JSON 序一致：' + JSON.stringify(cases[i]));
+    }
+});
+
+test('Chat:混型 content 数组 + tool_calls,role 最后时段序仍按 JSON 序', () => {
+    const ir = parseRequestFamily('openai-chat', JSON.stringify({
+        messages: [{
+            content: [{ type: 'image_url', image_url: { url: 'https://x/y.png' } }, { type: 'text', text: 'x' }],
+            tool_calls: [{ id: 'c1', type: 'function', function: { name: 'f', arguments: '{}' } }],
+            role: 'assistant',
+        }],
+    }));
+    assert.deepStrictEqual(ir.blocks[0].segments.map(s => s.kind), ['image', 'text', 'tool_use']);
+});
+
 test('对象型参数:无原文时落 null 并告警', () => {
     // createRequestParser(family) 无第二参 → 切不出 response_format 的值
     const parser = createRequestParser('openai-chat');
@@ -559,6 +587,25 @@ test('对象型参数:内容被截断时标"未解析"而非残缺 JSON', () => 
     assert.ok(param, '应有条目');
     assert.strictEqual(param.value, '未解析');
     assert.ok(!String(param.value).includes('json_object'), '不该显示残缺 JSON 原文');
+});
+
+test('对象型参数:告警文案分清"截断"与"畸形但完整"', () => {
+    // ① 结构闭合但语法坏（尾逗号）→ 不是"内容不完整"
+    const malformed = parseRequestFamily('openai-chat', '{"response_format":{"type":"json_object",}}');
+    const m = malformed.notices.find(n => /response_format/.test(n));
+    assert.ok(m, '应有告警');
+    assert.match(m, /格式不合法|语法错误/);
+    assert.ok(!/内容不完整/.test(m), '语法错误不该说成内容不完整：' + m);
+
+    // ② 结构没闭合（真的被截断）→ 内容不完整
+    const truncated = parseRequestFamily('openai-chat', '{"response_format":{"type":"json_object"');
+    const t = truncated.notices.find(n => /response_format/.test(n));
+    assert.ok(t, '应有告警');
+    assert.match(t, /内容不完整|截断/);
+    assert.ok(!/语法错误/.test(t), '截断不该说成语法错误：' + t);
+
+    // 路径后缀不再重复参数名
+    assert.strictEqual((m.match(/response_format/g) || []).length, 1, '参数名不该重复：' + m);
 });
 
 test('Responses input 是字符串数组:每个元素一个 user 块', () => {

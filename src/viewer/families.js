@@ -366,28 +366,42 @@
         return String(v);
     }
 
-    // 待定文本：role 还没读到时先攒着，等定性（role 是不是 'tool'）。
-    // JSON 成员序不保证 —— role 可能排在 content 之后，所以**不能在容器打开时刻定角色**
-    // （那时的 role 恒为空，定性会整个走偏）。
-    function deferText(env, frame, text) {
+    // Chat 的消息内容：**整段**先进"待定"缓冲，role 已知后一次性按原位插回。
+    //
+    // 为什么要缓冲：JSON 成员序不保证 —— role 可能排在 content 之后，那一刻还定不了
+    // "这段内容是正文还是工具返回"。整段缓冲（而不是逐段攒）才能保住内容数组**内部**
+    // 的块序（文本块与非文本块交错时，逐段攒会把文本块全挤到非文本块前面）。
+    function pushContentSeg(env, frame, seg) {
         const rec = frame.msgRec;
-        if (!rec) return;
+        if (!rec) { env.emitSegment(frame, seg); return; }
+        if (!rec.pendingSegs) rec.pendingSegs = [];
         if (rec.pendingAt === undefined) {
             const b = env.blockOf(frame);
             rec.pendingAt = b ? b.segments.length : 0;
         }
-        if (!rec.pendingText) rec.pendingText = [];
-        rec.pendingText.push(text);
+        rec.pendingSegs.push(seg);
     }
 
-    // 待定文本成段：放回内容数组原来的位置（段序不因 role 在 JSON 里的位置而变）
-    function flushPending(env, frame) {
+    // 待定内容成段：role 不是 'tool' 时整段按原位插回；role 是 'tool' 时文本段并进
+    // tool_result（其余段照常成段）。role 还没读到就继续等（force = 消息结束时兜底）。
+    function flushContent(env, frame, force) {
         const rec = frame.msgRec;
-        if (!rec || !rec.pendingText || !rec.pendingText.length) return;
-        const texts = rec.pendingText;
-        rec.pendingText = [];
-        const segs = [];
-        for (const t of texts) segs.push({ kind: 'text', text: t });
+        if (!rec || !rec.pendingSegs || !rec.pendingSegs.length) return;
+        const role = rec.fields.role;
+        if (role === undefined && !force) return; // role 还没到：定性不了，继续等
+        if (role === 'tool') {
+            const texts = [];
+            const others = [];
+            for (const s of rec.pendingSegs) {
+                if (s.kind === 'text') texts.push(s.text === undefined ? '' : s.text);
+                else others.push(s);
+            }
+            rec.toolTexts = (rec.toolTexts || []).concat(texts);
+            rec.pendingSegs = others;
+            if (!others.length) { rec.pendingSegs = null; return; }
+        }
+        const segs = rec.pendingSegs;
+        rec.pendingSegs = null;
         env.insertSegments(frame, rec.pendingAt, segs);
     }
 
@@ -672,21 +686,15 @@
                     if (key === 'role') {
                         rec.fields.role = ev.value;
                         env.setBlockRole(frame, ev.value);
-                        // role 到手：待定文本若不是工具返回，成段（放回原位，段序不受 role 位置影响）
-                        if (ev.value !== 'tool') flushPending(env, frame);
+                        // role 到手 → 内容定性（是正文还是工具返回），成段
+                        flushContent(env, frame, false);
                         return true;
                     }
                     if (key === 'content') {
                         if (ev.type === 'null') return true; // 没有正文
                         if (ev.type !== 'string') return false;
-                        // role 可能是 'tool'（content 是"工具返回"而不是正文），也可能还没读到
-                        // —— 两种都先攒着，等定性；只有确定不是 tool 时才直接成段。
-                        const role = rec.fields.role;
-                        if (role !== undefined && role !== 'tool') {
-                            env.emitSegment(frame, { kind: 'text', text: ev.value });
-                            return true;
-                        }
-                        deferText(env, frame, ev.value);
+                        // 先进缓冲：role 可能还没读到（也可能是 'tool'）
+                        pushContentSeg(env, frame, { kind: 'text', text: ev.value });
                         return true;
                     }
                     if (key === 'reasoning_content' && ev.type === 'string') {
@@ -700,13 +708,7 @@
             // 数组元素本身是标量：content: ["42"]（Chat 允许字符串数组形态）
             onArrayScalar: function (env, frame, ev) {
                 if (frame.ctx === 'contentArray' && ev.type === 'string') {
-                    const rec = frame.msgRec;
-                    const role = rec ? rec.fields.role : undefined;
-                    if (role !== undefined && role !== 'tool') {
-                        env.emitSegment(frame, { kind: 'text', text: ev.value });
-                        return true;
-                    }
-                    deferText(env, frame, ev.value);
+                    pushContentSeg(env, frame, { kind: 'text', text: ev.value });
                     return true;
                 }
                 return false;
@@ -715,39 +717,41 @@
                 const c = frame.ctx;
                 const rec = frame.rec;
                 const f = rec.fields;
-                if (c === 'message') {
+                if (c === 'contentArray') {
+                    // 内容数组读完：role 已知就成段，未知就继续等（role 可能在它之后）
+                    flushContent(env, frame, false);
+                } else if (c === 'message') {
                     if (f.role === 'tool') {
-                        // 工具返回：正文形态的 content（字符串或块数组）都攒在待定文本里
-                        const parts = rec.pendingText || [];
+                        // 工具返回：内容（字符串或块数组）的文本并进 tool_result
+                        flushContent(env, frame, true);
                         env.emitSegment(frame, {
                             kind: 'tool_result',
                             toolUseId: f.tool_call_id === undefined ? '' : f.tool_call_id,
-                            content: parts.join('\n'),
+                            content: (rec.toolTexts || []).join('\n'),
                         });
                     } else {
-                        flushPending(env, frame); // role 从没出现过的消息：待定文本按正文成段
+                        // role 从没出现过（消息里没有 role 键）：内容按正文成段
+                        flushContent(env, frame, true);
                     }
                 } else if (c === 'contentBlock') {
                     const type = f.type;
                     if (type === 'text' || type === 'input_text' || type === 'output_text') {
-                        const text = f.text === undefined ? '' : f.text;
-                        const mrec = frame.msgRec;
-                        const role = mrec ? mrec.fields.role : undefined;
-                        if (role !== undefined && role !== 'tool') {
-                            env.emitSegment(frame, { kind: 'text', text: text });
-                        } else {
-                            // role=tool 的消息：内容块不是正文，是"工具返回"的一部分
-                            // （攒着，别单独出一张空 tool_result 卡）
-                            deferText(env, frame, text);
-                        }
+                        pushContentSeg(env, frame, {
+                            kind: 'text',
+                            text: f.text === undefined ? '' : f.text,
+                        });
                     } else if (type === 'refusal') {
-                        env.emitSegment(frame, {
+                        pushContentSeg(env, frame, {
                             kind: 'text',
                             text: f.refusal === undefined ? (f.text === undefined ? '' : f.text) : f.refusal,
                         });
                     } else if (type === 'image_url') {
                         const url = f.url === undefined ? '' : f.url;
-                        env.emitSegment(frame, { kind: 'image', name: 'image_url', url: clipText(url, 200) });
+                        pushContentSeg(env, frame, {
+                            kind: 'image',
+                            name: 'image_url',
+                            url: clipText(url, 200),
+                        });
                     } else {
                         env.notice('未知内容块类型：' + (type === undefined ? '(缺 type)' : type), frame.path);
                     }
@@ -1063,7 +1067,8 @@
 
         // 容器关闭：子收集器落地 / 并入父记录 / 族解释
         // endOffset —— 该容器在原文中的结束偏移（未闭合时取文末）
-        function closeFrame(frame, endOffset) {
+        // closed —— 是否正常闭合（false = 撞上截断，结构没闭合）
+        function closeFrame(frame, endOffset, closed) {
             const c = frame.ctx;
             if (c === null || c === 'root') return;
             const parent = stack[stack.length - 1];
@@ -1108,9 +1113,15 @@
                     text = null;
                 }
                 if (text === null) {
-                    // 截断/畸形 → 不显示残缺 JSON 原文，标"未解析"
+                    // 解析失败有两种情形，诊断信息要分清：
+                    //   ① 结构没闭合 → 内容被截断；
+                    //   ② 结构闭合但语法坏（尾逗号等）→ JSON 格式不合法。
+                    // 两种都不显示残缺 JSON 原文，徽标值标"未解析"。
                     env.summary(frame.blob.name, '未解析', 'param');
-                    env.notice('参数 ' + frame.blob.name + ' 未解析（内容不完整）', frame.path);
+                    env.notice(
+                        closed ? '参数格式不合法：JSON 语法错误' : '参数内容不完整：已截断',
+                        frame.path
+                    );
                     return;
                 }
                 env.summary(frame.blob.name, clipText(text, 200), 'param');
@@ -1201,7 +1212,7 @@
                 openContainer(frame, ev, parent);
             } else if (type === 'endObject' || type === 'endArray') {
                 const frame = stack.pop();
-                if (frame) closeFrame(frame, ev.end);
+                if (frame) closeFrame(frame, ev.end, true);
             } else if (type === 'key') {
                 const frame = stack[stack.length - 1];
                 if (frame && frame.kind === 'object') frame.pendingKey = ev.value;
@@ -1224,7 +1235,7 @@
             // （否则最后一条 tool_use 会因为它的 input 没闭合而整段丢失）。
             while (stack.length) {
                 const frame = stack.pop();
-                closeFrame(frame, src.length);
+                closeFrame(frame, src.length, false);
             }
             if (spec && !sawRoot) builder.notice(src ? '未解析出 JSON 对象' : '请求体为空');
             if (!merged && systemBlocks.length) {
