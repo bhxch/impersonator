@@ -109,6 +109,13 @@ peak 对象三层同构：
 - `tz` 可选，合法 IANA 时区名，缺省服务器本地时区；`windows` 1..16 项，
   `start`/`end` 严格 24 小时制 `HH:MM`，`start ≠ end`，`start > end` 表示
   跨午夜。buildConfig 阶段预解析为 `{tzResolved, windows: [{startMin, endMin}]}`。
+- **`spillMin`（窗口溢出，0..30 整数分钟，缺省 1）**（2026-12-07 追加）：实际拦截
+  窗口在配置窗口基础上前后各延伸该分钟数（上游实际进/出峰与官方定义存在分钟级
+  偏移，边界缓冲默认开启；显式 `0` 关闭）。parse 阶段物化进分钟窗并模 1440 归一
+  （延伸跨日的直窗自然落进跨午夜窗表达，判定/Retry-After/赦免的现有语义全部适用；
+  带 days 的延伸跨日段归属起点日），重叠检测在延伸后的窗口上做（间隔 < 2×spill 的
+  双窗即拒）。`windowsRaw` 保留原值供管理页回显，config 出口带生效 `spillMin`
+  （displayPeak 恒写——缺席会让前端按缺省物化，显式 0 回写时漂移成 1）。
 - backend 层：env `BACKENDS[id].peak`（回退形态，热重载支持）或
   ENDPOINTS_FILE 对象形态的 `backendPeaks[id]`（网页编辑）。
 - endpoint 层：`endpoint.peak`；mapping 层：`mapping.peak`（两处均在 env
