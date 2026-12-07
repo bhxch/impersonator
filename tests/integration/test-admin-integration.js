@@ -844,7 +844,7 @@ describe('PUT /_admin/api/endpoints 保存全链', () => {
         assert.ok(after.endpoints.find(ep => ep.path === '/file-ep2').inboundBearer, 'matchPath 定位的凭据应保留');
 
         const onDisk = fs.readFileSync(epJsonPath, 'utf8');
-        assert.equal(fs.statSync(epJsonPath).mode & 0o777, 0o600, 'endpoints.json 应以 0600 落盘');
+        assert.equal(fs.statSync(epJsonPath).mode & 0o777, 0o660, 'endpoints.json 应以 0660 落盘');
         const diskFile = JSON.parse(onDisk);
         assert.deepEqual(diskFile.endpoints.map(e => e.path), ['/file-ep2']);
         assert.deepEqual(diskFile.backendPeaks, {}, '保存应写对象形态（backendPeaks 键随文件落盘）');

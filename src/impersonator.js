@@ -571,7 +571,7 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                         throw { code: 400, error: e.message };
                     }
 
-                    store.atomicWrite0600(epFilePath, store.serializeEndpointsFile(reshaped, body.backendPeaks));
+                    store.atomicWrite0660(epFilePath, store.serializeEndpointsFile(reshaped, body.backendPeaks));
                     const revBefore = currentRev();
                     reloadConfig(); // 内部失败保旧配置并 console.error
                     if (currentRev() === revBefore) {
