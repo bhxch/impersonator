@@ -136,12 +136,12 @@ test('Anthropic thinking 增量与 usage 合并', () => {
 test('无法解释的事件记入 warnings 而不丢弃', () => {
     const text = [
         'event: message_start\ndata: {"type":"message_start","message":{"id":"m"}}\n\n',
-        'event: ping\ndata: {"type":"ping"}\n\n',
+        'event: mystery_event\ndata: {"type":"mystery_event","x":1}\n\n',
     ].join('');
     const r = assembleSse(text, {});
     assert.strictEqual(r.ok, true);
     assert.strictEqual(r.warnings.length, 1);
-    assert.match(r.warnings[0], /ping/);
+    assert.match(r.warnings[0], /mystery_event/);
 });
 
 test('OpenAI chat 的 tool_calls 按 index 累加 arguments', () => {
@@ -188,6 +188,129 @@ test('Responses 的 response.completed 带出的 output 优先于增量组装', 
     ].join('');
     const r = assembleSse(text, {});
     assert.strictEqual(r.result.output[0].content[0].text, '答案');
+});
+
+// ---- fix round 1：审查回归用例 ----
+
+test('真实形态的 Responses 流不该产生告警', () => {
+    const text = [
+        'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_1","object":"response","created_at":1700000000,"status":"in_progress","model":"gpt-5","output":[]}}\n\n',
+        'event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","status":"in_progress","role":"assistant","content":[]}}\n\n',
+        'event: response.content_part.added\ndata: {"type":"response.content_part.added","item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}\n\n',
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"答"}\n\n',
+        'event: response.output_text.done\ndata: {"type":"response.output_text.done","item_id":"msg_1","output_index":0,"content_index":0,"text":"答"}\n\n',
+        'event: response.output_item.done\ndata: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"答"}]}}\n\n',
+        'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","model":"gpt-5","output":[{"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"答"}]}],"usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}}\n\n',
+    ].join('');
+    const r = assembleSse(text, {});
+    assert.strictEqual(r.family, 'openai-responses');
+    assert.strictEqual(r.ok, true);
+    assert.deepStrictEqual(r.warnings, [], '真实流不该有"未纳入组装"告警');
+    assert.strictEqual(r.result.output[0].content[0].text, '答');
+});
+
+test('Anthropic 的 ping 与 redacted_thinking 不计告警', () => {
+    const text = [
+        'event: message_start\ndata: {"type":"message_start","message":{"id":"m"}}\n\n',
+        'event: ping\ndata: {"type":"ping"}\n\n',
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"xx"}}\n\n',
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+    ].join('');
+    const r = assembleSse(text, {});
+    assert.deepStrictEqual(r.warnings, []);
+    assert.strictEqual(r.result.content[0].type, 'redacted_thinking');
+});
+
+test('工具入参非法只告警一次且指向带坏 JSON 的增量事件', () => {
+    const text = [
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"f","input":{}}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{坏"}}\n\n',
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+    ].join('');
+    const r = assembleSse(text, {});
+    assert.strictEqual(r.warnings.length, 1, '同一处坏 JSON 只该有一条告警');
+    assert.match(r.warnings[0], /content_block_delta/, '告警应指向带坏 JSON 的增量事件');
+    assert.strictEqual(r.result.content[0].input, '{坏', '解析失败应保留原始串');
+});
+
+test('没有 index 的项不与已有数字 index 撞键', () => {
+    const anthropic = [
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"A"}}\n\n',
+        'event: content_block_start\ndata: {"type":"content_block_start","index":2,"content_block":{"type":"text","text":"B"}}\n\n',
+        'event: content_block_start\ndata: {"type":"content_block_start","content_block":{"type":"text","text":"C"}}\n\n',
+    ].join('');
+    const r = assembleSse(anthropic, {});
+    assert.strictEqual(r.result.content.length, 3, '三个块都在，不能互相覆盖');
+    assert.deepStrictEqual(r.result.content.map((b) => b.text), ['A', 'B', 'C']);
+
+    const responses = [
+        'event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":0,"item":{"id":"i0","type":"message","content":[]}}\n\n',
+        'event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":2,"item":{"id":"i2","type":"message","content":[]}}\n\n',
+        'event: response.output_item.added\ndata: {"type":"response.output_item.added","item":{"id":"ix","type":"message","content":[]}}\n\n',
+    ].join('');
+    const r2 = assembleSse(responses, {});
+    assert.strictEqual(r2.result.output.length, 3, '三个输出项都在，不能互相覆盖');
+    assert.deepStrictEqual(r2.result.output.map((it) => it.id), ['i0', 'i2', 'ix']);
+});
+
+test('Chat 缺 choices[].index 时多段 chunk 归到同一个 choice', () => {
+    const text = [
+        'data: {"choices":[{"delta":{"content":"x0"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"x1"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"x2"}}]}\n\n',
+    ].join('');
+    const r = assembleSse(text, {});
+    assert.strictEqual(r.result.choices.length, 1, '无 index 的 chunk 属于同一个 choice');
+    assert.strictEqual(r.result.choices[0].message.content, 'x0x1x2');
+});
+
+test('Responses 的 content_index>0 不留空洞', () => {
+    const text = [
+        'event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":0,"item":{"id":"i1","type":"message","content":[]}}\n\n',
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","item_id":"i1","output_index":0,"content_index":2,"delta":"X"}\n\n',
+    ].join('');
+    const r = assembleSse(text, {});
+    const content = r.result.output[0].content;
+    assert.strictEqual(content.length, 3);
+    assert.ok(content[0] && typeof content[0] === 'object', 'content[0] 不能是空洞');
+    assert.strictEqual(content[2].text, 'X');
+});
+
+test('Responses 的 function_call 项不带 content 字段', () => {
+    const text = [
+        'event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"f","arguments":""}}\n\n',
+        'event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{\\"a\\":1}"}\n\n',
+    ].join('');
+    const r = assembleSse(text, {});
+    assert.strictEqual(r.result.output[0].type, 'function_call');
+    assert.strictEqual('content' in r.result.output[0], false, 'SDK 的 function_call 项没有 content 字段');
+    assert.strictEqual(r.result.output[0].arguments, '{"a":1}');
+});
+
+test('Chat 纯工具调用时 message.content 为 null', () => {
+    const text = [
+        'data: {"id":"c1","model":"gpt","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"tc1","type":"function","function":{"name":"f","arguments":"{}"}}]}}]}\n\n',
+    ].join('');
+    const r = assembleSse(text, {});
+    assert.strictEqual(r.result.choices[0].message.content, null);
+    assert.strictEqual(r.result.choices[0].message.tool_calls[0].function.name, 'f');
+});
+
+test('Chat 首块带空 content 且只出工具调用时 content 仍为 null', () => {
+    const text = [
+        'data: {"id":"c1","model":"gpt","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}\n\n',
+        'data: {"id":"c1","model":"gpt","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"tc1","type":"function","function":{"name":"f","arguments":"{}"}}]}}]}\n\n',
+    ].join('');
+    const r = assembleSse(text, {});
+    assert.strictEqual(r.result.choices[0].message.content, null);
+});
+
+test('流首 BOM 不吞掉第一个事件', () => {
+    const evs = parseSseEvents('﻿data: {"choices":[{"delta":{"content":"x"}}]}\n\n');
+    assert.strictEqual(evs.length, 1);
+    assert.deepStrictEqual(evs[0].json, { choices: [{ delta: { content: 'x' } }] });
+    const r = assembleSse('﻿data: {"choices":[{"delta":{"content":"x"}}]}\n\n', {});
+    assert.strictEqual(r.family, 'openai-chat');
 });
 
 test('浏览器分支:挂到全局 ViewerSse 并能组装', () => {

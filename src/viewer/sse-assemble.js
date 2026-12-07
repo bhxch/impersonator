@@ -81,8 +81,11 @@
         const events = [];
         if (typeof text !== 'string' || !text) return events;
 
+        // 流首 BOM 会让第一行的字段名认不出（整块被丢）→ 先剥掉
+        const src = text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
+
         // 换行符三种都收（LF / CRLF / CR）
-        const lines = text.split(/\r\n|\n|\r/);
+        const lines = src.split(/\r\n|\n|\r/);
 
         let eventName = null;   // event: 字段值
         let hasEvent = false;   // 是否出现过 event: 字段
@@ -163,6 +166,18 @@
         'content_block_stop', 'message_delta', 'message_stop',
     ]);
 
+    // ---- "已知但无效"事件集（spec §7.6）----
+    //
+    // 下列是协议里的真实事件、我们**刻意忽略** → 不计告警。否则真实流上
+    // "未纳入组装"角标会常亮（Responses 流恒含 content_part.added /
+    // output_text.done，Anthropic 长流恒含 ping）。
+    const ANTHROPIC_KNOWN_NOOP = new Set(['ping']);
+    const RESPONSES_KNOWN_NOOP = new Set([
+        'response.content_part.added', 'response.content_part.done', 'response.output_text.done',
+    ]);
+    // Anthropic 扩展思考流的真实块类型（保留字段，不算"未识别"）
+    const ANTHROPIC_KNOWN_BLOCKS = new Set(['redacted_thinking']);
+
     /** 事件流 → 族 id；认不出返回 null。 */
     function detectFamily(events) {
         for (const ev of events) {
@@ -203,7 +218,7 @@
         const warnings = [];
         const skeleton = {};          // message_start.message 骨架
         const blocks = new Map();     // key → { block, seq, evIndex, ev }
-        const pending = new Map();    // key → 待解析的 JSON 片段串
+        const pending = new Map();    // key → { text, evIndex, ev }（待解析的入参片段串）
         const usageDelta = {};
         let stopReason;
         let stopSequence;
@@ -258,9 +273,11 @@
                         block.name = cb.name;
                         block.input = {};
                     } else {
-                        // 未列出的块类型（如 redacted_thinking）：原样保留，不丢字段
+                        // 未列出的块类型：原样保留，不丢字段
                         Object.assign(block, cb);
-                        pushWarning(warnings, i, ev, '未识别的内容块类型，按原样保留');
+                        if (!ANTHROPIC_KNOWN_BLOCKS.has(cb.type)) {
+                            pushWarning(warnings, i, ev, '未识别的内容块类型，按原样保留');
+                        }
                     }
                     const key = blockKey(j.index);
                     lastKey = key;
@@ -279,7 +296,14 @@
                         block.thinking = (typeof block.thinking === 'string' ? block.thinking : '') + (typeof d.thinking === 'string' ? d.thinking : '');
                     } else if (d.type === 'input_json_delta') {
                         const piece = typeof d.partial_json === 'string' ? d.partial_json : '';
-                        pending.set(key, (pending.get(key) || '') + piece);
+                        const cur = pending.get(key);
+                        if (cur) {
+                            cur.text += piece;
+                            cur.evIndex = i;   // 告警指向最后一次入参增量
+                            cur.ev = ev;
+                        } else {
+                            pending.set(key, { text: piece, evIndex: i, ev });
+                        }
                     } else if (d.type === 'signature_delta') {
                         block.signature = (typeof block.signature === 'string' ? block.signature : '') + (typeof d.signature === 'string' ? d.signature : '');
                     } else {
@@ -290,7 +314,11 @@
                 case 'content_block_stop': {
                     const key = resolveKey(j.index);
                     const entry = blocks.get(key);
-                    if (entry) settleToolInput(entry.block, pending.get(key), warnings, i, ev);
+                    const p = pending.get(key);
+                    if (entry && p) {
+                        settleToolInput(entry.block, p.text, warnings, p.evIndex, p.ev);
+                        pending.delete(key);   // 结算过就不再重复结算（否则告警重复一条）
+                    }
                     break;
                 }
                 case 'message_delta': {
@@ -304,7 +332,7 @@
                     break;   // 结束标记
                 }
                 default: {
-                    pushWarning(warnings, i, ev);
+                    if (!ANTHROPIC_KNOWN_NOOP.has(type)) pushWarning(warnings, i, ev);
                     break;
                 }
             }
@@ -312,7 +340,8 @@
 
         // 封块：没收到 content_block_stop 的块也要把工具入参解析出来
         for (const [key, entry] of blocks) {
-            if (pending.has(key)) settleToolInput(entry.block, pending.get(key), warnings, entry.evIndex, entry.ev);
+            const p = pending.get(key);
+            if (p) settleToolInput(entry.block, p.text, warnings, p.evIndex, p.ev);
         }
 
         const ordered = Array.from(blocks.entries())
@@ -359,9 +388,13 @@
         }
     }
 
-    /** 收集到的 content part → SDK 形态的 content（纯文本拼成字符串）。 */
+    /**
+     * 收集到的 content part → SDK 形态的 content：
+     * 纯文本拼成字符串；混有非文本 part 时保留数组形态；
+     * 一个 part 都没有时给 null（官方 SDK 在只出 tool_calls 时就是 content: null）。
+     */
     function contentToValue(parts) {
-        if (!parts.length) return '';
+        if (!parts.length) return null;
         let allText = true;
         for (const p of parts) {
             if (!p || typeof p.text !== 'string' || (p.type !== undefined && p.type !== 'text')) {
@@ -385,10 +418,14 @@
         let usage = null;
         let seq = 0;
         let anon = 0;
+        let lastKey;    // 最近一个 choice 的键（供无 index 的 chunk 归位）
 
-        // 没有 index 的 choice 用独立键空间（'#N'），避免与数字 index 撞键
+        // 没有 index 的 choice：归到最近一个 choice（与 Anthropic 侧 lastKey 同口径），
+        // 首个无 index 的 choice 走独立键空间（'#N'），避免与数字 index 撞键
         function choiceKey(index) {
-            return typeof index === 'number' ? index : '#' + (anon++);
+            if (typeof index === 'number') return index;
+            if (lastKey !== undefined) return lastKey;
+            return '#' + (anon++);
         }
 
         function getChoice(index) {
@@ -399,10 +436,11 @@
                     numIndex: typeof index === 'number' ? index : undefined,
                     seq: seq++,
                     role: undefined, parts: [], reasoning: undefined, refusal: undefined,
-                    toolCalls: new Map(), finishReason: undefined, anon: 0,
+                    toolCalls: new Map(), finishReason: undefined, anon: 0, lastToolKey: undefined,
                 };
                 choices.set(key, c);
             }
+            lastKey = key;
             return c;
         }
 
@@ -438,7 +476,10 @@
                         if (Array.isArray(src.tool_calls)) {
                             for (const tc of src.tool_calls) {
                                 if (!tc || typeof tc !== 'object') continue;
-                                const key = typeof tc.index === 'number' ? tc.index : '#' + (c.anon++);
+                                // 无 index 的 tool_call 归到最近一个（流式续片），首个走独立键空间
+                                const key = typeof tc.index === 'number'
+                                    ? tc.index
+                                    : (c.lastToolKey !== undefined ? c.lastToolKey : '#' + (c.anon++));
                                 let call = c.toolCalls.get(key);
                                 if (!call) {
                                     call = {
@@ -449,6 +490,7 @@
                                     };
                                     c.toolCalls.set(key, call);
                                 }
+                                c.lastToolKey = key;
                                 if (tc.id !== undefined) call.id = tc.id;
                                 if (tc.type !== undefined) call.type = tc.type;
                                 if (tc.function && typeof tc.function === 'object') {
@@ -481,7 +523,10 @@
             .map((c, pos) => {
                 const message = {};
                 setIfDefined(message, 'role', c.role === undefined ? 'assistant' : c.role);
-                message.content = contentToValue(c.parts);
+                let content = contentToValue(c.parts);
+                // 只出 tool_calls 时官方 SDK 给 content: null（不是空串）
+                if (content === '' && c.toolCalls.size) content = null;
+                message.content = content;
                 setIfDefined(message, 'reasoning_content', c.reasoning);
                 setIfDefined(message, 'refusal', c.refusal);
                 if (c.toolCalls.size) {
@@ -530,13 +575,15 @@
             // 没有 output_index 的项用独立键空间（'#N'），避免与数字 index 撞键
             const key = typeof index === 'number' ? index : '#' + (anon++);
             const copy = shallowCopy(item);
-            if (!Array.isArray(copy.content)) copy.content = [];
+            // 只有 message 项有 content 字段（function_call 等项在 SDK 里没有）
+            if (copy.type === 'message' && !Array.isArray(copy.content)) copy.content = [];
             if (copy.id !== undefined) itemIndexById.set(copy.id, key);
             const prev = items.get(key);
             if (prev) {
                 // 补全：最终项没带内容/参数时，保留已增量组装出来的部分
-                if ((!Array.isArray(copy.content) || !copy.content.length) && prev.item.content.length) {
-                    copy.content = prev.item.content;
+                const prevContent = Array.isArray(prev.item.content) ? prev.item.content : [];
+                if ((!Array.isArray(copy.content) || !copy.content.length) && prevContent.length) {
+                    copy.content = prevContent;
                 }
                 if (copy.arguments === undefined && prev.item.arguments !== undefined) {
                     copy.arguments = prev.item.arguments;
@@ -589,6 +636,8 @@
                     }
                     const ci = typeof j.content_index === 'number' ? j.content_index : 0;
                     if (!Array.isArray(item.content)) item.content = [];
+                    // 回填前序下标：content[] 不能留空洞（下游直接取 content[0].text 会抛）
+                    while (item.content.length < ci) item.content.push({ type: 'output_text', text: '' });
                     let part = item.content[ci];
                     if (!part || typeof part !== 'object') {
                         part = { type: 'output_text', text: '' };
@@ -611,7 +660,7 @@
                     break;
                 }
                 default: {
-                    pushWarning(warnings, i, ev);
+                    if (!RESPONSES_KNOWN_NOOP.has(type)) pushWarning(warnings, i, ev);
                     break;
                 }
             }
