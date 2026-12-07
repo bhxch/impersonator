@@ -34,19 +34,25 @@ function writeCapture(dir, name, records) {
     return writeRaw(dir, name, records.map((r) => JSON.stringify(r) + '\n').join(''));
 }
 
-// 落盘形态一：header 数组在字节数之前（非规范序 → 扫描器必须回退整行 parse）
+// 生产者的真实落盘形态（src/impersonator.js 记录字面量 + src/capture.js 回填）：
+// 元数据 → header 数组 → 截断标记 → body → captureFile → 三侧字节数（追加在末尾）。
+// 注意：三侧字节数当前在 body 之后 → 前缀快路径取不到 → 扫描器必须回退整行 parse。
 const REC = (i, over = {}) => Object.assign({
     v: 1, t: `2026-12-06T00:00:0${i}.000Z`, id: i, method: 'POST', path: `/p${i}`,
     endpoint: '/e', backend: 'b', modelRequested: 'm1', modelFinal: 'm2',
     status: 200, protocolConverted: false, stream: false, durationMs: 10,
-    requestHeaders: ['content-type', 'application/json'], responseHeaders: ['content-type', 'text/event-stream'],
+    requestHeaders: ['content-type', 'application/json'],
+    upstreamRequestHeaders: [],
+    responseHeaders: ['content-type', 'text/event-stream'],
     requestBodyTruncated: false, responseBodyTruncated: false,
-    requestBody: 'ab', responseBody: 'cde', requestBodyBytes: 2, responseBodyBytes: 3,
-    upstreamRequestBodyBytes: 0, captureFile: 'capture-20261206-001.zst',
+    requestBody: 'ab', responseBody: 'cde',
+    captureFile: 'capture-20261206-001.zst',
+    requestBodyBytes: 2, responseBodyBytes: 3, upstreamRequestBodyBytes: 0,
 }, over);
 
-// 落盘形态二：规范序（元数据段 → header 数组 → body）——扫描器走前缀快路径
-const REC_CANON = (i, over = {}) => Object.assign({
+// T15 记录字面量重排后的形态：三侧字节数与截断标记移进元数据段（body 之前）。
+// 生产者要到 T15 才产出此形态——前缀快路径正是为它准备的。
+const REC_T15 = (i, over = {}) => Object.assign({
     v: 1, t: `2026-12-06T00:00:0${i}.000Z`, id: i, method: 'POST', path: `/p${i}`,
     endpoint: '/e', backend: 'b', modelRequested: 'm1', modelFinal: 'm2',
     status: 200, protocolConverted: false, stream: false, durationMs: 10,
@@ -185,9 +191,9 @@ test('活动文件 state 为 active', async () => {
     assert.strictEqual(r.state, 'active');
 });
 
-test('元数据前缀快路径: 规范字段序下只解析行首, 不整行 parse', async () => {
+test('元数据前缀快路径: T15 重排后的字段序下只解析行首, 不整行 parse', async () => {
     const dir = mkDir();
-    await writeCapture(dir, 'capture-20261206-001.zst', [REC_CANON(1)]);
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC_T15(1)]);
     const origParse = JSON.parse;
     let wholeLine = 0;
     JSON.parse = function (text, ...rest) {
@@ -208,7 +214,7 @@ test('元数据前缀快路径: 规范字段序下只解析行首, 不整行 par
     assert.strictEqual(r.entries[0].responseContentType, 'text/event-stream');
 });
 
-test('非规范字段序回退整行 parse, 结果仍然正确', async () => {
+test('生产者的真实字段序（字节数在 body 之后）回退整行 parse, 结果仍然正确', async () => {
     const dir = mkDir();
     await writeCapture(dir, 'capture-20261206-001.zst', [REC(1)]);
     const origParse = JSON.parse;
@@ -284,10 +290,77 @@ test('maxIndexEntries 超限只索引前 N 条并标 truncated', async () => {
     assert.strictEqual(r.total, 2);
 });
 
+test('记录数恰好等于上限时不误报 truncated', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1), REC(2)]);
+    const r = await archive.openArchive(dir, 'capture-20261206-001.zst', { maxIndexEntries: 2 });
+    assert.strictEqual(r.entries.length, 2);
+    assert.strictEqual(r.truncated, false, '未截断不得报截断');
+    assert.strictEqual(r.total, 2);
+});
+
+test('缓存键含索引上限: 小上限的预览不污染后续全量请求', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1), REC(2), REC(3)]);
+    const preview = await archive.openArchive(dir, 'capture-20261206-001.zst', { maxIndexEntries: 1 });
+    assert.strictEqual(preview.entries.length, 1);
+    const full = await archive.openArchive(dir, 'capture-20261206-001.zst', {});
+    assert.strictEqual(full.entries.length, 3, '全量请求不得拿到小上限的结果');
+});
+
+test('活动文件滚动收尾后, 缓存不得把 active 状态固化', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1)]);
+    const active = await archive.openArchive(dir, 'capture-20261206-001.zst', { isActiveFile: () => true });
+    assert.strictEqual(active.state, 'active');
+    // 同一文件（size/mtime 未变 → 命中同一缓存条目），但已不是活动文件
+    const settled = await archive.openArchive(dir, 'capture-20261206-001.zst', { isActiveFile: () => false });
+    assert.strictEqual(settled.state, 'ok', 'state 必须按本次调用现算，不得随缓存固化');
+});
+
+test('total 记扫描到的总行数, indexed 记入库记录数', async () => {
+    const dir = mkDir();
+    await writeRaw(dir, 'capture-20261206-001.zst',
+        JSON.stringify(REC(1)) + '\n{不是 JSON\n' + JSON.stringify(REC(2)) + '\n');
+    const r = await archive.openArchive(dir, 'capture-20261206-001.zst', {});
+    assert.strictEqual(r.total, 3);        // 物理行数（含坏行）
+    assert.strictEqual(r.indexed, 2);      // 入库记录数
+    assert.strictEqual(r.badLines, 1);
+});
+
+test('content-type 缺失时置 null（不缺省, 前端只处理一种空值形态）', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst',
+        [REC(1, { requestHeaders: [], responseHeaders: [] })]);
+    const r = await archive.openArchive(dir, 'capture-20261206-001.zst', {});
+    const e = r.entries[0];
+    assert.ok('requestContentType' in e);
+    assert.ok('responseContentType' in e);
+    assert.ok('clientResponseContentType' in e);
+    assert.strictEqual(e.requestContentType, null);
+    assert.strictEqual(e.responseContentType, null);
+    assert.strictEqual(e.clientResponseContentType, null);
+});
+
+test('截断的 zstd 帧标记为 unreadable 并给出错误原因', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1)]);
+    const full = fs.readFileSync(path.join(dir, 'capture-20261206-001.zst'));
+    fs.writeFileSync(path.join(dir, 'capture-20261206-002.zst'), full.subarray(0, full.length - 4));
+    const r = await archive.openArchive(dir, 'capture-20261206-002.zst', {});
+    assert.strictEqual(r.state, 'unreadable');
+    assert.ok(r.error, 'unreadable 必须带错误原因, 便于区分帧未收尾/文件损坏/权限不足');
+});
+
+test('非法目录参数抛中文错误', async () => {
+    await assert.rejects(() => archive.openArchive(null, 'capture-20261206-001.zst', {}), /抓包目录/);
+    await assert.rejects(() => archive.openArchive(123, 'capture-20261206-001.zst', {}), /抓包目录/);
+});
+
 test('扫描分片让出事件循环, 不得整体阻塞', async () => {
     const dir = mkDir();
     const records = [];
-    for (let i = 1; i <= 1000; i++) records.push(REC_CANON(i));
+    for (let i = 1; i <= 1000; i++) records.push(REC_T15(i));
     await writeCapture(dir, 'capture-20261206-001.zst', records);
     const origImmediate = globalThis.setImmediate;
     let yields = 0;

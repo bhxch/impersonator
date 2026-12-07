@@ -4,7 +4,8 @@
 // 职责：把落盘的 zstd 抓包文件扫成"记录元数据索引"，供归档 API 与归档页使用：
 //   1. 文件枚举（listCaptureFiles）：只读列 capture-*.zst，标出活动文件；
 //   2. 扫描器（openArchive）：异步分片解压，逐行抽出轻量元数据（绝不带 body）；
-//   3. 索引缓存：按「文件路径|字节数|mtimeMs」缓存，LRU 上限 8 个文件。
+//   3. 索引缓存：按「文件路径|字节数|mtimeMs|索引上限」缓存，LRU 上限 8 个文件；
+//      缓存只存文件派生量——state 按每次调用现算（活动文件滚动后不得挂"正在写入"）。
 //
 // 硬约束（spec §7.2）：
 //   - 只读消费者：路径解析用 capture.resolveCaptureDirPath（纯路径版，绝不 mkdir）；
@@ -31,6 +32,12 @@ const SLICE_BYTES = 256 * 1024;
 // 单文件索引条目上限（超出只索引前 N 条并标 truncated）
 const MAX_INDEX_ENTRIES = 500000;
 
+// 生效的索引条目上限（非法值回落默认）；进缓存键——不同上限的结果不可互串
+function effectiveCap(opts) {
+    const n = opts && opts.maxIndexEntries;
+    return Number.isInteger(n) && n > 0 ? n : MAX_INDEX_ENTRIES;
+}
+
 // 索引缓存 LRU 上限（文件数）
 const CACHE_MAX_FILES = 8;
 
@@ -41,8 +48,10 @@ const CAPTURE_NAME_RE = /^capture-\d{8}-\d{3,}\.zst$/;
 // 索引缓存
 // ---------------------------------------------------------------------------
 
-// 键 = 文件路径|字节数|mtimeMs（文件变了自动失效）。
+// 键 = 文件路径|字节数|mtimeMs|索引上限（文件变了自动失效；上限不同结果不同，不得互串）。
 // 键里带目录：不同目录下的同名文件不得互串（多目录并存时索引会张冠李戴）。
+// 缓存只存文件派生量（entries/total/indexed/badLines/truncated/scanMs/produced/error）——
+// state 按每次调用的 isActiveFile 现算，见 stateOf。
 const indexCache = new Map();
 
 // 同文件并发扫描去重：第二个请求等第一个的同一个 Promise，不重复扫（省 CPU）
@@ -142,14 +151,13 @@ function contentTypeOf(headers) {
 function buildEntry(rec, line) {
     const entry = { line };
     for (const k of ENTRY_FIELDS) if (rec[k] !== undefined) entry[k] = rec[k];
-    const reqCt = contentTypeOf(rec.requestHeaders);
+    // content-type 三项恒在（无值写 null，不缺省）——前端只处理一种空值形态
     const resCt = contentTypeOf(rec.responseHeaders);
-    if (reqCt !== undefined) entry.requestContentType = reqCt;
-    if (resCt !== undefined) entry.responseContentType = resCt;
+    entry.requestContentType = contentTypeOf(rec.requestHeaders) ?? null;
+    entry.responseContentType = resCt ?? null;
     // 客户端侧 content-type：记录格式里没有 clientResponseHeaders（客户端 header 未抓），
     // 取上游 responseHeaders 作近似（客户端收到的响应类型与上游一致，除改写外）
-    const clientCt = contentTypeOf(rec.clientResponseHeaders) ?? resCt;
-    if (clientCt !== undefined) entry.clientResponseContentType = clientCt;
+    entry.clientResponseContentType = contentTypeOf(rec.clientResponseHeaders) ?? resCt ?? null;
     return entry;
 }
 
@@ -214,13 +222,13 @@ async function listCaptureFiles(dir, opts = {}) {
 /**
  * 扫描单文件：流式解压 → 逐行切分 → 抽轻量元数据。
  * 异步分片推进（每 200 行 / 256KB 让出事件循环一次），不阻塞代理主链路。
- * 返回 { name, entries, total, scanMs, state, badLines, truncated }。
+ *
+ * 返回**文件派生量**（不含 state）：{ name, entries, total, indexed, badLines,
+ * truncated, scanMs, produced, error }。
+ * state 不在这里算——活动文件会随滚动收尾而变化，固化进缓存会长期挂"正在写入"。
  */
-async function scanFile(filePath, name, opts) {
+async function scanFile(filePath, name, cap, onProgress) {
     const started = Date.now();
-    const maxEntries = Number.isInteger(opts.maxIndexEntries) && opts.maxIndexEntries > 0
-        ? opts.maxIndexEntries : MAX_INDEX_ENTRIES;
-    const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : null;
     const entries = [];
     let badLines = 0;
     let truncated = false;
@@ -252,6 +260,9 @@ async function scanFile(filePath, name, opts) {
             let start = 0;
             let idx;
             while (!stop && (idx = text.indexOf('\n', start)) !== -1) {
+                // 上限判断前移到"取下一行之前"：恰好 N 条时循环自然结束，
+                // truncated 保持 false（未截断不得误报截断）
+                if (entries.length >= cap) { truncated = true; stop = true; break; }
                 const piece = text.slice(start, idx);
                 const lineText = pending ? pending + piece : piece;
                 pending = '';
@@ -269,7 +280,6 @@ async function scanFile(filePath, name, opts) {
                     if (onProgress) onProgress({ lines: lineNo, entries: entries.length, bytes: produced });
                     await yieldToLoop();
                 }
-                if (entries.length >= maxEntries) { truncated = true; stop = true; }
             }
             const tail = text.slice(start);
             pending = pending ? pending + tail : tail;
@@ -294,24 +304,16 @@ async function scanFile(filePath, name, opts) {
         if (!streamError) throw e;   // 非流错误（自身缺陷）→ 不吞
     }
 
-    // 文件级状态三态（spec §7.2）：
-    //   active    —— 当前正在写的文件（活动文件名由 makeName(day, seq) 反推比对）
-    //   unreadable—— 解压产出为空（压缩帧未收尾：未 end 的文件在盘上是 0 字节）或解压流报错
-    //   ok        —— 正常解压出内容
-    const isActive = typeof opts.isActiveFile === 'function' && !!opts.isActiveFile(name);
-    let state;
-    if (isActive) state = 'active';
-    else if (streamError || produced === 0) state = 'unreadable';
-    else state = 'ok';
-
     return {
         name,
         entries,
-        total: entries.length,
-        scanMs: Date.now() - started,
-        state,
+        total: lineNo,               // 扫描到的总行数（含坏行；被上限截断时只到截断处）
+        indexed: entries.length,     // 实际入库的记录数
         badLines,
         truncated,
+        scanMs: Date.now() - started,
+        produced,                    // 解压产出字节数（判 unreadable 用）
+        error: streamError ? streamError.message : undefined,  // 解压/读盘错误原因
     };
 }
 
@@ -321,28 +323,52 @@ function resultCopy(res) {
 }
 
 /**
+ * 文件级状态三态（spec §7.2）——按**本次调用**的 isActiveFile 现算，绝不入缓存：
+ *   active    —— 当前正在写的文件（活动文件名由 makeName(day, seq) 反推比对）
+ *   unreadable—— 解压产出为空（压缩帧未收尾：未 end 的文件在盘上是 0 字节）或解压流报错
+ *   ok        —— 正常解压出内容
+ * 活动文件滚动收尾后 size/mtime 即冻结、缓存键不再变化——若把 state 固化进缓存，
+ * 该文件会在 LRU 存续期内一直挂"正在写入"徽标。
+ */
+function stateOf(scan, isActive) {
+    if (isActive) return 'active';
+    if (scan.error || scan.produced === 0) return 'unreadable';
+    return 'ok';
+}
+
+/**
  * 打开归档：扫出某文件的记录元数据索引。
  * opts = { maxIndexEntries = 500000, isActiveFile(name), onProgress }；
  * onProgress 收到 { lines, entries, bytes }（扫描进度，分片让出时触发）。
- * 文件不存在 → 抛错（不吞）；同名同大小同 mtime 的重复请求命中索引缓存。
+ * 文件不存在 → 抛错（不吞）；同名同大小同 mtime 同上限的重复请求命中索引缓存。
  */
 async function openArchive(dir, name, opts = {}) {
     const o = opts || {};
+    if (typeof dir !== 'string' || !dir) {
+        throw new Error(`非法抓包目录: ${String(dir)}`);
+    }
     if (typeof name !== 'string' || !CAPTURE_NAME_RE.test(name)) {
         throw new Error(`非法抓包文件名: ${String(name)}`);
     }
     const filePath = path.join(dir, name);
     const st = await fsp.stat(filePath);       // 文件不存在 → 抛（不吞）
-    const key = `${filePath}|${st.size}|${st.mtimeMs}`;
-    const cached = cacheGet(key);
-    if (cached) return resultCopy(cached);
-    const running = inflight.get(key);
-    if (running) return resultCopy(await running);   // 并发去重：等同一个扫描
-    const p = scanFile(filePath, name, o)
-        .then((res) => { cacheSet(key, res); return res; })
-        .finally(() => { inflight.delete(key); });
-    inflight.set(key, p);
-    return resultCopy(await p);
+    const cap = effectiveCap(o);
+    // 上限进键：小上限的预览请求不得让后续全量请求只拿到小上限的结果
+    const key = `${filePath}|${st.size}|${st.mtimeMs}|${cap}`;
+    let scan = cacheGet(key);
+    if (!scan) {
+        let running = inflight.get(key);
+        if (!running) {
+            const onProgress = typeof o.onProgress === 'function' ? o.onProgress : null;
+            running = scanFile(filePath, name, cap, onProgress)
+                .then((res) => { cacheSet(key, res); return res; })
+                .finally(() => { inflight.delete(key); });
+            inflight.set(key, running);
+        }
+        scan = await running;                 // 并发去重：等同一个扫描
+    }
+    const isActive = typeof o.isActiveFile === 'function' && !!o.isActiveFile(name);
+    return { ...resultCopy(scan), state: stateOf(scan, isActive) };
 }
 
 module.exports = {
