@@ -487,7 +487,7 @@ opts = {
 TimelineIR = {
   family: 'anthropic' | 'openai-chat' | 'openai-responses',
   title: 'Anthropic Messages' | ...,
-  summary: [ { label, value, kind } ],     // 摘要卡条目(kind: model|id|stop|usage|param)
+  summary: [ { label, value, kind } ],     // 摘要卡条目(kind: model|id|stop|usage|usageTotal|param)
   blocks: [ {                              // 消息时间线
       role: 'system' | 'user' | 'assistant' | 'tool',
       segments: [ { kind: 'text'|'thinking'|'reasoning'|'tool_use'|'tool_result'|'image',
@@ -634,6 +634,10 @@ IRBuilder = {
 #### 7.12.6 渲染细节
 
 - **摘要卡**:一行徽标组——模型名、id、结束原因、token 数(输入→输出)。字段标签按族显示(`input_tokens` vs `prompt_tokens`)。摘要卡在扫描到对应字段时**逐项补齐**(流式)。
+  - **Chat 另有一条合计 token 徽标**(kind `usageTotal`,取 `usage.total_tokens`):`total_tokens` 常常 ≠
+    `prompt_tokens + completion_tokens`(缓存命中 / reasoning tokens 计入 total),只显示"输入→输出"会让人
+    误读成"这次一共花了这么多"。Anthropic / Responses 的 usage 无合计项 → 不出该徽标。
+  - 摘要项的**排列顺序**跟上游 JSON 成员序走(同请求侧口径);渲染端可按 kind 排序以获得稳定次序。
 - **消息卡**:左侧 role 徽标(每族配色:system 灰 / user 蓝 / assistant 绿 / tool 紫),右侧内容。
   - text 段:保留换行,等宽字体。
   - thinking / reasoning 段:默认**折叠**,标题写"思考过程(N 字)",展开看全文——避免长思考淹没主线。
