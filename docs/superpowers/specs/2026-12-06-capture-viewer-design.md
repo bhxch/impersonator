@@ -345,6 +345,10 @@ opts = {
   - `response.output_item.done` / `response.completed` → 用其 `item` / `response` 覆盖/补全(最终对象优先)。
   - 输出 = 一份 `response` 对象(含 `usage`)。
 - 统一兜底:任何族组装过程中遇到无法解释的事件 → **不丢弃**,记入 `warnings[]`,组装结果照常产出并在页面上标注"N 条事件未纳入组装"。
+- **"已知但无效"事件集(2026-07 实施时补正)**:下列是协议里的真实事件、我们刻意忽略 → **不计告警**
+  (否则真实流上"未纳入组装"角标常亮):
+  - Anthropic:`ping`(长流心跳必有)、`redacted_thinking` 块类型(扩展思考流的真实块类型)。
+  - OpenAI Responses:`response.content_part.added`、`response.content_part.done`、`response.output_text.done`。
 
 **渲染**
 - 组装结果是一份 JSON → 走 §7.5 的高亮路径(≤2000 行内联高亮;超出 → 虚拟滚动查看器)。
