@@ -138,11 +138,14 @@
     | `unreadable` | 解压产出为空但文件非空,或解压流报错(Node `Z_BUF_ERROR` / Bun 静默 end) | "该文件压缩帧未收尾,暂不可读" |
     | `ok` | 正常解压出内容 | — |
     - **不能用"扫描前后 stat 大小变化"判写入中**:未收尾文件盘上恒为 0 字节(见上表),该信号永不触发。
-    - Node 与 Bun 的差异(报错 vs 静默)必须归一:两者都映射到 `unreadable`。
+    - Node 与 Bun 的差异(报错 vs 静默)由两条通用规则兜住:`produced === 0` 与 `streamError` 存在 → 两者都映射到 `unreadable`。
+      **已知局限**:zlib 未暴露帧完整性信号,若某运行时对半截帧静默 end 且产出字节数 > 0,会被判成 `ok`。
 - 每行抽取**轻量元数据**:`line, t, id, method, path, endpoint, backend, modelRequested, modelFinal, status, protocolConverted, stream, durationMs, requestBodyBytes, responseBodyBytes, upstreamRequestBodyBytes, clientResponseBodyBytes, requestBodyTruncated, responseBodyTruncated, requestContentType, responseContentType, clientResponseContentType`。
   - 索引同时维护 `id → line` 映射(供 §7.1 的 (file, id) 定位);`id` 在文件内唯一。
   - `requestContentType` / `responseContentType`:从 `requestHeaders` / `responseHeaders` 扁平数组里找 `content-type`(大小写不敏感)——前端据此判断是否 SSE。切点后移到 body 字段组起点后,这两个字段**在快路径内可取到**(header 数组被 parse,body 不被 parse)。
-- **索引缓存**:键 = `name|size|mtimeMs`(文件变了自动失效),进程内 LRU,最多 8 个文件索引;单文件索引条目上限 50 万条(超出只索引前 50 万并标 `truncated`)。
+- **索引缓存**:键 = `路径|size|mtimeMs|cap`(文件变了自动失效;`cap` = 条目上限,避免小上限的预览请求污染后续全量请求),进程内 LRU,最多 8 个条目槽;单文件索引条目上限 50 万条(超出只索引前 50 万并标 `truncated`)。
+  - 缓存里**只存文件派生量**(entries / total / indexed / badLines / truncated / scanMs / produced);**`state` 不入缓存**,每次调用按当次的 `isActiveFile` 现算(否则文件滚动收尾后仍会一直显示"正在写入")。
+  - `total` = 扫描到的物理行数(含坏行);`indexed` = 实际入库的记录数(坏行不计、被上限截断后也不计)。**UI 显示"共 N 条"时用 `indexed`**。
   - 内存量级:每条约 100–150B → 10 万条约 10–15MB,8 个文件上限约 100MB 量级。索引条目用**紧凑数组**(平行数组或定长字段对象)而非每条一个大对象。
 - **环形缓冲**:每个已扫描文件保留最近 **64 条原始行文本**(总字节上限 16MB,超出按 FIFO 丢),用于详情秒回。缓冲内容是**解压后的明文**,但只在进程内存里,不落盘(符合反目标)。
 
