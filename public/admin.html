@@ -4651,6 +4651,15 @@ try {
     });
     applyTheme(currentTheme());
 
+    // 测试钩子（spec §7.9/§7.17）：IIFE 内无可直调的 DOM 层函数，e2e 只能经页面交互覆盖。
+    // 仅暴露 DOM 层纯函数与只读句柄（不暴露内部状态），生产环境无害。
+    // 用合并写法：后续任务补充别的 DOM 层函数时不必改这一行。
+    // 挂在模式分发之前：页面初始化若抛错，钩子也已就位，e2e 能区分「钩子缺失」与「功能缺失」。
+    window.__captureViewer = Object.assign(window.__captureViewer || {}, {
+        buildHighlightedPre: buildHighlightedPre,
+        mountVirtualText: mountVirtualText,
+    });
+
     if (ADMIN_MODE === 'config') {
         initConfigPage();
     } else {
@@ -4661,14 +4670,6 @@ try {
         if (ADMIN_MODE === 'log') initLogPage();
         else initCapturePage();
     }
-
-    // 测试钩子（spec §7.9/§7.17）：IIFE 内无可直调的 DOM 层函数，e2e 只能经页面交互覆盖。
-    // 仅暴露 DOM 层纯函数与只读句柄（不暴露内部状态），生产环境无害。
-    // 用合并写法：后续任务补充别的 DOM 层函数时不必改这一行。
-    window.__captureViewer = Object.assign(window.__captureViewer || {}, {
-        buildHighlightedPre: buildHighlightedPre,
-        mountVirtualText: mountVirtualText,
-    });
 })();
 </script>
 </body>
