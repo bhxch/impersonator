@@ -3319,6 +3319,13 @@ try {
     // 渲染行数护栏（spec §7.5）：行数比字节数更能预测 DOM 量——64KB 紧凑 JSON pretty 后
     // 可达数万行，逐行建 span 即十万级节点（实测 48K 行 → 112K 节点），必须按行数封顶
     var CAP_INLINE_LINES = 2000;            // ① 内联直渲的渲染后行数上限：超限落 ② 档（预览+查看全文）
+    var CAP_PREVIEW_COLOR_LINES = 20;       // ② 预览着色的行数上限：超限 → 纯文本单节点
+    var CAP_PREVIEW_COLOR_FRAGS = 4000;      // ② 预览着色的片段（=DOM 节点）预算：minified JSON 的 64KB 切片
+                                             // 常是 1 行，落在 token 边界上时 tokenize 出 3 万+ 片段
+                                             // （评审实测 3.4 万节点），只按行数封不住这一路
+    var CAP_HIGHLIGHT_FRAGS = 20000;         // ① 档内联直渲的片段（=DOM 节点）预算：预算耗尽后该行及其后的
+                                             // 行降级为纯文本单节点（保真：文本逐字不变，只是不着色）；
+                                             // 兜住"行数少但单行超长"这类行数门槛拦不住、片段数却爆表的路径
 
     var capEntries = [];     // 元数据缓存（seq 升序）
     var capSince = null;     // 增量游标；null=尚未拉过（首发 since=0）
@@ -3819,19 +3826,63 @@ try {
 
     // 高亮 <pre>：按行 tokenize，键/串/数/字面量/标点着色；tokenizeJsonLine 对非 JSON
     // 行会退化成纯文本片段（逐字符扫，遇引号/数字/字面量/标点才切段），不会抛错。
-    function buildHighlightedPre(text) {
-        var pre = el('pre', 'cap-pre');
+    // maxFrags = 片段(=DOM 节点)预算：预算耗尽后该行及其后的行降级为纯文本单节点（保真：
+    // 文本逐字不变，只是不着色）。行数封顶之外再加一道片段预算，兜住"行数少但单行超长"的
+    // 路径——minified JSON 切片/非 JSON 长行常是 1 行，tokenize 后可达 3 万+ 片段（评审实测）。
+    function buildHighlightedPreBounded(text, maxFrags) {
         var lines = String(text).split('\n');
+        var perLine = [];
+        var total = 0;
+        var exhausted = false;
+        for (var i = 0; i < lines.length; i++) {
+            var frags = exhausted ? null : tokenizeJsonLine(lines[i]);
+            if (frags) {
+                total += frags.length;
+                if (total > maxFrags) { frags = null; exhausted = true; }
+            }
+            perLine.push(frags);
+        }
+        return buildPreFromLines(lines, perLine);
+    }
+
+    // 高亮 <pre>（默认片段预算）：供 ① 档内联直渲与测试钩子使用
+    function buildHighlightedPre(text) {
+        return buildHighlightedPreBounded(text, CAP_HIGHLIGHT_FRAGS);
+    }
+
+    // 片段数组 → <pre> DOM：行间插 '\n' 文本节点；行内片段按 cls 建 span / 纯文本节点
+    // （perLine[i] 为 null = 该行 tokenize 降级或超预算 → 整行纯文本）
+    function buildPreFromLines(lines, perLine) {
+        var pre = el('pre', 'cap-pre');
         for (var i = 0; i < lines.length; i++) {
             if (i > 0) pre.appendChild(document.createTextNode('\n'));
-            var frags = tokenizeJsonLine(lines[i]);
-            if (!frags) { // 该行 tokenize 降级（未闭合字符串等）→ 整行纯文本
-                pre.appendChild(document.createTextNode(lines[i]));
-                continue;
-            }
-            appendTokenFrags(pre, frags);
+            var frags = perLine[i];
+            if (!frags) pre.appendChild(document.createTextNode(lines[i]));
+            else appendTokenFrags(pre, frags);
         }
         return pre;
+    }
+
+    // ② 档预览切片的着色门槛（spec §7.5）：raw 切片的价值是"看原始字节长什么样"，
+    // 着色收益远小于代价 → 超门槛就纯文本单节点。
+    // 两道门槛缺一不可：行数门槛挡"多行"（每行都着色 → 行数 × 片段数）；
+    // 片段预算挡"少行但超长"——minified JSON 的 64KB 切片常是 1 行，落在 token 边界上时
+    // tokenize 出 3 万+ 片段（=3 万+ DOM 节点），只按行数判会漏掉这一路（评审实测）。
+    // 两道门槛都是**整块**判定（超任一 → 纯文本单节点），不做逐行降级：预览要么着色要么不着色。
+    function buildPreviewPre(text) {
+        var s = String(text);
+        var lines = s.split('\n');
+        if (lines.length > CAP_PREVIEW_COLOR_LINES) return buildBodyPre(s, false); // 行数超门槛
+        var perLine = [];
+        var total = 0;
+        for (var i = 0; i < lines.length; i++) {
+            var frags = tokenizeJsonLine(lines[i]);
+            if (!frags) { perLine.push(null); continue; }   // tokenize 降级行 → 纯文本
+            total += frags.length;
+            if (total > CAP_PREVIEW_COLOR_FRAGS) return buildBodyPre(s, false); // 片段预算超 → 纯文本单节点
+            perLine.push(frags);
+        }
+        return buildPreFromLines(lines, perLine);
     }
 
     // 全文下载（>2MB 时的替代出口）：Blob URL + a[download]，不渲染进 DOM
@@ -3883,9 +3934,12 @@ try {
             }
             // 行数超限 → 落 ② 档（预览 + 查看全文 → 虚拟滚动查看器），不 return
         }
-        // 预览切片不 parse（原文展示），但同样着色：切片首行可能被截断成非法 JSON，
+        // 预览切片不 parse（原文展示）：切片首行可能被截断成非法 JSON，
         // tokenizeJsonLine 逐行降级为纯文本片段，不会抛错
-        area.appendChild(buildHighlightedPre(bodyDisplayText(full.slice(0, CAP_PREVIEW), false)));
+        // 着色另设门槛（行数 + 片段预算双限）：minified JSON 的 64KB 切片常是 1 行，
+        // 逐 token 着色会产 3 万+ 个 span——raw 切片的价值是"看原始字节长什么样"，
+        // 着色收益远小于代价，超限就纯文本单节点。
+        area.appendChild(buildPreviewPre(full.slice(0, CAP_PREVIEW)));
         sec.appendChild(area);
         // JSON 判定惰性化 + memo：仅 >2MB 时需在构建期分辨"查看全文（JSON→查看器）/下载
         // （非 JSON）"才 parse；64KB–2MB 维持 Task 15 时序（点击才 parse），避免展开详情即付解析成本

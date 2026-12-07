@@ -260,6 +260,54 @@ test('body 行数超限落 ② 档:预览原文逐字节一致 + 查看全文进
     await expect(page.locator('#capture-status')).toContainText('已停止', { timeout: 10_000 });
 });
 
+// ② 档预览切片的着色门槛(spec §7.5):raw 切片的价值是"看原始字节长什么样",着色收益远小于
+// 代价 → 超门槛(行数或片段预算)就纯文本单节点。断言 >64KB 的 body 落 ② 档后,预览里没有
+// 着色 span(否则就是几万节点的 span 风暴),且预览文本 = 原文前 64KB 切片(逐字节)。
+// 两个 body 分别压两道门槛:minified 单行(行数少但片段爆表)与多行(行数超门槛)。
+test('body 超 64KB 落 ② 档:预览切片纯文本无着色 span + 逐字节等于原文切片', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    await page.locator('#btn-capture').click();
+    await page.locator('#capture-minutes').fill('2');
+    await page.locator('#capture-start').click();
+    await expect(page.locator('#capture-status')).toContainText('运行中', { timeout: 10_000 });
+    await page.keyboard.press('Escape');
+    await page.goto('/_admin/capture');
+    await expect(page.locator('#cap-status')).toContainText('运行中', { timeout: 10_000 });
+    // ① minified 单行:行数少(1 行)但 tokenize 片段爆表 → 片段预算兜底
+    const items = [];
+    for (let i = 0; i < 20000; i++) items.push(i);
+    const minified = '{"model":"claude-gate-min","items":[' + items.join(',') + ']}';
+    expect(minified.length, 'minified body 应 >64KB').toBeGreaterThan(64 * 1024);
+    // ② 多行:行数超门槛 → 行数门槛兜底
+    const lines = ['{', '  "model": "claude-gate-lines",', '  "items": ['];
+    for (let i = 0; i < 9000; i++) lines.push('    ' + i + (i < 8999 ? ',' : ''));
+    lines.push('  ]', '}');
+    const multiline = lines.join('\n');
+    expect(multiline.length, '多行 body 应 >64KB').toBeGreaterThan(64 * 1024);
+    for (const data of [minified, multiline]) {
+        await api.post(`${PROXY}/mock/v1/chat`, {
+            headers: { authorization: 'Bearer inbound-e2e-token', 'content-type': 'application/json' },
+            data,
+        });
+    }
+    for (const [model, raw] of [['claude-gate-min', minified], ['claude-gate-lines', multiline]]) {
+        const card = page.locator('#cap-list .cap-item').filter({ hasText: model }).first();
+        await expect(card).toBeVisible({ timeout: 15_000 });
+        await card.locator('.cap-expand').click();
+        const reqSec = card.locator('.cap-sec').filter({ hasText: '请求体 requestBody' });
+        await expect(reqSec.locator('.cap-pre')).toBeVisible({ timeout: 10_000 });
+        // 超门槛 → 纯文本单节点:不得出现着色 span
+        expect(await reqSec.locator('.cap-pre span').count()).toBe(0);
+        // 预览文本 = 原文前 64KB 切片(逐字节)
+        expect(await reqSec.locator('.cap-pre').textContent()).toBe(raw.slice(0, 64 * 1024));
+    }
+    // 收尾:停表恢复关闭态(不向后续 spec 泄漏运行态)
+    await page.goto('/_admin');
+    await page.locator('#btn-capture').click();
+    await page.locator('#capture-stop').click();
+    await expect(page.locator('#capture-status')).toContainText('已停止', { timeout: 10_000 });
+});
+
 // 通用虚拟滚动视图(mountVirtualText)的惰性取行契约:getLine 返回 null = 该行尚未扫到
 // → 渲染占位「…」并回调 onNeedMore;消费方补齐数据后调 render() 即补实。走页面测试钩子
 // (window.__captureViewer,spec §7.9)直调 DOM 层函数,不依赖抓包链路。
