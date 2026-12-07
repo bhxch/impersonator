@@ -1,7 +1,8 @@
 // test-viewer-families.js
 // 族描述表与族识别单元测试：三族区分性字段、结构歧义不猜、端点/后端协议作权威信号、
 // 响应侧判据、非 JSON 与畸形输入的降级、浏览器分支（UMD）可加载；
-// 请求侧族解析器：三族请求体 → 统一 IR（消息块 / 段落 / 工具清单 / 摘要卡）。
+// 请求侧族解析器：三族请求体 → 统一 IR（消息块 / 段落 / 工具清单 / 摘要卡）；
+// 响应侧族解析器：三族响应规范对象 → 同一套 IR（摘要卡 / 段落 / 结束原因 / usage）。
 // 运行：node --test tests/unit/test-viewer-families.js
 
 const { test } = require('node:test');
@@ -12,6 +13,7 @@ const vm = require('node:vm');
 const {
     detectFamily, detectFamilyForSide, FAMILIES,
     createIRBuilder, createRequestParser, parseRequestFamily,
+    createResponseParser, parseResponseFamily,
 } = require('../../src/viewer/families');
 
 test('Responses 族:顶层 input / instructions', () => {
@@ -636,3 +638,156 @@ test('IR 构建器与请求解析器可单独使用', () => {
     assert.strictEqual(ir2.family, 'anthropic');
     assert.deepStrictEqual(ir2.blocks, []);
 });
+
+// ---- 响应侧族解析器（V4 Anthropic / V5 OpenAI Chat / V6 OpenAI Responses）----
+//
+// 响应侧吃的是**该族的规范对象**：非流式响应体本身，或 SSE 组装结果（两者同形），
+// 所以流式与非流式共用同一套解析器与渲染器。
+
+test('Anthropic 响应:content 块与 usage', () => {
+    const ir = parseResponseFamily('anthropic', JSON.stringify({
+        id: 'msg_1', type: 'message', role: 'assistant', model: 'claude',
+        content: [
+            { type: 'thinking', thinking: '想' },
+            { type: 'text', text: '答' },
+            { type: 'tool_use', id: 't1', name: 'f', input: { a: 1 } },
+        ],
+        stop_reason: 'end_turn',
+        usage: { input_tokens: 10, output_tokens: 5 },
+    }));
+    assert.strictEqual(ir.blocks.length, 1);
+    assert.strictEqual(ir.blocks[0].role, 'assistant');
+    assert.deepStrictEqual(ir.blocks[0].segments.map(s => s.kind), ['thinking', 'text', 'tool_use']);
+    const summary = Object.fromEntries(ir.summary.map(s => [s.kind, s.value]));
+    assert.strictEqual(summary.model, 'claude');
+    assert.strictEqual(summary.stop, 'end_turn');
+});
+
+test('OpenAI chat 响应:choices[0].message 与 usage 别名', () => {
+    const ir = parseResponseFamily('openai-chat', JSON.stringify({
+        id: 'c1', model: 'gpt', object: 'chat.completion',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'hi', tool_calls: [
+            { id: 'c', type: 'function', function: { name: 'f', arguments: '{}' } }] }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
+    }));
+    assert.strictEqual(ir.blocks[0].segments[0].kind, 'text');
+    assert.strictEqual(ir.blocks[0].segments[1].kind, 'tool_use');
+    const summary = Object.fromEntries(ir.summary.map(s => [s.kind, s.value]));
+    assert.strictEqual(summary.usage, '3 → 2');
+});
+
+test('OpenAI responses 响应:output 项与 reasoning', () => {
+    const ir = parseResponseFamily('openai-responses', JSON.stringify({
+        id: 'r1', model: 'gpt-5', object: 'response', status: 'completed',
+        output: [
+            { type: 'reasoning', summary: [{ type: 'summary_text', text: '想' }] },
+            { type: 'message', content: [{ type: 'output_text', text: '答' }] },
+        ],
+        usage: { input_tokens: 1, output_tokens: 2 },
+    }));
+    assert.deepStrictEqual(ir.blocks[0].segments.map(s => s.kind), ['reasoning', 'text']);
+});
+
+test('响应 IR 形状与请求侧一致(标题 / 摘要卡 / 块形状)', () => {
+    const ir = parseResponseFamily('anthropic', JSON.stringify({
+        id: 'msg_1', type: 'message', role: 'assistant', model: 'claude', content: [],
+    }));
+    assert.strictEqual(ir.family, 'anthropic');
+    assert.strictEqual(ir.title, 'Anthropic Messages');
+    assert.deepStrictEqual(Object.keys(ir.blocks[0]).sort(), ['meta', 'role', 'segments']);
+    assert.strictEqual(ir.blocks[0].role, 'assistant');
+    assert.strictEqual(ir.truncated, false);
+    assert.deepStrictEqual(ir.tools, [], '响应侧没有工具清单');
+});
+
+test('Anthropic 响应:usage 整个字段缺失(缺 message_start 的 SSE 组装结果)不崩', () => {
+    const ir = parseResponseFamily('anthropic', JSON.stringify({
+        id: 'msg_1', type: 'message', role: 'assistant', model: 'claude',
+        content: [{ type: 'text', text: '答' }],
+        stop_reason: 'end_turn',
+    }));
+    assert.strictEqual(ir.blocks.length, 1);
+    assert.deepStrictEqual(ir.blocks[0].segments.map(s => s.kind), ['text']);
+    assert.ok(!ir.summary.some(s => s.kind === 'usage'), '没有 usage 就不该有 usage 摘要卡');
+});
+
+test('OpenAI chat 响应:content 为 null(纯工具调用)', () => {
+    const ir = parseResponseFamily('openai-chat', JSON.stringify({
+        id: 'c1', model: 'gpt', object: 'chat.completion',
+        choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [
+            { id: 'c', type: 'function', function: { name: 'f', arguments: '{"a":1}' } }] },
+        finish_reason: 'tool_calls' }],
+    }));
+    assert.deepStrictEqual(ir.blocks[0].segments.map(s => s.kind), ['tool_use']);
+    assert.strictEqual(ir.blocks[0].segments[0].name, 'f');
+    assert.strictEqual(ir.blocks[0].segments[0].toolUseId, 'c');
+    assert.deepStrictEqual(ir.blocks[0].segments[0].input, { a: 1 });
+    const summary = Object.fromEntries(ir.summary.map(s => [s.kind, s.value]));
+    assert.strictEqual(summary.stop, 'tool_calls');
+});
+
+test('OpenAI chat 响应:reasoning_content 成段 / usage 缺失不崩', () => {
+    const ir = parseResponseFamily('openai-chat', JSON.stringify({
+        id: 'c1', model: 'gpt', object: 'chat.completion',
+        choices: [{ index: 0, message: { role: 'assistant', content: '答', reasoning_content: '想' },
+            finish_reason: 'stop' }],
+        usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
+    }));
+    // 段序跟 JSON 成员序一致（content 在 reasoning_content 之前）
+    assert.deepStrictEqual(ir.blocks[0].segments.map(s => s.kind), ['text', 'reasoning']);
+    const summary = Object.fromEntries(ir.summary.map(s => [s.kind, s.value]));
+    assert.strictEqual(summary.stop, 'stop');
+    assert.strictEqual(summary.usage, '3 → 2');
+});
+
+test('OpenAI responses 响应:function_call 项 → tool_use 段', () => {
+    const ir = parseResponseFamily('openai-responses', JSON.stringify({
+        id: 'r1', model: 'gpt-5', object: 'response', status: 'completed',
+        output: [{ type: 'function_call', name: 'f', arguments: '{"a":1}', call_id: 'call_1' }],
+    }));
+    const seg = ir.blocks[0].segments[0];
+    assert.strictEqual(seg.kind, 'tool_use');
+    assert.strictEqual(seg.name, 'f');
+    assert.strictEqual(seg.toolUseId, 'call_1');
+    assert.deepStrictEqual(seg.input, { a: 1 });
+});
+
+test('响应解析:number 事件不当 JSON 字符串解析', () => {
+    // 扫描器的 number 事件带的是原始文本（'123' 也是 string）→ 判"是不是字符串"
+    // 必须看事件类型，否则 '123' 会被 JSON.parse 成数字，与其余数字字段口径不一致
+    const ir = parseResponseFamily('anthropic', JSON.stringify({
+        content: [{ type: 'tool_use', id: 't1', name: 'f', input: 123 }],
+    }));
+    assert.strictEqual(ir.blocks[0].segments[0].input, '123');
+});
+
+test('响应解析降级:空体 / 非 JSON / 未知族都不抛', () => {
+    const empty = parseResponseFamily('anthropic', '');
+    assert.deepStrictEqual(empty.blocks, []);
+    assert.ok(empty.notices.length >= 1, '空体应给告警');
+
+    const bad = parseResponseFamily('anthropic', 'not json at all');
+    assert.deepStrictEqual(bad.blocks, []);
+
+    const unknown = parseResponseFamily('no-such-family', '{"a":1}');
+    assert.deepStrictEqual(unknown.blocks, []);
+    assert.ok(unknown.notices.length >= 1, '未知族应给告警');
+});
+
+test('截断响应体仍产出部分 IR 并标 truncated', () => {
+    const ir = parseResponseFamily('anthropic',
+        '{"id":"m","model":"c","content":[{"type":"text","text":"答"}');
+    assert.strictEqual(ir.truncated, true);
+    assert.strictEqual(ir.blocks[0].segments[0].kind, 'text');
+    assert.strictEqual(ir.blocks[0].segments[0].text, '答');
+});
+
+test('响应解析器可单独使用(事件处理器)', () => {
+    const parser = createResponseParser('anthropic');
+    assert.strictEqual(typeof parser.handle, 'function');
+    assert.strictEqual(typeof parser.finish, 'function');
+    const ir = parser.finish(false);
+    assert.strictEqual(ir.family, 'anthropic');
+    assert.deepStrictEqual(ir.blocks, []);
+});
+

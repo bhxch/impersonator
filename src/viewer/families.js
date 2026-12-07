@@ -10,6 +10,8 @@
 //   ③ detectFamilyForSide —— 叠一层"权威信号"（端点协议 / 后端协议）；
 //   ④ 请求侧族解析器（createRequestParser / parseRequestFamily）—— 请求体 JSON →
 //      统一 IR（消息块 / 段落 / 工具清单 / 摘要卡），流式增量构建，截断体部分呈现。
+//   ⑤ 响应侧族解析器（createResponseParser / parseResponseFamily）—— 响应规范对象 →
+//      同一套 IR（流式与非流式同形 → 共用一个渲染器）。
 //
 // 依赖：增量 JSON 扫描器 src/viewer/json-scan.js
 //      （node 侧 require 同一份实现，浏览器侧取全局 ViewerJsonScan）。
@@ -501,8 +503,13 @@
         toolCallsArray: { label: 'tool_calls', kind: 'array' },
         systemBlocks: { label: 'system', kind: 'array' },
         summaryArray: { label: 'summary', kind: 'array' },
+        choicesArray: { label: 'choices', kind: 'array' },
+        outputArray: { label: 'output', kind: 'array' },
         message: { label: 'messages[] 项', kind: 'object' },
+        choice: { label: 'choices[] 项', kind: 'object' },
+        choiceMessage: { label: 'choices[].message', kind: 'object' },
         inputItem: { label: 'input[] 项', kind: 'object' },
+        outputItem: { label: 'output[] 项', kind: 'object' },
         contentBlock: { label: 'content[] 项', kind: 'object' },
         systemBlock: { label: 'system[] 项', kind: 'object' },
         tool: { label: 'tools[] 项', kind: 'object' },
@@ -511,7 +518,56 @@
         sourceObj: { label: 'source', kind: 'object' },
         imageUrlObj: { label: 'image_url', kind: 'object' },
         summaryBlock: { label: 'summary[] 项', kind: 'object' },
+        usage: { label: 'usage', kind: 'object' },
+        incompleteDetails: { label: 'incomplete_details', kind: 'object' },
     };
+
+    // ---- 请求侧 / 响应侧共用的采集口径（同一份对象，两边同形）----
+    //
+    // Anthropic 内容块：请求里的 messages[].content[] 与响应里的 content[] 是同一种块
+    // （text / thinking / tool_use…）→ 字段白名单与子收集器共用一份。
+    const ANTHROPIC_BLOCK_FIELDS = ['type', 'text', 'thinking', 'id', 'name', 'tool_use_id'];
+    const ANTHROPIC_BLOCK_BLOBS = {
+        input: { name: 'input', parseString: true },
+        content: { name: 'content', parseString: false },
+    };
+    const ANTHROPIC_SOURCE_FIELDS = ['media_type', 'type', 'url'];
+
+    // usage 摘要用的别名对（input_tokens vs prompt_tokens —— 口径错会让用户读错数据）
+    function usageAliasKeys(family) {
+        const f = FAMILIES[family];
+        return f && f.usage ? [f.usage.input, f.usage.output] : [];
+    }
+
+    // Chat 消息体的子结构：请求侧 messages[] 项与响应侧 choices[].message 同形
+    function chatItemCtx(parent, key) {
+        switch (parent) {
+            case 'message':
+            case 'choiceMessage':
+                if (key === 'content') return 'contentArray';
+                if (key === 'tool_calls') return 'toolCallsArray';
+                return null;
+            case 'contentArray': return 'contentBlock';
+            case 'toolCallsArray': return 'toolCall';
+            case 'toolCall': return key === 'function' ? 'functionObj' : null;
+            case 'contentBlock': return key === 'image_url' ? 'imageUrlObj' : null;
+            default: return null;
+        }
+    }
+
+    // Responses 条目的子结构：请求侧 input[] 项与响应侧 output[] 项同形
+    function responsesItemCtx(parent, key) {
+        switch (parent) {
+            case 'inputItem':
+            case 'outputItem':
+                if (key === 'content') return 'contentArray';
+                if (key === 'summary') return 'summaryArray';
+                return null;
+            case 'contentArray': return 'contentBlock';
+            case 'summaryArray': return 'summaryBlock';
+            default: return null;
+        }
+    }
 
     // ---- 各族的请求侧规则（描述表之外的口径差异都落在这里）----
     //
@@ -524,6 +580,11 @@
     // onScalar/onClose   —— 族的解释钩子（建段、建块、建工具清单）
     const REQUEST_SPECS = {
         'anthropic': {
+            // 引擎钩子：messages[] 项各成一块；内容走"待定缓冲"（role 可能排在 content 之后）；
+            // 顶层 system 走侧块（收尾时提到消息之前）
+            createsBlock: function (c) { return c === 'message'; },
+            pendingContent: true,
+            sideBlockCtx: function (c) { return c === 'systemBlocks'; },
             rootShape: function (key) {
                 return (key === 'messages' || key === 'tools') ? 'array' : null;
             },
@@ -546,21 +607,16 @@
             scalarKeys: function (c) {
                 switch (c) {
                     case 'message': return ['role'];
-                    case 'contentBlock':
-                        return ['type', 'text', 'thinking', 'id', 'name', 'tool_use_id'];
+                    case 'contentBlock': return ANTHROPIC_BLOCK_FIELDS;
                     case 'systemBlock': return ['type', 'text'];
-                    case 'sourceObj': return ['media_type', 'type', 'url'];
+                    case 'sourceObj': return ANTHROPIC_SOURCE_FIELDS;
                     case 'tool': return ['name', 'description'];
                     default: return [];
                 }
             },
             blobKeys: function (c) {
                 switch (c) {
-                    case 'contentBlock':
-                        return {
-                            input: { name: 'input', parseString: true },
-                            content: { name: 'content', parseString: false },
-                        };
+                    case 'contentBlock': return ANTHROPIC_BLOCK_BLOBS;
                     case 'tool':
                         return { input_schema: { name: 'schema', parseString: true } };
                     default: return {};
@@ -623,6 +679,9 @@
         },
 
         'openai-chat': {
+            // 引擎钩子：messages[] 项各成一块；内容走"待定缓冲"（role 可能排在 content 之后）
+            createsBlock: function (c) { return c === 'message'; },
+            pendingContent: true,
             rootShape: function (key) {
                 return (key === 'messages' || key === 'tools') ? 'array' : null;
             },
@@ -633,17 +692,9 @@
                         if (key === 'tools') return 'toolsArray';
                         return null;
                     case 'messagesArray': return 'message';
-                    case 'message':
-                        if (key === 'content') return 'contentArray';
-                        if (key === 'tool_calls') return 'toolCallsArray';
-                        return null;
-                    case 'contentArray': return 'contentBlock';
-                    case 'toolCallsArray': return 'toolCall';
-                    case 'toolCall': return key === 'function' ? 'functionObj' : null;
                     case 'toolsArray': return 'tool';
                     case 'tool': return key === 'function' ? 'functionObj' : null;
-                    case 'contentBlock': return key === 'image_url' ? 'imageUrlObj' : null;
-                    default: return null;
+                    default: return chatItemCtx(parent, key);
                 }
             },
             scalarKeys: function (c) {
@@ -773,6 +824,9 @@
         },
 
         'openai-responses': {
+            // 引擎钩子：input[] 项各成一块；内容走"待定缓冲"（role 可能排在 content 之后）
+            createsBlock: function (c) { return c === 'inputItem'; },
+            pendingContent: true,
             rootShape: function (key) {
                 // input 可以是字符串（整句提示）或数组
                 if (key === 'input') return 'arrayOrString';
@@ -785,14 +839,8 @@
                         if (key === 'tools') return 'toolsArray';
                         return null;
                     case 'inputArray': return 'inputItem';
-                    case 'inputItem':
-                        if (key === 'content') return 'contentArray';
-                        if (key === 'summary') return 'summaryArray';
-                        return null;
-                    case 'contentArray': return 'contentBlock';
-                    case 'summaryArray': return 'summaryBlock';
                     case 'toolsArray': return 'tool';
-                    default: return null;
+                    default: return responsesItemCtx(parent, key);
                 }
             },
             scalarKeys: function (c) {
@@ -946,82 +994,35 @@
         }
     }
 
-    /**
-     * 请求侧解析器（事件处理器）。
-     * family —— 族 id；text —— 原文（子收集器靠它切片段，缺省时只出空 IR）。
-     */
-    function createRequestParser(family, text) {
-        const builder = createIRBuilder(family);
+    // ---- 通用事件引擎（请求侧 / 响应侧共用）----
+    //
+    // 引擎只管"结构"：容器栈、键路径、块归属、子收集器（整段 JSON 单独 parse）、
+    // 标量采集。"这个键是什么、这段算什么"全在族规格表里（REQUEST_SPECS /
+    // RESPONSE_SPECS）—— 加一族 = 加一张表，引擎不动。
+    //
+    // 规格表的可选钩子（缺省 = 没有这个行为）：
+    //   createsBlock(ctx)  —— 该上下文是否新建消息块
+    //   blockRole(ctx)     —— 新建块的初始角色（默认 'unknown'）
+    //   initBlock(builder) —— 根对象打开时就建的块（响应侧的单块模型）
+    //   pendingContent     —— 内容是否走"待定缓冲"（请求侧 role 迟到问题）
+    //   sideBlockCtx(ctx)  —— 该上下文是否建侧块（请求侧的系统提示块）
+    function createEventEngine(text, spec, builder, env) {
         const src = typeof text === 'string' ? text : '';
-        const spec = REQUEST_SPECS[family] || null;
         const stack = [];            // JSON 容器栈
-        const systemBlocks = [];     // 顶层 system/instructions 的块（提到消息之前）
         let sawRoot = false;         // 是否见到顶层 JSON 对象
-        let merged = false;          // system 块是否已并入（finish 幂等）
         let blobNoticeShown = false; // "未提供原文"告警只报一次
-
-        if (!spec) builder.notice('未知协议族：' + (family === undefined || family === null ? '(空)' : family));
-
-        // 族钩子拿到的环境（引擎能力都收在这里）
-        const env = {
-            summary: function (label, value, kind) {
-                builder.pushSummary(summaryEntry(label, value, kind));
-            },
-            notice: function (msg, path) {
-                builder.notice(path && path.length ? msg + '（' + formatPath(path) + '）' : msg);
-            },
-            isParam: function (key) {
-                const f = FAMILIES[family];
-                return !!(f && f.request && f.request.params.indexOf(key) >= 0);
-            },
-            emitSegment: function (frame, seg) {
-                if (!seg) return;
-                if (frame.sysIdx >= 0) {
-                    builder.pushSegmentTo(systemBlocks[frame.sysIdx], seg);
-                    return;
-                }
-                builder.pushSegment(frame.blockIdx, seg);
-            },
-            setBlockRole: function (frame, role) {
-                const b = builder.ir.blocks[frame.blockIdx];
-                if (b) b.role = role;
-            },
-            blockOf: function (frame) {
-                return builder.ir.blocks[frame.blockIdx] || null;
-            },
-            insertSegments: function (frame, at, segs) {
-                const b = builder.ir.blocks[frame.blockIdx];
-                if (!b || !segs || !segs.length) return -1;
-                if (at === undefined || at < 0 || at > b.segments.length) {
-                    for (const s of segs) builder.pushSegmentTo(b, s);
-                    return b.segments.length - 1;
-                }
-                return builder.insertSegments(frame.blockIdx, at, segs);
-            },
-            pushTool: function (tool) { builder.pushTool(tool); },
-            pushSystemText: function (text2) {
-                systemBlocks.push({
-                    role: 'system',
-                    segments: [{ kind: 'text', text: text2 }],
-                    meta: {},
-                });
-            },
-            pushUserText: function (text2) {
-                builder.pushBlock({
-                    role: 'user',
-                    segments: [{ kind: 'text', text: text2 }],
-                    meta: {},
-                });
-            },
-        };
 
         // 容器打开：定上下文、建块
         function openContainer(frame, ev, parent) {
             frame.blockIdx = parent ? parent.blockIdx : -1;
-            frame.sysIdx = parent ? parent.sysIdx : -1;
+            frame.sideIdx = parent ? parent.sideIdx : -1;
             if (!parent) {
                 frame.ctx = 'root';
-                if (frame.kind === 'object') sawRoot = true;
+                if (frame.kind === 'object') {
+                    sawRoot = true;
+                    // 响应侧：根对象本身就是"一段助手输出" → 打开时就建好唯一的块
+                    if (spec.initBlock) frame.blockIdx = spec.initBlock(builder);
+                }
                 return;
             }
             const pctx = parent.ctx;
@@ -1052,16 +1053,20 @@
             if (shape && frame.kind !== shape.kind) {
                 env.notice(shape.label + ' 应为' + (shape.kind === 'array' ? '数组' : '对象'), frame.path);
             }
-            if (c === 'message' || c === 'inputItem') {
-                frame.blockIdx = builder.pushBlock({ role: 'unknown', segments: [], meta: {} });
-                frame.msgRec = frame.rec; // 内容块要往这条消息的记录里并（role=tool 形态）
-            } else if (c === 'contentArray' && frame.msgRec) {
+            if (spec.createsBlock && spec.createsBlock(c)) {
+                frame.blockIdx = builder.pushBlock({
+                    role: spec.blockRole ? spec.blockRole(c) : 'unknown',
+                    segments: [],
+                    meta: {},
+                });
+                if (spec.pendingContent) frame.msgRec = frame.rec;
+            } else if (spec.pendingContent && c === 'contentArray' && frame.msgRec) {
                 // 记下内容数组在块里的起始位置：role 迟到时把待定文本放回这里（保序）
                 const b = builder.ir.blocks[frame.blockIdx];
                 frame.msgRec.pendingAt = b ? b.segments.length : 0;
-            } else if (c === 'systemBlocks') {
-                systemBlocks.push({ role: 'system', segments: [], meta: {} });
-                frame.sysIdx = systemBlocks.length - 1;
+            }
+            if (spec.sideBlockCtx && spec.sideBlockCtx(c)) {
+                frame.sideIdx = env.createSideBlock();
             }
         }
 
@@ -1187,22 +1192,25 @@
             if (type === 'beginObject' || type === 'beginArray') {
                 const parent = stack.length ? stack[stack.length - 1] : null;
                 let path;
+                let elemIndex = -1;   // 数组元素下标（响应侧用它认"第一个 choice"）
                 if (!parent) path = [];
                 else if (parent.kind === 'object') {
                     path = parent.path.concat(parent.pendingKey === null ? '' : parent.pendingKey);
                 } else {
                     path = parent.path.concat(parent.index);
+                    elemIndex = parent.index;
+                    parent.index++;
                 }
-                if (parent && parent.kind === 'array') parent.index++;
                 const frame = {
                     kind: type === 'beginObject' ? 'object' : 'array',
                     path: path,
                     pendingKey: null,
                     index: 0,
+                    elemIndex: elemIndex,
                     ctx: null,
                     rec: { fields: {}, blobs: {} },
                     blockIdx: -1,
-                    sysIdx: -1,
+                    sideIdx: -1,
                     blob: null,
                     // 消息记录往下传（**不拷 role**：JSON 成员序不保证，role 可能排在
                     // content 之后 —— 角色定性一律推迟到"用得着的时候"现读 rec.fields.role）
@@ -1224,20 +1232,105 @@
             }
         }
 
+        // 收尾：未闭合的容器按"尽力而为"落地 —— 已扫到的字段照样成段
+        // （否则最后一条 tool_use 会因为它的 input 没闭合而整段丢失）。
+        function finishCore() {
+            const unclosed = stack.length > 0;
+            while (stack.length) {
+                const frame = stack.pop();
+                closeFrame(frame, src.length, false);
+            }
+            return unclosed;
+        }
+
+        return {
+            handle: handle,
+            finishCore: finishCore,
+            sawRoot: function () { return sawRoot; },
+        };
+    }
+
+    /**
+     * 请求侧解析器（事件处理器）。
+     * family —— 族 id；text —— 原文（子收集器靠它切片段，缺省时只出空 IR）。
+     */
+    function createRequestParser(family, text) {
+        const builder = createIRBuilder(family);
+        const src = typeof text === 'string' ? text : '';
+        const spec = REQUEST_SPECS[family] || null;
+        const systemBlocks = [];     // 顶层 system/instructions 的块（提到消息之前）
+        let merged = false;          // system 块是否已并入（finish 幂等）
+
+        // 族钩子拿到的环境（引擎能力都收在这里）
+        const env = {
+            summary: function (label, value, kind) {
+                builder.pushSummary(summaryEntry(label, value, kind));
+            },
+            notice: function (msg, path) {
+                builder.notice(path && path.length ? msg + '（' + formatPath(path) + '）' : msg);
+            },
+            isParam: function (key) {
+                const f = FAMILIES[family];
+                return !!(f && f.request && f.request.params.indexOf(key) >= 0);
+            },
+            emitSegment: function (frame, seg) {
+                if (!seg) return;
+                if (frame.sideIdx >= 0) {
+                    builder.pushSegmentTo(systemBlocks[frame.sideIdx], seg);
+                    return;
+                }
+                builder.pushSegment(frame.blockIdx, seg);
+            },
+            setBlockRole: function (frame, role) {
+                const b = builder.ir.blocks[frame.blockIdx];
+                if (b) b.role = role;
+            },
+            blockOf: function (frame) {
+                return builder.ir.blocks[frame.blockIdx] || null;
+            },
+            insertSegments: function (frame, at, segs) {
+                const b = builder.ir.blocks[frame.blockIdx];
+                if (!b || !segs || !segs.length) return -1;
+                if (at === undefined || at < 0 || at > b.segments.length) {
+                    for (const s of segs) builder.pushSegmentTo(b, s);
+                    return b.segments.length - 1;
+                }
+                return builder.insertSegments(frame.blockIdx, at, segs);
+            },
+            pushTool: function (tool) { builder.pushTool(tool); },
+            pushSystemText: function (text2) {
+                systemBlocks.push({
+                    role: 'system',
+                    segments: [{ kind: 'text', text: text2 }],
+                    meta: {},
+                });
+            },
+            pushUserText: function (text2) {
+                builder.pushBlock({
+                    role: 'user',
+                    segments: [{ kind: 'text', text: text2 }],
+                    meta: {},
+                });
+            },
+            // 侧块（顶层 system/instructions）：单独一块，收尾时提到消息之前
+            createSideBlock: function () {
+                systemBlocks.push({ role: 'system', segments: [], meta: {} });
+                return systemBlocks.length - 1;
+            },
+        };
+
+        const engine = createEventEngine(text, spec, builder, env);
+
+        if (!spec) builder.notice('未知协议族：' + (family === undefined || family === null ? '(空)' : family));
+
         function finish(truncatedFlag) {
             // truncated 的两个口径：
             //   ① 结构没闭合（栈未清空）—— 两条路径一致；
             //   ② "结构闭合但语法坏"（尾逗号、缺冒号……）—— 由**扫描器**裁决，
             //      parseRequestFamily 用扫描器给的 truncated；手工喂事件的流式路径
             //      看不到这一层，只判栈未清空。
-            const unclosed = stack.length > 0;
-            // 截断收尾：未闭合的容器按"尽力而为"落地 —— 已扫到的字段照样成段
-            // （否则最后一条 tool_use 会因为它的 input 没闭合而整段丢失）。
-            while (stack.length) {
-                const frame = stack.pop();
-                closeFrame(frame, src.length, false);
-            }
-            if (spec && !sawRoot) builder.notice(src ? '未解析出 JSON 对象' : '请求体为空');
+            const unclosed = engine.finishCore();
+            if (spec && !engine.sawRoot()) builder.notice(src ? '未解析出 JSON 对象' : '请求体为空');
             if (!merged && systemBlocks.length) {
                 merged = true;
                 builder.ir.blocks = systemBlocks.concat(builder.ir.blocks);
@@ -1246,7 +1339,7 @@
         }
 
         return {
-            handle: handle,
+            handle: engine.handle,
             finish: finish,
             notice: function (msg) { builder.notice(msg); },
         };
@@ -1275,8 +1368,370 @@
         return parser.finish(!!(status && status.truncated));
     }
 
+    // ---- 响应侧族解析器（V4 Anthropic / V5 OpenAI Chat / V6 OpenAI Responses）----
+    //
+    // 吃的对象是**该族的规范对象**：非流式响应体本身，或 SSE 组装结果（两者同形）——
+    // 所以流式与非流式共用这一套解析器与渲染器，不必做两套。
+    //
+    // 响应对象与请求对象**结构不同**（响应只有"一段助手输出"，没有多轮消息），
+    // 所以单独一张表；但内容块 / 工具调用 / 思考块的采集口径与请求侧一致 ——
+    // 能共用的共用（ANTHROPIC_BLOCK_* / chatItemCtx / responsesItemCtx）。
+    //
+    // 摘要卡口径（spec §7.12.5）：
+    //   Anthropic —— id / model / stop_reason / stop_sequence / usage
+    //   Chat      —— id / model / choices[0].finish_reason / usage
+    //   Responses —— id / model / status / incomplete_details / usage
+    const RESPONSE_SPECS = {
+        'anthropic': {
+            // 响应只有一个 assistant 块：根对象打开时就建好，content[] 的块都进它
+            initBlock: function (builder) {
+                return builder.pushBlock({ role: 'assistant', segments: [], meta: {} });
+            },
+            ctx: function (parent, key) {
+                switch (parent) {
+                    case 'root':
+                        if (key === 'content') return 'contentArray';
+                        if (key === 'usage') return 'usage';
+                        return null;
+                    case 'contentArray': return 'contentBlock';
+                    case 'contentBlock': return key === 'source' ? 'sourceObj' : null;
+                    default: return null;
+                }
+            },
+            scalarKeys: function (c) {
+                switch (c) {
+                    case 'contentBlock': return ANTHROPIC_BLOCK_FIELDS;
+                    case 'sourceObj': return ANTHROPIC_SOURCE_FIELDS;
+                    case 'usage': return usageAliasKeys('anthropic');
+                    default: return [];
+                }
+            },
+            blobKeys: function (c) {
+                if (c === 'contentBlock') return ANTHROPIC_BLOCK_BLOBS;
+                return {};
+            },
+            mergeOnClose: function (c) { return c === 'sourceObj'; },
+            // source 的 type（url/base64）与内容块的 type 不是一回事 → 改名再并入
+            scalarRename: function (c) {
+                return c === 'sourceObj' ? { type: 'sourceType' } : null;
+            },
+            onScalar: function (env, frame, key, ev) {
+                if (frame.ctx !== 'root') return false;
+                if (key === 'id') { env.summary('ID', scalarOf(ev), 'id'); return true; }
+                if (key === 'model') { env.summary('模型', scalarOf(ev), 'model'); return true; }
+                if (key === 'stop_reason') {
+                    if (ev.type !== 'null') env.summary('结束原因', scalarOf(ev), 'stop');
+                    return true;
+                }
+                if (key === 'stop_sequence') {
+                    if (ev.type !== 'null') env.summary('停止序列', scalarOf(ev), 'stopSeq');
+                    return true;
+                }
+                if (key === 'content' && ev.type === 'string') {
+                    // content 正常是数组；字符串形态也当正文段（别让内容整段丢失）
+                    env.emitSegment(frame, { kind: 'text', text: ev.value });
+                    return true;
+                }
+                return false;
+            },
+            onClose: function (env, frame) {
+                const c = frame.ctx;
+                if (c === 'contentBlock') {
+                    const seg = anthropicSegment(frame, env);
+                    if (seg) env.emitSegment(frame, seg);
+                } else if (c === 'usage') {
+                    env.emitUsage(frame.rec.fields, 'anthropic');
+                }
+            },
+        },
+
+        'openai-chat': {
+            // 每个 choice 一块（多 choice 时并排看两路候选）
+            createsBlock: function (c) { return c === 'choice'; },
+            blockRole: function () { return 'assistant'; },
+            ctx: function (parent, key) {
+                switch (parent) {
+                    case 'root':
+                        if (key === 'choices') return 'choicesArray';
+                        if (key === 'usage') return 'usage';
+                        return null;
+                    case 'choicesArray': return 'choice';
+                    case 'choice': return key === 'message' ? 'choiceMessage' : null;
+                    default: return chatItemCtx(parent, key);
+                }
+            },
+            scalarKeys: function (c) {
+                switch (c) {
+                    case 'choice': return ['finish_reason'];
+                    // 响应里的角色恒为 assistant（不用采集）；只取思考字段
+                    case 'choiceMessage': return ['reasoning_content'];
+                    case 'contentBlock': return ['type', 'text', 'refusal'];
+                    case 'toolCall': return ['id', 'type'];
+                    case 'functionObj': return ['name', 'description'];
+                    case 'usage': return usageAliasKeys('openai-chat');
+                    default: return [];
+                }
+            },
+            blobKeys: function (c) {
+                if (c === 'functionObj') {
+                    // function.arguments 是字符串 → 子收集器单独 parse
+                    return { arguments: { name: 'arguments', parseString: true } };
+                }
+                return {};
+            },
+            mergeOnClose: function (c) { return c === 'functionObj'; },
+            onScalar: function (env, frame, key, ev) {
+                const c = frame.ctx;
+                if (c === 'root') {
+                    if (key === 'id') { env.summary('ID', scalarOf(ev), 'id'); return true; }
+                    if (key === 'model') { env.summary('模型', scalarOf(ev), 'model'); return true; }
+                    return false;
+                }
+                if (c === 'choiceMessage') {
+                    if (key === 'content') {
+                        if (ev.type === 'null') return true; // 只出工具调用时 content 为 null
+                        if (ev.type !== 'string') return false;
+                        env.emitSegment(frame, { kind: 'text', text: ev.value });
+                        return true;
+                    }
+                    if (key === 'reasoning_content' && ev.type === 'string') {
+                        env.emitSegment(frame, { kind: 'reasoning', text: ev.value });
+                        return true;
+                    }
+                    return false;
+                }
+                return false;
+            },
+            onClose: function (env, frame) {
+                const c = frame.ctx;
+                const rec = frame.rec;
+                const f = rec.fields;
+                if (c === 'choice') {
+                    // 结束原因：摘要卡只显示第一个 choice 的，其余记在块上（不丢信息）
+                    if (f.finish_reason !== undefined) {
+                        if (frame.elemIndex === 0) env.summary('结束原因', f.finish_reason, 'stop');
+                        const b = env.blockOf(frame);
+                        if (b) b.meta.finishReason = f.finish_reason;
+                    }
+                } else if (c === 'contentBlock') {
+                    const type = f.type;
+                    if (type === 'text' || type === 'output_text') {
+                        env.emitSegment(frame, { kind: 'text', text: f.text === undefined ? '' : f.text });
+                    } else if (type === 'refusal') {
+                        env.emitSegment(frame, {
+                            kind: 'text',
+                            text: f.refusal === undefined ? (f.text === undefined ? '' : f.text) : f.refusal,
+                        });
+                    } else {
+                        env.notice('未知内容块类型：' + (type === undefined ? '(缺 type)' : type), frame.path);
+                    }
+                } else if (c === 'toolCall') {
+                    env.emitSegment(frame, {
+                        kind: 'tool_use',
+                        name: f.name === undefined ? '' : f.name,
+                        toolUseId: f.id === undefined ? '' : f.id,
+                        input: rec.blobs.arguments === undefined ? null : rec.blobs.arguments,
+                    });
+                } else if (c === 'usage') {
+                    env.emitUsage(f, 'openai-chat');
+                }
+            },
+        },
+
+        'openai-responses': {
+            // 响应只有一个 assistant 块：output[] 的各项按序进它
+            initBlock: function (builder) {
+                return builder.pushBlock({ role: 'assistant', segments: [], meta: {} });
+            },
+            ctx: function (parent, key) {
+                switch (parent) {
+                    case 'root':
+                        if (key === 'output') return 'outputArray';
+                        if (key === 'usage') return 'usage';
+                        if (key === 'incomplete_details') return 'incompleteDetails';
+                        return null;
+                    case 'outputArray': return 'outputItem';
+                    default: return responsesItemCtx(parent, key);
+                }
+            },
+            scalarKeys: function (c) {
+                switch (c) {
+                    case 'outputItem': return ['type', 'role', 'name', 'call_id', 'id'];
+                    case 'contentBlock': return ['type', 'text', 'refusal'];
+                    case 'summaryBlock': return ['type', 'text'];
+                    case 'usage': return usageAliasKeys('openai-responses');
+                    case 'incompleteDetails': return ['reason'];
+                    default: return [];
+                }
+            },
+            blobKeys: function (c) {
+                if (c === 'outputItem') {
+                    // function_call.arguments 是字符串 → 子收集器单独 parse
+                    return { arguments: { name: 'arguments', parseString: true } };
+                }
+                return {};
+            },
+            mergeOnClose: function () { return false; },
+            onScalar: function (env, frame, key, ev) {
+                const c = frame.ctx;
+                if (c === 'root') {
+                    if (key === 'id') { env.summary('ID', scalarOf(ev), 'id'); return true; }
+                    if (key === 'model') { env.summary('模型', scalarOf(ev), 'model'); return true; }
+                    if (key === 'status') { env.summary('结束原因', scalarOf(ev), 'stop'); return true; }
+                    return false;
+                }
+                if (c === 'outputItem' && key === 'content' && ev.type === 'string') {
+                    env.emitSegment(frame, { kind: 'text', text: ev.value });
+                    return true;
+                }
+                return false;
+            },
+            onClose: function (env, frame) {
+                const c = frame.ctx;
+                const rec = frame.rec;
+                const f = rec.fields;
+                if (c === 'outputItem') {
+                    const type = f.type;
+                    if (type === 'function_call') {
+                        env.emitSegment(frame, {
+                            kind: 'tool_use',
+                            name: f.name === undefined ? '' : f.name,
+                            toolUseId: f.call_id === undefined ? (f.id === undefined ? '' : f.id) : f.call_id,
+                            input: rec.blobs.arguments === undefined ? null : rec.blobs.arguments,
+                        });
+                    } else if (type !== 'message' && type !== 'reasoning') {
+                        // message / reasoning 的内容由 content[] / summary[] 的子块成段
+                        env.notice('未知输出项类型：' + (type === undefined ? '(缺 type)' : type), frame.path);
+                    }
+                } else if (c === 'contentBlock') {
+                    const type = f.type;
+                    if (type === 'output_text' || type === 'text') {
+                        env.emitSegment(frame, { kind: 'text', text: f.text === undefined ? '' : f.text });
+                    } else if (type === 'refusal') {
+                        env.emitSegment(frame, {
+                            kind: 'text',
+                            text: f.refusal === undefined ? (f.text === undefined ? '' : f.text) : f.refusal,
+                        });
+                    } else {
+                        env.notice('未知内容块类型：' + (type === undefined ? '(缺 type)' : type), frame.path);
+                    }
+                } else if (c === 'summaryBlock') {
+                    env.emitSegment(frame, { kind: 'reasoning', text: f.text === undefined ? '' : f.text });
+                } else if (c === 'usage') {
+                    env.emitUsage(f, 'openai-responses');
+                } else if (c === 'incompleteDetails') {
+                    if (f.reason !== undefined) env.summary('未完成原因', f.reason, 'incomplete');
+                }
+            },
+        },
+    };
+
+    // usage 摘要的取值：缺项显示 '?'（别让用户以为"输入 0"）
+    function usageText(v) {
+        return v === undefined || v === null ? '?' : String(v);
+    }
+
+    /**
+     * 响应侧解析器（事件处理器）。
+     * family —— 族 id；text —— 原文（子收集器靠它切片段，缺省时只出空 IR）。
+     */
+    function createResponseParser(family, text) {
+        const builder = createIRBuilder(family);
+        const src = typeof text === 'string' ? text : '';
+        const spec = RESPONSE_SPECS[family] || null;
+
+        // 族钩子拿到的环境（引擎能力都收在这里）
+        const env = {
+            summary: function (label, value, kind) {
+                builder.pushSummary(summaryEntry(label, value, kind));
+            },
+            notice: function (msg, path) {
+                builder.notice(path && path.length ? msg + '（' + formatPath(path) + '）' : msg);
+            },
+            isParam: function () { return false; }, // 响应侧没有"请求参数"这一说
+            emitSegment: function (frame, seg) {
+                if (!seg) return;
+                builder.pushSegment(frame.blockIdx, seg);
+            },
+            setBlockRole: function (frame, role) {
+                const b = builder.ir.blocks[frame.blockIdx];
+                if (b) b.role = role;
+            },
+            blockOf: function (frame) {
+                return builder.ir.blocks[frame.blockIdx] || null;
+            },
+            insertSegments: function (frame, at, segs) {
+                const b = builder.ir.blocks[frame.blockIdx];
+                if (!b || !segs || !segs.length) return -1;
+                if (at === undefined || at < 0 || at > b.segments.length) {
+                    for (const s of segs) builder.pushSegmentTo(b, s);
+                    return b.segments.length - 1;
+                }
+                return builder.insertSegments(frame.blockIdx, at, segs);
+            },
+            pushTool: function (tool) { builder.pushTool(tool); },
+            createSideBlock: function () { return -1; },
+            // usage 摘要：按族的别名取值（input_tokens vs prompt_tokens）
+            emitUsage: function (fields, fam) {
+                const u = FAMILIES[fam] && FAMILIES[fam].usage;
+                if (!u) return;
+                const input = fields[u.input];
+                const output = fields[u.output];
+                if (input === undefined && output === undefined) return;
+                builder.pushSummary(summaryEntry(
+                    'Token', usageText(input) + ' → ' + usageText(output), 'usage'));
+            },
+        };
+
+        const engine = createEventEngine(text, spec, builder, env);
+
+        if (!spec) builder.notice('未知协议族：' + (family === undefined || family === null ? '(空)' : family));
+
+        function finish(truncatedFlag) {
+            const unclosed = engine.finishCore();
+            if (spec && !engine.sawRoot()) builder.notice(src ? '未解析出 JSON 对象' : '响应体为空');
+            return builder.finish(!!truncatedFlag || unclosed);
+        }
+
+        return {
+            handle: engine.handle,
+            finish: finish,
+            notice: function (msg) { builder.notice(msg); },
+        };
+    }
+
+    /**
+     * 响应规范对象 → IR（便捷封装：跑扫描器，把事件喂给解析器）。
+     *
+     * text 可以是响应体原文，也可以是**该族的规范对象**（如 SSE 组装结果）——
+     * 两者同形，对象形态先序列化再走同一条路径。
+     */
+    function parseResponseFamily(family, text) {
+        let src = text;
+        if (src && typeof src === 'object') {
+            try { src = JSON.stringify(src); } catch (e) { src = ''; }
+        }
+        const parser = createResponseParser(family, src);
+        if (!scan) {
+            parser.notice('JSON 扫描器不可用');
+            return parser.finish(false);
+        }
+        if (typeof src !== 'string' || !src) {
+            return parser.finish(false);
+        }
+        const it = scan(src);
+        let step = it.next();
+        while (!step.done) {
+            parser.handle(step.value);
+            step = it.next();
+        }
+        const status = step.value; // 生成器正常结束时的返回值：{ truncated }
+        return parser.finish(!!(status && status.truncated));
+    }
+
     return {
         FAMILIES, detectFamily, detectFamilyForSide,
         createIRBuilder, createRequestParser, parseRequestFamily,
+        createResponseParser, parseResponseFamily,
     };
 });
