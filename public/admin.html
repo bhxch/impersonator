@@ -783,7 +783,10 @@ try {
             // peak 摘要取 workingPeaks（编辑工作副本）：可编辑模式下改高峰即刷新（rerender 重绘本表），
             // 只读模式下 workingPeaks 恒等于服务端基线；「不限」即未绑定（workingPeaks 无该键）
             var peakTd = document.createElement('td');
-            peakTd.appendChild(el('span', 'peak-summary mono', peakSummary(workingPeaks[id] || null)));
+            var peakPs = peakSummary(workingPeaks[id] || null);
+            var peakSpan = el('span', 'peak-summary mono', peakPs.text);
+            if (peakPs.title) peakSpan.title = peakPs.title; // 换算展示时悬停可见配置原值
+            peakTd.appendChild(peakSpan);
             if (canEdit()) {
                 peakTd.appendChild(actionBtn('高峰', '编辑后端高峰时段（命中窗口内请求 429 拒答）', false, function () { openBackendPeakEditor(id); }));
             }
@@ -1686,11 +1689,69 @@ try {
 
     // peak 原始值 → 摘要文本：'08:30–00:30（周一至周五） Asia/Shanghai'（多窗逗号连接）；
     // 无绑定 → '不限'；tz 留空（null）→ 显示 '服务器本地'
+    // 浏览器 IANA 时区名（取不到返回 null）：peakSummary 换算、peak 编辑器 tz 默认值、
+    // 赦免行标注共用单一出处
+    function browserTzName() {
+        try { return Intl.DateTimeFormat().resolvedOptions().timeZone || null; } catch (e) { return null; }
+    }
+
+    // 分钟数 → 'HH:MM'（补零）
+    function peakFmtHHMM(min) {
+        var h = Math.floor(min / 60), m = min % 60;
+        return (h < 10 ? '0' : '') + h + ':' + (m < 10 ? '0' : '') + m;
+    }
+
+    // 墙钟日期序数差（a − b，单位天）：跨时区换算窗口的归属平移量（−1/0/+1）
+    function peakDayDiff(a, b) {
+        return (Date.UTC(a.y, a.mo - 1, a.d) - Date.UTC(b.y, b.mo - 1, b.d)) / 86400000;
+    }
+
+    // 配置窗口（w = {start,end,days}，fromTz 墙钟语义）换算为浏览器本地墙钟：
+    // start 锚 fromTz 当日，end 晚于 start 锚当日、否则锚次日（保持区间连续）；非法窗返回 null。
+    // days（ISO 1..7）按 start 的归属平移量平移——窗口归属按起点日，与服务器 windowDayMatch
+    // 同语义；换算数学复用区块 13 的 peakParseHHMM/peakEpochForTzMinute/peakYmdInTz/
+    // peakMinuteOfDay（函数声明提升，运行时可用），DST ±1h 近似与判定同源，展示用途可接受
+    function shiftWindowToBrowserTz(w, fromTz, nowMs) {
+        var sMin = peakParseHHMM(w.start), eMin = peakParseHHMM(w.end);
+        if (sMin === null || eMin === null || sMin === eMin) return null;
+        var eS = peakEpochForTzMinute(fromTz, nowMs, sMin, 0);
+        var eE = peakEpochForTzMinute(fromTz, nowMs, eMin, eMin > sMin ? 0 : 1);
+        var days = w.days;
+        var shift = peakDayDiff(peakYmdInTz(null, eS), peakYmdInTz(fromTz, nowMs));
+        if (shift !== 0 && Array.isArray(days) && days.length && days.length !== 7) {
+            days = days.map(function (d) { return ((d - 1 + shift) % 7 + 7) % 7 + 1; })
+                .sort(function (a, b) { return a - b; });
+        }
+        return { start: peakFmtHHMM(peakMinuteOfDay(null, eS)), end: peakFmtHHMM(peakMinuteOfDay(null, eE)), days: days };
+    }
+
+    // peak 摘要（后端卡片 peakTd 与高峰面板时段列共用）：默认把窗口墙钟换算到浏览器时区
+    // 展示（用户不必心算 UTC 偏移），尾注换算来源，配置原值进 title 提示；配置时区与浏览器
+    // 相同、任一侧时区不可知（serverTzName 未加载 / 浏览器无 tz）或窗口非法时原样展示。
+    // 返回 {text, title}，title 由调用方挂到 span
     function peakSummary(p) {
-        if (!p) return '不限';
-        var wins = (Array.isArray(p.windows) ? p.windows : [])
-            .map(function (w) { return w.start + '–' + w.end + daysLabel(w.days); }).join(', ');
-        return wins + ' ' + (p.tz ? p.tz : '服务器本地');
+        if (!p) return { text: '不限', title: '' };
+        var wins = Array.isArray(p.windows) ? p.windows : [];
+        var raw = wins.map(function (w) { return w.start + '–' + w.end + daysLabel(w.days); }).join(', ');
+        var rawTz = p.tz ? p.tz : '服务器本地';
+        var fromTz = p.tz || serverTzName; // 服务器本地（null）→ 服务端 IANA 名（config.serverTz）
+        var bTz = browserTzName();
+        var convertible = !!(fromTz && bTz && fromTz !== bTz && wins.length);
+        if (convertible) {
+            var conv = [];
+            for (var i = 0; i < wins.length; i++) {
+                var s = shiftWindowToBrowserTz(wins[i], fromTz, Date.now());
+                if (!s) { convertible = false; break; }
+                conv.push(s.start + '–' + s.end + daysLabel(s.days));
+            }
+            if (convertible) {
+                return {
+                    text: conv.join(', ') + ' · ' + bTz + '（换算自 ' + rawTz + '）',
+                    title: '配置原值：' + raw + ' ' + rawTz,
+                };
+            }
+        }
+        return { text: raw + ' ' + rawTz, title: '' };
     }
 
     // 映射白名单整形（固定键序，保证 JSON 比较稳定）
@@ -2017,6 +2078,19 @@ try {
     // tz 合法性交服务端校验（PUT 400 原文展示）；type=time 由浏览器保证 HH:MM 形态
     // radio 组名按控件实例自增唯一：杜绝未来同表单挂多个 peak 控件时互斥串扰（单实例内
     // 「不限/配置时段」两枚仍同组互斥）
+    // DeepSeek 挡说明文案：UTC 官方窗按浏览器时区动态换算（模态打开时定格一次；模态生命
+    // 周期短，DST 切换窗口内打开的偏差可接受，不随 tick 刷新）
+    function deepseekNoteText() {
+        var head = 'DeepSeek 官方高峰定义：UTC 周一至周五 01:00–04:00 与 06:00–10:00';
+        var tail = '。节假日与周末全天错峰放行。';
+        var bTz = browserTzName();
+        if (!bTz || bTz === 'UTC') return head + tail;
+        var w1 = shiftWindowToBrowserTz({ start: '01:00', end: '04:00', days: [1, 2, 3, 4, 5] }, 'UTC', Date.now());
+        var w2 = shiftWindowToBrowserTz({ start: '06:00', end: '10:00', days: [1, 2, 3, 4, 5] }, 'UTC', Date.now());
+        if (!w1 || !w2) return head + '（本地换算不可用）' + tail;
+        return head + '（' + bTz + ' ' + w1.start + '–' + w1.end + '、' + w2.start + '–' + w2.end + daysLabel(w1.days) + '）' + tail;
+    }
+
     var peakEditorSeq = 0;
     function buildPeakEditor(initial) {
         var wrap = el('div', 'cred-block');
@@ -2046,6 +2120,7 @@ try {
         var tzInput = document.createElement('select');
         tzInput.setAttribute('aria-label', 'peak 时区 tz');
         var initialTz = initial && !isNull(initial.tz) ? initial.tz : '';
+        var browserTz = browserTzName(); // tz 下拉默认值与选项标注（取不到时降级为服务器本地缺省）
         var addTzOption = function (value, label) {
             var opt = document.createElement('option');
             opt.value = value;
@@ -2057,11 +2132,18 @@ try {
         var tzList = (typeof Intl.supportedValuesOf === 'function')
             ? Intl.supportedValuesOf('timeZone')
             : ['Asia/Shanghai', 'Asia/Hong_Kong', 'Asia/Tokyo', 'Asia/Singapore', 'Europe/London', 'Europe/Berlin', 'America/New_York', 'America/Los_Angeles']; // 极老浏览器兜底短表
-        tzList.forEach(function (z) { if (z !== 'UTC') addTzOption(z, z); });
+        tzList.forEach(function (z) { if (z !== 'UTC') addTzOption(z, z === browserTz ? z + '（浏览器）' : z); });
         if (initialTz && tzList.indexOf(initialTz) === -1 && initialTz !== serverTzName) {
             addTzOption(initialTz, initialTz + '（配置现值）');
         }
-        tzInput.value = initialTz;
+        // 新配置（无 initial）默认选浏览器时区——窗口 time 输入所见即所得（填的就是浏览器墙钟），
+        // 不必再手动对齐 tz 下拉；已存配置 tz=null（服务器本地）保持首项回显，避免重开模态时
+        // 回显漂移、保存语义静默改变（null=跟随服务器 ≠ 固定时区）
+        var defaultTz = !initial && browserTz ? browserTz : '';
+        if (defaultTz && !Array.prototype.some.call(tzInput.options, function (o) { return o.value === defaultTz; })) {
+            addTzOption(defaultTz, defaultTz + '（浏览器）'); // 兜底短表不含浏览器时区时动态补齐
+        }
+        tzInput.value = initialTz || defaultTz;
         editor.appendChild(formRow('tz', tzInput));
 
         // 窗口行增删直接操作 DOM（value() 时现查现取，不维护平行数组，避免删除后索引错位）
@@ -2118,9 +2200,10 @@ try {
         editor.appendChild(modeNote);
         wrap.appendChild(editor);
 
-        // DeepSeek 挡的固定说明（官方定义）；挡位切换只改编辑器可见性，随「应用」进工作副本
-        var dsNote = el('p', 'ctrl-note',
-            'DeepSeek 官方高峰定义：UTC 周一至周五 01:00–04:00 与 06:00–10:00（北京 09:00–12:00、14:00–18:00）。节假日与周末全天错峰放行。');
+        // DeepSeek 挡的固定说明（官方定义）；挡位切换只改编辑器可见性，随「应用」进工作副本。
+        // 括号内的本地换算按浏览器时区动态渲染（此前硬编码「北京」，非上海时区用户会看到对不上
+        // 的本地时间）；浏览器时区不可用或本身就是 UTC 时省略换算段
+        var dsNote = el('p', 'ctrl-note', deepseekNoteText());
         wrap.appendChild(dsNote);
 
         // ISO days 数组逐位相等（缺省 undefined 不等于显式全周）
@@ -4339,8 +4422,12 @@ try {
         tr.appendChild(targetTd);
         tr.appendChild(el('td', '', b.source === 'env' ? 'env' : 'file'));
         var winTd = document.createElement('td');
-        // 时段列消费原值 tzRaw（null → peakSummary 显示「服务器本地」），状态判定才用解析后的 tz
-        winTd.appendChild(el('span', 'peak-summary mono', peakSummary({ tz: b.tzRaw, windows: b.windowsRaw })));
+        // 时段列默认按浏览器时区换算展示（peakSummary 消费原值 tzRaw：null → 服务器本地经
+        // serverTzName 换算），状态判定才用解析后的 tz；换算展示时 title 悬停可见配置原值
+        var winPs = peakSummary({ tz: b.tzRaw, windows: b.windowsRaw });
+        var winSpan = el('span', 'peak-summary mono', winPs.text);
+        if (winPs.title) winSpan.title = winPs.title;
+        winTd.appendChild(winSpan);
         tr.appendChild(winTd);
         var statusTd = document.createElement('td');
         statusTd.className = 'peak-status';
@@ -4408,8 +4495,7 @@ try {
         cancelBtn.addEventListener('click', function () {
             if (row.parentNode) row.parentNode.removeChild(row);
         });
-        var tzName = '';
-        try { tzName = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (e) { /* 无 tz 时用兜底文案 */ }
+        var tzName = browserTzName() || ''; // 无 tz 时用兜底文案
         row.appendChild(input);
         row.appendChild(okBtn);
         row.appendChild(cancelBtn);
