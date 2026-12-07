@@ -71,12 +71,21 @@ function envBackendsHavePeak(mergedEnv) {
     }
 }
 
+// reloadEndpointsOnly 的 env 层基线(启动/成功 merge 时刷新,值全为字符串的浅拷贝快照)
+let lastMergedEnv = null;
+
 // 读 env 层并合并(SIGHUP 重载与网页保存共用同一条路径,消除两处平行实现的漂移):
 // 返回 { parsed, failures, mergedEnv };mergeEnvFirstWins 抛错(敏感 key 违规放置)原样上抛,
-// 由调用方按各自语义处置(reload 保旧 / 保存 500 拒写盘)
+// 由调用方按各自语义处置(reload 保旧 / 保存 500 拒写盘)。
+// 完整合并成功时刷新 lastMergedEnv(reload-endpoints 专用基线):ENV_FILE 存在却全部不可读
+// 的降级态不记录——那会把基线回落到裸进程 env,丢失文件层配置(如文件层的 ADMIN_PASSWORD)。
 function buildMergedEnv() {
     const { parsed, failures } = readEnvFiles();
-    return { parsed, failures, mergedEnv: configMod.mergeEnvFirstWins(process.env, parsed.map(p => p.env)) };
+    const mergedEnv = configMod.mergeEnvFirstWins(process.env, parsed.map(p => p.env));
+    if (failures.length === 0 && !(process.env.ENV_FILE && parsed.length === 0)) {
+        lastMergedEnv = { ...mergedEnv }; // 值全为字符串,浅拷贝即独立快照
+    }
+    return { parsed, failures, mergedEnv };
 }
 
 // "ENDPOINTS_FILE 已配置"(config 路由的 endpointsFileAvailable):与 applyEndpointsFile 同源读
@@ -112,6 +121,7 @@ try {
     const { parsed, failures } = readEnvFiles();
     if (failures.length) throw new Error(failures.join('; ')); // 启动时任一文件失败即退出
     const mergedEnv = configMod.mergeEnvFirstWins(process.env, parsed.map(p => p.env));
+    lastMergedEnv = { ...mergedEnv }; // 启动基线:reloadEndpointsOnly 的 env 层认知起点
     applyEndpointsFile(mergedEnv);
     config = configMod.buildConfig(mergedEnv);
 } catch (e) {
@@ -158,6 +168,40 @@ function refreshAdminHtml() {
     }
 }
 
+// 新配置应用尾段(全量 reload 与仅端点 reload 共用):审计 diff(路由/鉴权变更可见,不静默
+// 生效)+ 单次赋值原子替换 + rev 推进 + 日志缓冲容量调整 + 管理页面重读 + 节假日换源热切换。
+// 调用方保证 next 已通过 buildConfig 校验;失败路径(保旧)不进入本函数
+function applyNewConfig(next) {
+    const oldPaths = new Set(config.endpoints.map(ep => ep.path));
+    const newPaths = new Set(next.endpoints.map(ep => ep.path));
+    const added = [...newPaths].filter(p => !oldPaths.has(p));
+    const removed = [...oldPaths].filter(p => !newPaths.has(p));
+    if (added.length || removed.length) {
+        const parts = [...added.map(p => '+' + p), ...removed.map(p => '-' + p)].join(' ');
+        console.log(`[${new Date().toISOString()}] 端点变更: ${parts}`);
+    }
+    const authState = (ep) => !!(ep.inboundBearer || ep.inboundApiKey);
+    const oldAuth = new Map(config.endpoints.map(ep => [ep.path, authState(ep)]));
+    const authChanged = next.endpoints
+        .filter(ep => oldAuth.has(ep.path) && oldAuth.get(ep.path) !== authState(ep))
+        .map(ep => ep.path);
+    if (authChanged.length) console.log(`[${new Date().toISOString()}] 鉴权变更: ${authChanged.join(' ')}`);
+    const prevHolidayRaw = config.holidaySource.raw; // 换源比对基准:须在赋值前捕获旧快照 raw
+    config = next; // 单次赋值原子替换;在途请求持旧快照跑完,新请求用新配置
+    revCounter++; // 新配置代数生效;上面的失败路径不经过此处,rev 保持不变
+    // reload 亦清空网页日志环形缓冲（spec §5.5 字面仅明定进程重启清空，此处为有意偏离，
+    // 已在 README 挑明）：seq 单调不归零，增量客户端按 since 续拉无感，仅旧条目不再可见
+    logbuf.reset(next.log.bufferSize); // 容量随新配置调整
+    refreshAdminHtml();
+    // 换源热重载:raw 整串比对,变更即重建空实例并立即异步重拉(fire-and-forget,不等 24h
+    // tick;失败走 holidayTick 内日志分级);未变则保留实例,避免无谓重拉
+    if (next.holidaySource.raw !== prevHolidayRaw) {
+        console.log(`[${new Date().toISOString()}] 节假日数据源变更: ${next.holidaySource.sources.length} 个源,重建日历并立即重拉`);
+        holidayCal = holidays.createHolidayCalendar(next.holidaySource.sources);
+        holidayTick();
+    }
+}
+
 function reloadConfig() {
     let parsed, failures, mergedEnv;
     try { ({ parsed, failures, mergedEnv } = buildMergedEnv()); }
@@ -192,38 +236,35 @@ function reloadConfig() {
     if (next.listen.host !== config.listen.host || String(next.listen.port) !== String(config.listen.port)) {
         console.warn(`[${new Date().toISOString()}] 监听配置变更需重启才能生效`);
     }
-    // 审计日志:路由改动可见,不静默生效
-    const oldPaths = new Set(config.endpoints.map(ep => ep.path));
-    const newPaths = new Set(next.endpoints.map(ep => ep.path));
-    const added = [...newPaths].filter(p => !oldPaths.has(p));
-    const removed = [...oldPaths].filter(p => !newPaths.has(p));
-    if (added.length || removed.length) {
-        const parts = [...added.map(p => '+' + p), ...removed.map(p => '-' + p)].join(' ');
-        console.log(`[${new Date().toISOString()}] 端点变更: ${parts}`);
-    }
-    const authState = (ep) => !!(ep.inboundBearer || ep.inboundApiKey);
-    const oldAuth = new Map(config.endpoints.map(ep => [ep.path, authState(ep)]));
-    const authChanged = next.endpoints
-        .filter(ep => oldAuth.has(ep.path) && oldAuth.get(ep.path) !== authState(ep))
-        .map(ep => ep.path);
-    if (authChanged.length) console.log(`[${new Date().toISOString()}] 鉴权变更: ${authChanged.join(' ')}`);
-    const prevHolidayRaw = config.holidaySource.raw; // 换源比对基准:须在赋值前捕获旧快照 raw
-    config = next; // 单次赋值原子替换;在途请求持旧快照跑完,新请求用新配置
-    revCounter++; // 新配置代数生效;上面的失败路径不经过此处,rev 保持不变
-    // reload 亦清空网页日志环形缓冲（spec §5.5 字面仅明定进程重启清空，此处为有意偏离，
-    // 已在 README 挑明）：seq 单调不归零，增量客户端按 since 续拉无感，仅旧条目不再可见
-    logbuf.reset(next.log.bufferSize); // 容量随新配置调整
-    refreshAdminHtml();
-    // 换源热重载:raw 整串比对,变更即重建空实例并立即异步重拉(fire-and-forget,不等 24h
-    // tick;失败走 holidayTick 内日志分级);未变则保留实例,避免无谓重拉
-    if (next.holidaySource.raw !== prevHolidayRaw) {
-        console.log(`[${new Date().toISOString()}] 节假日数据源变更: ${next.holidaySource.sources.length} 个源,重建日历并立即重拉`);
-        holidayCal = holidays.createHolidayCalendar(next.holidaySource.sources);
-        holidayTick();
-    }
+    applyNewConfig(next);
     console.log(`[${new Date().toISOString()}] 配置已重载: ${next.endpoints.length} 个端点, ${Object.keys(next.backends).length} 个后端`);
 }
 process.on('SIGHUP', reloadConfig);
+
+// 仅重载 ENDPOINTS_FILE(env 层维持最后成功合并的认知):systemd 等托管启动下进程 env
+// 已固化,重读 env 文件层既无意义(变更不进进程 env)也易因 env 层偶发问题中止 JSON 生效
+// ——agent 改配置 JSON 后的诉求只是「文件内容生效」。env 基线取 lastMergedEnv 浅拷贝
+// (值全为字符串,buildConfig 的键覆写不穿透缓存)。
+// 校验链(重载前全过,任一失败即拒绝保旧并给出明确错误):文件存在/可读(readEndpointsFile)
+// → 形态与 JSON 语法(parseEndpointsFileText)→ 全量配置校验(buildConfig:URL/正则/引用/
+// peak 形状等,与保存链同源)。返回 {ok:true, next} | {ok:false, error}——error 为链上首个
+// 失败的具体 message(含文件路径/解析位置),供接口原样透传给调用方。
+// 保存链(PUT)不走此函数:它必须以最新 env 层校验后才写盘,语义不同
+function reloadEndpointsOnly() {
+    if (!lastMergedEnv) return { ok: false, error: 'env 合并基线不可用（进程未完成启动）' };
+    const mergedEnv = { ...lastMergedEnv };
+    let next;
+    try {
+        applyEndpointsFile(mergedEnv); // ENDPOINTS_FILE 缺失/不可读/坏 JSON/坏形态在此被拒
+        next = configMod.buildConfig(mergedEnv);
+    } catch (e) {
+        console.error(`[${new Date().toISOString()}] 端点配置重载失败,保留旧配置: ${e.message}`);
+        return { ok: false, error: e.message };
+    }
+    applyNewConfig(next);
+    console.log(`[${new Date().toISOString()}] 端点配置已重载(仅 ENDPOINTS_FILE,env 层维持原认知): ${next.endpoints.length} 个端点, ${Object.keys(next.backends).length} 个后端`);
+    return { ok: true, next };
+}
 
 let ADMIN_HTML = null;
 try {
@@ -549,6 +590,27 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                 throw e; // Payload too large / SyntaxError 等交外层 catch
             }
             return adminJson(res, 200, warnings.length ? { ok: true, warnings } : { ok: true });
+        }
+        // POST /_admin/api/endpoints/reload:仅重读 ENDPOINTS_FILE 并热重载——agent/脚本直接
+        // 改配置 JSON 后无需登主机发 SIGHUP,调本接口即生效;env 层维持最后成功合并的认知
+        // (systemd 等托管启动下进程 env 已固化,重读 env 文件层无意义,见 reloadEndpointsOnly)。
+        // 门控对齐 PUT(写级操作:reload 改变运行配置,同为 sudo 会话)。
+        // 重载前全量校验(文件→JSON 语法→配置规则,与保存链同源);失败保旧并 500 透传
+        // 首个具体错误(文件路径/解析位置/违规字段),agent 可据此修文件重试。
+        if (pathname === '/_admin/api/endpoints/reload' && req.method === 'POST') {
+            if (!cfg.admin.sudoPassword) return adminJson(res, 403, { error: 'sudo 模式未启用' });
+            const sudoToken = parseCookies(req)[SUDO_COOKIE];
+            if (!sudoToken) return adminJson(res, 403, { error: '需要 sudo 提权，请先完成提权再重载' });
+            if (!admin.verifySudo(sudoToken, cfg.admin.sudoPassword)) {
+                return adminJson(res, 403, { error: 'sudo 会话已过期或无效，请重新提权' });
+            }
+            if (!endpointsFileAvailable) return adminJson(res, 403, { error: '需先在 env 配置 ENDPOINTS_FILE' });
+            console.log(`[${new Date().toISOString()}] 端点配置重载请求（管理 API，sudo 会话）`);
+            const applied = reloadEndpointsOnly();
+            if (!applied.ok) {
+                return adminJson(res, 500, { error: `reload 失败，旧配置仍在生效：${applied.error}` });
+            }
+            return adminJson(res, 200, { ok: true, rev: currentRev() });
         }
         if (pathname === '/_admin/api/logs' && req.method === 'GET') {
             const since = parseInt(new URL(req.url, 'http://localhost').searchParams.get('since'), 10) || 0;
