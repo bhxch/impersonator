@@ -30,7 +30,9 @@
 - 不改两段式保存架构（工作副本 → PUT 原子落盘 + 乐观锁），只改文案与反馈。
 - 不改后端 API 语义（唯一例外：capture/stream 响应新增两个状态字段，见 §6）。
 - 不引入任何 npm 依赖、构建链、框架、跨标签页同步机制（BroadcastChannel/WebSocket 等）。
-- 不做映射/端点的拖拽排序与跨行移动（保持单步 ↑/↓）。
+- 不做映射/端点的拖拽排序与跨行移动（保持单步 ↑/↓）。（2026-12-07 翻转：应用户要求补
+  拖拽排序——端点卡头部与映射行首列加拖拽手柄，鼠标即拖、触屏长按激活，↑/↓ 保留用于
+  单步精调与读屏路径；零依赖纪律不变，纯 pointer events 实现，见 §5.9）
 - 不做多主题切换（保持 `prefers-color-scheme` 自动）。
 
 ### 反目标（出现即算失败）
@@ -122,6 +124,26 @@
 - **筛选（发现⑫）**：filterText 匹配范围扩为 path + pattern + target_model。path 命中 → 整卡显示（行不高亮）；pattern/model 命中 → 卡显示 + 行底色（现行为）。命中计数文案含三种命中口径；placeholder 更新为「筛选 path / pattern / target_model…」。子串级 `<mark>` 高亮为可选项（builder 裁量；实现须 textContent 安全：可用文本节点 splitText + span 包装）。**「全选匹配项」语义（builder check 问题 3 落定）**：选中集恒等于「行级高亮命中集」（pattern/target_model 匹配），path 命中只影响卡片可见性、不扩大选中集——守住「所见选中即所高亮」的不变式，避免 path 筛选下整卡行被静默卷入批量替换；「全选某端点全部映射」走既有的表头全选框。
 - **bulk-bar 遮挡（发现⑩ 部分）**：容器底部 padding 改为随 bulk-bar 实际高度自适应（ResizeObserver 或等效），验收标准：375px 宽视口下滚动到底时最后一张卡片完整可见。
 - **表格 nowrap（发现⑩ 部分）**：pattern/target_model 列允许换行（`white-space:normal` + `word-break:break-all`），操作列与状态列保持 nowrap；表格在窄屏不再横向溢出（table-wrap 横滚保留为兜底）。
+
+### 5.9 端点折叠 / 拖拽排序 / 重载配置（2026-12-07 追加）
+
+- **端点卡片折叠**：读/编辑模式卡片头部加 chevron 折叠钮（aria-expanded），badges/inbound/
+  mappings 收入 body 容器就地显隐；折叠记忆按 path 存 localStorage（`impersonator.epCollapsed`），
+  筛选激活时一律展开（筛选命中语义优先于折叠记忆，避免「计数对但看不见行」）。
+- **拖拽排序**：端点卡头部与映射行首列加 `⠿` 手柄，pointer events 统一鼠标（按下即拖）与
+  触屏/手写笔（长按 250ms 激活；激活前位移 >10px 视为滚动手势放行浏览器；handle
+  `touch-action:none`）；激活后 move/up 挂 document（setPointerCapture 对合成指针/部分
+  触控栈不可靠），实时移动 DOM 所见即所得，松手按 DOM 序重排 working 三平行数组/映射
+  并重映射选中键——顺序写入既有 PUT 全量保存链，无新持久化语义。拖回原位不标脏；
+  筛选激活时手柄禁用（隐藏卡片使 DOM 序≠数据序）；pointercancel 按数据重绘恢复。
+  拖拽期间无全量重建风险：renderEndpoints 仅在结构操作/筛选输入/门控翻转时调用。
+- **重载配置**：工具栏新增「重载配置」按钮 → `POST /_admin/api/endpoints/reload`（sudo
+  门控对齐 PUT）：仅重读 ENDPOINTS_FILE 并热重载，**env 层维持最后成功合并的认知**
+  （systemd 等托管启动下进程 env 已固化，重读 env 文件层无意义也易因 env 层偶发问题
+  中止 JSON 生效）——agent/脚本改配置 JSON 后免 SIGHUP。重载前全量校验（文件→JSON
+  语法→buildConfig 规则，与保存链同源），失败保旧并 500 透传首个具体错误；dirty 时
+  前端先确认丢弃工作副本。env 基线：lastMergedEnv（启动/完整合并成功时刷新；ENV_FILE
+  全不可读的降级态不记录，防基线回落裸进程 env 丢文件层配置）。
 
 ### 5.6 日志页（`/_admin/log`）
 
