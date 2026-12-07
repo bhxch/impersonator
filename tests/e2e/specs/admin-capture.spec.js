@@ -149,10 +149,11 @@ test('抓包开窗 → 代理请求 → 页 B 卡片/懒加载详情/JSON 查看
 });
 
 // 抓包详情 body 内联高亮(Task 5):默认视图下的 body 即带语法着色(键/串/数/字面量/标点),
-// 无需点「查看全文」进 JSON 查看器才有着色。断言 .cap-pre 内出现 .jv-key 着色片段。
+// 无需点「查看全文」进 JSON 查看器才有着色。断言 .cap-pre 内出现 .jv-key 着色片段,
+// 且 <pre> 文本未被着色过程截断/篡改(回解析后与原始 body 等值)。
 // 本用例自带抓包窗口(自开自停,不向后续 spec 泄漏运行态);观测页常驻以维持服务端内存
 // 缓冲的惰性窗口(抓包记录只在观测页轮询活跃时才入内存缓冲)。
-test('抓包详情 body 内联高亮(键/值着色生效)', async ({ page }) => {
+test('抓包详情 body 内联高亮(键/值着色生效 + 文本无截断)', async ({ page }) => {
     await loginAndSudo(page, creds);
     // 开抓包窗口(详情属 sudo 门禁,记录也只在窗口开启期采集)
     await page.locator('#btn-capture').click();
@@ -163,9 +164,10 @@ test('抓包详情 body 内联高亮(键/值着色生效)', async ({ page }) => 
     // 观测页常驻:其 2s 轮询维持服务端内存缓冲的惰性窗口(否则抓到的记录不进缓冲)
     await page.goto('/_admin/capture');
     await expect(page.locator('#cap-status')).toContainText('运行中', { timeout: 10_000 });
+    const body = { model: 'claude-hl', messages: [] };
     await api.post(`${PROXY}/mock/v1/chat`, {
         headers: { authorization: 'Bearer inbound-e2e-token' },
-        data: { model: 'claude-hl', messages: [] },
+        data: body,
     });
     // 用唯一模型名定位本用例的记录(前序用例的卡片同在列表里,不能取 first)
     const card = page.locator('#cap-list .cap-item').filter({ hasText: 'claude-hl' }).first();
@@ -174,11 +176,41 @@ test('抓包详情 body 内联高亮(键/值着色生效)', async ({ page }) => 
     await card.locator('.cap-expand').click();
     // 内联 <pre> 内应出现 .jv-key 着色片段(纯文本 <pre> 不会有)
     await expect(card.locator('.cap-pre .jv-key').first()).toBeVisible({ timeout: 10_000 });
+    // 着色不得截断/篡改文本:回解析后与原始 body 等值
+    // (请求体段标题为「请求体 requestBody」;上游段是「上游请求体 upstreamRequestBody…」)
+    const reqSec = card.locator('.cap-sec').filter({ hasText: '请求体 requestBody' });
+    const text = await reqSec.locator('.cap-pre').first().textContent();
+    expect(JSON.parse(text)).toEqual(body);
     // 收尾:停表恢复关闭态(不向后续 spec 泄漏运行态)
     await page.goto('/_admin');
     await page.locator('#btn-capture').click();
     await page.locator('#capture-stop').click();
     await expect(page.locator('#capture-status')).toContainText('已停止', { timeout: 10_000 });
+});
+
+// 高亮保真(把此前只在一次性脚本里验过的性质固化成提交内测试):buildHighlightedPre 的输出文本
+// 必须与输入逐字节相同 —— tokenizeJsonLine 的 flushPlain 边界写错会静默截断/篡改文本,
+// 而旧 e2e 只断言 .jv-key 存在 → 文本被吞掉也照样通过。
+test('高亮保真:buildHighlightedPre 输出文本与输入逐字节一致', async ({ page }) => {
+    await page.goto('/_admin/capture');
+    const bad = await page.evaluate(() => {
+        const cases = [
+            '{"a":1,"b":[true,false,null],"c":"x","d":-1.5e3}',
+            '{"a":"未闭合',                 // 未闭合字符串 → 整行降级纯文本
+            'not json at all',             // 非 JSON 行 → 纯文本片段
+            '',                             // 空串
+            '中文"引号"\\反斜杠',           // 非 ASCII + 转义
+            '{"deep":{"x":{"y":[1,2,{"z":null}]}}}',
+            '第一行\n第二行',                // 多行
+        ];
+        const out = [];
+        for (const t of cases) {
+            const pre = window.__captureViewer.buildHighlightedPre(t);
+            if (pre.textContent !== t) out.push({ input: t, got: pre.textContent });
+        }
+        return out;
+    });
+    expect(bad, '高亮输出文本必须与输入逐字节一致').toEqual([]);
 });
 
 // body 渲染行数护栏(spec §7.5):字节 ≤64KB 但 pretty 后行数超 CAP_INLINE_LINES(2000) 的 body
