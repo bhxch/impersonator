@@ -648,7 +648,7 @@ function buildHighlightedPre(text) {
 }
 ```
 
-- [ ] **Step 4: 把 `buildBodySection` 的直渲分支切到高亮**
+- [ ] **Step 4: 把 `buildBodySection` 的直渲分支切到高亮,并加两条护栏**
 
 在 `buildBodySection` 中,把 `total <= CAP_PREVIEW` 分支里的 `area.appendChild(buildBodyPre(full, true));` 改为:
 
@@ -657,6 +657,21 @@ area.appendChild(buildHighlightedPre(bodyDisplayText(full, true)));
 ```
 
 预览切片分支(`full.slice(0, CAP_PREVIEW)`)同样改用 `buildHighlightedPre(...)`;切片**不 parse**(用 `bodyDisplayText(full.slice(0, CAP_PREVIEW), false)`)。
+
+**两条护栏(缺了任一条都会卡顿——实测数字见 spec §7.5)**:
+
+1. **① 直渲的行数护栏 `CAP_INLINE_LINES` = 2000**:先算出 ① 将要渲染的 pretty 文本
+   (`bodyDisplayText(full, true)`),**按渲染后行数**判定。行数 > 2000 → **走 ② 档**
+   (64KB 预览 + "查看全文"按钮 → 虚拟滚动查看器),**即使字节 ≤64KB**。
+   实测:紧凑 JSON body 16KB 起就超过 2000 行,逐行建 span 到万级节点、展开秒级。
+   注意 ① 分支现在是 `if (total <= CAP_PREVIEW) { ...; return sec; }` 直接 return——
+   要让 ≤64KB 但行数超限的 body 也能进入 ② 分支。
+2. **预览着色的行数门槛 `CAP_PREVIEW_COLOR_LINES` = 20**:预览切片行数 > 20 → **不逐 token 着色**,
+   用纯文本单节点。理由:minified JSON 的 64KB 切片常是 1 行,逐 token 着色产 3 万+ 个 span。
+   **否则"① 超限退回 ② 档"这个退路本身并不解卡。**
+
+**还要补一条保真 e2e**(当前内联 `tokenizeJsonLine` 全仓零覆盖,改坏会让 body 文本被静默篡改而 e2e 照样绿):
+在抓包详情展开后,断言 `.cap-pre` 的 `textContent` 与原始 body 字符串一致。
 
 - [ ] **Step 5: 实现 `mountVirtualText`**
 
