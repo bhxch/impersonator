@@ -1,6 +1,7 @@
 // test-viewer-families.js
 // 族描述表与族识别单元测试：三族区分性字段、结构歧义不猜、端点/后端协议作权威信号、
-// 响应侧判据、非 JSON 与畸形输入的降级、浏览器分支（UMD）可加载。
+// 响应侧判据、非 JSON 与畸形输入的降级、浏览器分支（UMD）可加载；
+// 请求侧族解析器：三族请求体 → 统一 IR（消息块 / 段落 / 工具清单 / 摘要卡）。
 // 运行：node --test tests/unit/test-viewer-families.js
 
 const { test } = require('node:test');
@@ -8,7 +9,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { detectFamily, detectFamilyForSide, FAMILIES } = require('../../src/viewer/families');
+const {
+    detectFamily, detectFamilyForSide, FAMILIES,
+    createIRBuilder, createRequestParser, parseRequestFamily,
+} = require('../../src/viewer/families');
 
 test('Responses 族:顶层 input / instructions', () => {
     assert.strictEqual(detectFamily('{"model":"m","input":"hi"}'), 'openai-responses');
@@ -167,4 +171,205 @@ test('浏览器分支:挂到全局 ViewerFamilies 并能认族', () => {
     assert.ok(api, 'self.ViewerFamilies 应被挂上');
     assert.strictEqual(typeof api.detectFamily, 'function');
     assert.strictEqual(api.detectFamily('{"model":"m","system":"s","messages":[]}'), 'anthropic');
+});
+
+// ---- 请求侧族解析器（V1 Anthropic / V2 OpenAI Chat / V3 OpenAI Responses）----
+
+test('Anthropic 请求:system + 多轮消息 + tool_use', () => {
+    const ir = parseRequestFamily('anthropic', JSON.stringify({
+        model: 'claude-opus-4-1', max_tokens: 100, system: '你是助手',
+        messages: [
+            { role: 'user', content: 'hi' },
+            { role: 'assistant', content: [
+                { type: 'thinking', thinking: '想一想' },
+                { type: 'text', text: '你好' },
+                { type: 'tool_use', id: 'tu1', name: 'get_weather', input: { city: '北京' } },
+            ] },
+            { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu1', content: '晴' }] },
+        ],
+        tools: [{ name: 'get_weather', description: '查天气', input_schema: { type: 'object' } }],
+    }));
+    assert.strictEqual(ir.family, 'anthropic');
+    assert.deepStrictEqual(ir.blocks.map(b => b.role), ['system', 'user', 'assistant', 'user']);
+    const asst = ir.blocks[2];
+    assert.deepStrictEqual(asst.segments.map(s => s.kind), ['thinking', 'text', 'tool_use']);
+    assert.strictEqual(asst.segments[2].name, 'get_weather');
+    assert.deepStrictEqual(asst.segments[2].input, { city: '北京' });
+    assert.strictEqual(ir.tools.length, 1);
+    assert.strictEqual(ir.tools[0].name, 'get_weather');
+});
+
+test('OpenAI Chat 请求:tool_calls 与 tool 结果消息', () => {
+    const ir = parseRequestFamily('openai-chat', JSON.stringify({
+        model: 'gpt-x', messages: [
+            { role: 'system', content: 's' },
+            { role: 'user', content: 'hi' },
+            { role: 'assistant', content: null, tool_calls: [
+                { id: 'c1', type: 'function', function: { name: 'f', arguments: '{"a":1}' } } ] },
+            { role: 'tool', tool_call_id: 'c1', content: '42' },
+        ],
+    }));
+    assert.deepStrictEqual(ir.blocks.map(b => b.role), ['system', 'user', 'assistant', 'tool']);
+    assert.strictEqual(ir.blocks[2].segments[0].kind, 'tool_use');
+    assert.deepStrictEqual(ir.blocks[2].segments[0].input, { a: 1 });
+    assert.strictEqual(ir.blocks[3].segments[0].kind, 'tool_result');
+});
+
+test('Responses 请求:instructions + input 数组项', () => {
+    const ir = parseRequestFamily('openai-responses', JSON.stringify({
+        model: 'gpt-5', instructions: 'sys',
+        input: [
+            { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] },
+            { type: 'function_call', call_id: 'c1', name: 'f', arguments: '{}' },
+            { type: 'function_call_output', call_id: 'c1', output: 'ok' },
+        ],
+    }));
+    assert.deepStrictEqual(ir.blocks.map(b => b.role), ['system', 'user', 'assistant', 'tool']);
+});
+
+test('截断请求体仍产出部分 IR 并标 truncated', () => {
+    const ir = parseRequestFamily('anthropic', '{"model":"m","messages":[{"role":"user","content":"hi"}');
+    assert.strictEqual(ir.truncated, true);
+    assert.ok(ir.blocks.length >= 1, '已扫出的消息块应保留');
+});
+
+// ---- 实现补充的覆盖（IR 形状、摘要卡、降级、护栏）----
+
+test('请求 IR 形状:标题/摘要卡/工具清单字段齐备', () => {
+    const ir = parseRequestFamily('anthropic', JSON.stringify({
+        model: 'claude-opus-4-1', max_tokens: 100, temperature: 0.5,
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ name: 't', description: 'd', input_schema: { type: 'object' } }],
+    }));
+    assert.strictEqual(ir.title, 'Anthropic Messages');
+    assert.ok(Array.isArray(ir.summary));
+    assert.ok(Array.isArray(ir.notices));
+    assert.strictEqual(ir.truncated, false);
+    const model = ir.summary.find(s => s.kind === 'model');
+    assert.strictEqual(model.value, 'claude-opus-4-1');
+    const params = ir.summary.filter(s => s.kind === 'param').map(s => s.label);
+    assert.deepStrictEqual(params, ['max_tokens', 'temperature']);
+    assert.deepStrictEqual(ir.tools[0], { name: 't', description: 'd', schema: { type: 'object' } });
+    assert.deepStrictEqual(Object.keys(ir.blocks[0]).sort(), ['meta', 'role', 'segments']);
+});
+
+test('Anthropic:system 为块数组 / 图片块 / 工具返回', () => {
+    const ir = parseRequestFamily('anthropic', JSON.stringify({
+        model: 'm',
+        system: [{ type: 'text', text: '规则一' }, { type: 'text', text: '规则二' }],
+        messages: [
+            { role: 'user', content: [
+                { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } },
+            ] },
+            { role: 'assistant', content: [
+                { type: 'tool_use', id: 'tu1', name: 'f', input: { a: [1, 2] } },
+            ] },
+            { role: 'user', content: [
+                { type: 'tool_result', tool_use_id: 'tu1', content: '晴 25℃' },
+            ] },
+        ],
+    }));
+    assert.strictEqual(ir.blocks[0].role, 'system');
+    assert.deepStrictEqual(ir.blocks[0].segments.map(s => s.text), ['规则一', '规则二']);
+    assert.strictEqual(ir.blocks[1].segments[0].kind, 'image');
+    assert.strictEqual(ir.blocks[1].segments[0].name, 'image/png');
+    assert.deepStrictEqual(ir.blocks[2].segments[0].input, { a: [1, 2] });
+    assert.strictEqual(ir.blocks[3].segments[0].kind, 'tool_result');
+    assert.strictEqual(ir.blocks[3].segments[0].toolUseId, 'tu1');
+    assert.strictEqual(ir.blocks[3].segments[0].content, '晴 25℃');
+});
+
+test('OpenAI Chat:工具清单在 function 里 / reasoning_content 成段', () => {
+    const ir = parseRequestFamily('openai-chat', JSON.stringify({
+        model: 'gpt-x',
+        messages: [
+            { role: 'assistant', content: '想一下', reasoning_content: '推理过程' },
+        ],
+        tools: [{ type: 'function', function: { name: 'f', description: 'd', parameters: { type: 'object' } } }],
+    }));
+    assert.deepStrictEqual(ir.blocks[0].segments.map(s => s.kind), ['text', 'reasoning']);
+    assert.deepStrictEqual(ir.tools[0], { name: 'f', description: 'd', schema: { type: 'object' } });
+});
+
+test('OpenAI Responses:reasoning 项 / 字符串 input', () => {
+    const ir = parseRequestFamily('openai-responses', JSON.stringify({
+        model: 'gpt-5',
+        input: [
+            { type: 'reasoning', summary: [{ type: 'summary_text', text: '推理' }] },
+            { type: 'message', role: 'user', content: '你好' },
+        ],
+    }));
+    assert.deepStrictEqual(ir.blocks.map(b => b.role), ['assistant', 'user']);
+    assert.deepStrictEqual(ir.blocks[0].segments.map(s => s.kind), ['reasoning']);
+    assert.deepStrictEqual(ir.blocks[1].segments.map(s => s.kind), ['text']);
+
+    const strIr = parseRequestFamily('openai-responses', JSON.stringify({ model: 'gpt-5', input: '直接一句' }));
+    assert.deepStrictEqual(strIr.blocks.map(b => b.role), ['user']);
+    assert.strictEqual(strIr.blocks[0].segments[0].text, '直接一句');
+});
+
+test('请求解析降级:空体 / 非 JSON / 未知族都不抛', () => {
+    const empty = parseRequestFamily('anthropic', '');
+    assert.deepStrictEqual(empty.blocks, []);
+    assert.ok(empty.notices.length >= 1, '空体应给告警');
+
+    const bad = parseRequestFamily('anthropic', 'not json at all');
+    assert.deepStrictEqual(bad.blocks, []);
+
+    const unknown = parseRequestFamily('no-such-family', '{"a":1}');
+    assert.deepStrictEqual(unknown.blocks, []);
+    assert.ok(unknown.notices.length >= 1, '未知族应给告警');
+});
+
+test('请求解析:未闭合的嵌套对象不产出垃圾段落', () => {
+    // tool_use 的 input 未闭合：整段 parse 失败 → 保留原始串，不抛
+    const ir = parseRequestFamily('anthropic', JSON.stringify({
+        model: 'm',
+        messages: [{ role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'f' }] }],
+    }));
+    assert.strictEqual(ir.blocks[0].segments[0].kind, 'tool_use');
+    assert.strictEqual(ir.blocks[0].segments[0].input, null, '没有 input 时为空');
+});
+
+test('截断体:未闭合的内容块仍产出已扫到的段落', () => {
+    // 截断体也要部分呈现：已扫到的 type/name/id 照样成段，input 片段 parse 失败留原始串
+    const ir = parseRequestFamily('anthropic',
+        '{"model":"m","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{"a":1');
+    assert.strictEqual(ir.truncated, true);
+    const seg = ir.blocks[0].segments[0];
+    assert.strictEqual(seg.kind, 'tool_use');
+    assert.strictEqual(seg.name, 'f');
+    assert.strictEqual(seg.toolUseId, 't1');
+    assert.strictEqual(seg.input, '{"a":1', 'parse 失败保留原始串');
+});
+
+test('请求解析:告警带键路径,便于定位', () => {
+    const ir = parseRequestFamily('anthropic', JSON.stringify({
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }, { type: '怪类型' }] }],
+    }));
+    assert.strictEqual(ir.notices.length, 1);
+    assert.match(ir.notices[0], /messages\[0\]\.content\[1\]/);
+});
+
+test('IR 构建器与请求解析器可单独使用', () => {
+    const builder = createIRBuilder('anthropic');
+    builder.pushSummary({ label: '模型', value: 'm', kind: 'model' });
+    const idx = builder.pushBlock({ role: 'user', segments: [], meta: {} });
+    builder.pushSegment(idx, { kind: 'text', text: 'hi' });
+    builder.pushTool({ name: 't', description: '', schema: null });
+    builder.notice('测试告警');
+    const ir = builder.finish(true);
+    assert.strictEqual(ir.family, 'anthropic');
+    assert.strictEqual(ir.title, 'Anthropic Messages');
+    assert.strictEqual(ir.blocks[0].segments[0].text, 'hi');
+    assert.strictEqual(ir.notices[0], '测试告警');
+    assert.strictEqual(ir.truncated, true);
+
+    // 事件处理器：喂事件流也能出 IR（不依赖 parseRequestFamily 的便捷封装）
+    const parser = createRequestParser('anthropic');
+    assert.strictEqual(typeof parser.handle, 'function');
+    assert.strictEqual(typeof parser.finish, 'function');
+    const ir2 = parser.finish(false);
+    assert.strictEqual(ir2.family, 'anthropic');
+    assert.deepStrictEqual(ir2.blocks, []);
 });

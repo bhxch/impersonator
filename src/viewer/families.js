@@ -293,5 +293,753 @@
         return detectFamily(text);
     }
 
-    return { FAMILIES, detectFamily, detectFamilyForSide };
+    // ---- 请求侧族解析器（V1 Anthropic / V2 OpenAI Chat / V3 OpenAI Responses）----
+    //
+    // 形态：**事件处理器**（订阅扫描器的 SAX 事件流），不是"JSON 字符串 → IR"的纯函数
+    //（spec §7.12.2a）。全量 JSON.parse 会把大 body（可达 100MB）整个物化；增量构建
+    // IR 的内存只与"已产出的段"成正比，截断的 body 也能出部分 IR。
+    //
+    // 唯一需要全量 parse 的地方是**单个嵌套子片段**（tool_use.input / input_schema /
+    // parameters / arguments）：用事件的 start/end 偏移从原文切出那一小段单独 parse。
+    //
+    // 三族的差异都落在 REQUEST_SPECS（上下文角色表 / 采集键 / 子收集器 / 解释钩子），
+    // 引擎（栈、路径、块归属、子收集器捕获）三族共用。
+
+    const IR_BLOCK_LIMIT = 500;     // 消息块护栏（与渲染端一致）
+    const IR_SEGMENT_LIMIT = 5000;  // 段落护栏
+    const BLOB_RAW_LIMIT = 65536;   // 子片段 parse 失败时保留的原始串上限（截断的大片段别整段留内存里）
+
+    // 摘要卡条目
+    function summaryEntry(label, value, kind) {
+        return { label: label, value: value, kind: kind };
+    }
+
+    // 标量取值：数字事件带的是**原始文本**，能转数值就转（转不动留原串）
+    function scalarOf(ev) {
+        if (ev.type === 'number') {
+            const n = Number(ev.value);
+            return isFinite(n) ? n : ev.value;
+        }
+        return ev.value;
+    }
+
+    // 超长文本裁剪（data URL 可能几十 MB，只留可辨识的前缀）
+    function clipText(s, max) {
+        if (typeof s !== 'string' || s.length <= max) return s;
+        return s.slice(0, max) + '…';
+    }
+
+    // 键路径 → 人读的定位串：messages[2].content[0]
+    function formatPath(path) {
+        let s = '';
+        for (const seg of path) {
+            if (seg === null || seg === undefined) continue;
+            if (typeof seg === 'number') s += '[' + seg + ']';
+            else if (s) s += '.' + seg;
+            else s += seg;
+        }
+        return s;
+    }
+
+    // 工具返回内容：字符串原样；块数组取其中文本拼起来
+    function flattenContent(v) {
+        if (v === null || v === undefined) return '';
+        if (typeof v === 'string') return v;
+        if (Array.isArray(v)) {
+            const parts = [];
+            for (const x of v) {
+                if (typeof x === 'string') { parts.push(x); continue; }
+                if (x && typeof x === 'object') {
+                    if (typeof x.text === 'string') { parts.push(x.text); continue; }
+                    parts.push('[' + (x.type || '内容') + ']');
+                    continue;
+                }
+                parts.push(String(x));
+            }
+            return parts.join('\n');
+        }
+        if (typeof v === 'object') {
+            try { return JSON.stringify(v); } catch (e) { return String(v); }
+        }
+        return String(v);
+    }
+
+    /**
+     * IR 增量构建器。
+     * IR 是边扫边产出的产物：解析器产出多少，渲染器就渲染多少。
+     */
+    function createIRBuilder(family) {
+        const ir = {
+            family: family || null,
+            title: (FAMILIES[family] && FAMILIES[family].label) || '',
+            summary: [],
+            blocks: [],
+            tools: [],
+            notices: [],
+            truncated: false,
+        };
+        let segments = 0;
+        let blockOverflow = false;
+        let segmentOverflow = false;
+        const api = {
+            ir: ir,
+            pushSummary: function (entry) {
+                ir.summary.push(entry);
+                return ir.summary.length - 1;
+            },
+            pushBlock: function (block) {
+                if (ir.blocks.length >= IR_BLOCK_LIMIT) {
+                    if (!blockOverflow) {
+                        blockOverflow = true;
+                        ir.notices.push('消息块超过 ' + IR_BLOCK_LIMIT + ' 条，后续不再展开');
+                    }
+                    return -1;
+                }
+                ir.blocks.push(block);
+                return ir.blocks.length - 1;
+            },
+            pushSegment: function (blockIdx, seg) {
+                return api.pushSegmentTo(ir.blocks[blockIdx], seg);
+            },
+            // 往指定块追加段落（system 块不在 ir.blocks 里，也走同一条护栏）
+            pushSegmentTo: function (block, seg) {
+                if (!block) return -1;
+                if (segments >= IR_SEGMENT_LIMIT) {
+                    if (!segmentOverflow) {
+                        segmentOverflow = true;
+                        ir.notices.push('段落超过 ' + IR_SEGMENT_LIMIT + ' 个，后续不再展开');
+                    }
+                    return -1;
+                }
+                segments++;
+                block.segments.push(seg);
+                return block.segments.length - 1;
+            },
+            pushTool: function (tool) {
+                ir.tools.push(tool);
+                return ir.tools.length - 1;
+            },
+            notice: function (msg) {
+                if (msg) ir.notices.push(msg);
+            },
+            finish: function (truncated) {
+                ir.truncated = !!truncated;
+                return ir;
+            },
+        };
+        return api;
+    }
+
+    // ---- 各族的请求侧规则（描述表之外的口径差异都落在这里）----
+    //
+    // ctx(parent, key)   —— 父上下文 + 键 → 子上下文（null = 不采集，只维持栈平衡）
+    // scalarKeys(ctx)    —— 该上下文采集哪些标量键（未列出的键丢弃：不把无关大字符串留在内存里）
+    // blobKeys(ctx)      —— 子收集器：整段 JSON 单独 parse（parseString = 字符串形态也当 JSON 解）
+    // mergeOnClose(ctx)  —— 关闭时并入父记录（function/source 这类"只包一层"的容器）
+    // onScalar/onClose   —— 族的解释钩子（建段、建块、建工具清单）
+    const REQUEST_SPECS = {
+        'anthropic': {
+            ctx: function (parent, key) {
+                switch (parent) {
+                    case 'root':
+                        if (key === 'system') return 'systemBlocks';
+                        if (key === 'messages') return 'messagesArray';
+                        if (key === 'tools') return 'toolsArray';
+                        return null;
+                    case 'messagesArray': return 'message';
+                    case 'message': return key === 'content' ? 'contentArray' : null;
+                    case 'contentArray': return 'contentBlock';
+                    case 'systemBlocks': return 'systemBlock';
+                    case 'toolsArray': return 'tool';
+                    case 'contentBlock': return key === 'source' ? 'sourceObj' : null;
+                    default: return null;
+                }
+            },
+            scalarKeys: function (c) {
+                switch (c) {
+                    case 'message': return ['role'];
+                    case 'contentBlock':
+                        return ['type', 'text', 'thinking', 'id', 'name', 'tool_use_id'];
+                    case 'systemBlock': return ['type', 'text'];
+                    case 'sourceObj': return ['media_type'];
+                    case 'tool': return ['name', 'description'];
+                    default: return [];
+                }
+            },
+            blobKeys: function (c) {
+                switch (c) {
+                    case 'contentBlock':
+                        return {
+                            input: { name: 'input', parseString: true },
+                            content: { name: 'content', parseString: false },
+                        };
+                    case 'tool':
+                        return { input_schema: { name: 'schema', parseString: true } };
+                    default: return {};
+                }
+            },
+            mergeOnClose: function (c) { return c === 'sourceObj'; },
+            onScalar: function (env, frame, key, ev) {
+                const c = frame.ctx;
+                if (c === 'root') {
+                    if (key === 'model') { env.summary('模型', scalarOf(ev), 'model'); return true; }
+                    if (env.isParam(key)) { env.summary(key, scalarOf(ev), 'param'); return true; }
+                    if (key === 'system' && ev.type === 'string') {
+                        env.pushSystemText(ev.value);
+                        return true;
+                    }
+                    return false;
+                }
+                if (c === 'message') {
+                    if (key === 'role') {
+                        frame.rec.fields.role = ev.value;
+                        env.setBlockRole(frame, ev.value);
+                        return true;
+                    }
+                    if (key === 'content' && ev.type === 'string') {
+                        env.emitSegment(frame, { kind: 'text', text: ev.value });
+                        return true;
+                    }
+                }
+                return false;
+            },
+            onClose: function (env, frame) {
+                const c = frame.ctx;
+                const f = frame.rec.fields;
+                const b = frame.rec.blobs;
+                if (c === 'contentBlock') {
+                    const seg = anthropicSegment(frame, env);
+                    if (seg) env.emitSegment(frame, seg);
+                } else if (c === 'systemBlock') {
+                    env.emitSegment(frame, { kind: 'text', text: f.text === undefined ? '' : f.text });
+                } else if (c === 'tool') {
+                    env.pushTool({
+                        name: f.name === undefined ? '' : f.name,
+                        description: f.description === undefined ? '' : f.description,
+                        schema: b.schema === undefined ? null : b.schema,
+                    });
+                }
+            },
+        },
+
+        'openai-chat': {
+            ctx: function (parent, key) {
+                switch (parent) {
+                    case 'root':
+                        if (key === 'messages') return 'messagesArray';
+                        if (key === 'tools') return 'toolsArray';
+                        return null;
+                    case 'messagesArray': return 'message';
+                    case 'message':
+                        if (key === 'content') return 'contentArray';
+                        if (key === 'tool_calls') return 'toolCallsArray';
+                        return null;
+                    case 'contentArray': return 'contentBlock';
+                    case 'toolCallsArray': return 'toolCall';
+                    case 'toolCall': return key === 'function' ? 'functionObj' : null;
+                    case 'toolsArray': return 'tool';
+                    case 'tool': return key === 'function' ? 'functionObj' : null;
+                    case 'contentBlock': return key === 'image_url' ? 'imageUrlObj' : null;
+                    default: return null;
+                }
+            },
+            scalarKeys: function (c) {
+                switch (c) {
+                    case 'message': return ['role', 'tool_call_id', 'reasoning_content'];
+                    case 'contentBlock': return ['type', 'text', 'refusal'];
+                    case 'toolCall': return ['id', 'type'];
+                    case 'functionObj': return ['name', 'description'];
+                    case 'tool': return ['type', 'name', 'description'];
+                    case 'imageUrlObj': return ['url', 'detail'];
+                    default: return [];
+                }
+            },
+            blobKeys: function (c) {
+                switch (c) {
+                    case 'functionObj':
+                        // function 对象两处复用：工具调用带 arguments，工具定义带 parameters
+                        return {
+                            arguments: { name: 'arguments', parseString: true },
+                            parameters: { name: 'schema', parseString: true },
+                        };
+                    case 'tool':
+                        return { parameters: { name: 'schema', parseString: true } };
+                    default: return {};
+                }
+            },
+            mergeOnClose: function (c) {
+                return c === 'functionObj' || c === 'imageUrlObj';
+            },
+            onScalar: function (env, frame, key, ev) {
+                const c = frame.ctx;
+                const rec = frame.rec;
+                if (c === 'root') {
+                    if (key === 'model') { env.summary('模型', scalarOf(ev), 'model'); return true; }
+                    if (env.isParam(key)) { env.summary(key, scalarOf(ev), 'param'); return true; }
+                    return false;
+                }
+                if (c === 'message') {
+                    if (key === 'role') {
+                        rec.fields.role = ev.value;
+                        env.setBlockRole(frame, ev.value);
+                        return true;
+                    }
+                    if (key === 'content') {
+                        if (ev.type === 'null') {
+                            rec.fields.content = null;
+                            rec.contentEmitted = true;
+                            return true;
+                        }
+                        if (ev.type !== 'string') return false;
+                        // role=tool 的消息，content 是"工具返回"而不是正文；
+                        // role 还没到时先存着，等消息结束再定性。
+                        const role = rec.fields.role;
+                        if (role === undefined || role === 'tool') {
+                            rec.fields.content = ev.value;
+                            return true;
+                        }
+                        env.emitSegment(frame, { kind: 'text', text: ev.value });
+                        rec.contentEmitted = true;
+                        return true;
+                    }
+                    if (key === 'reasoning_content' && ev.type === 'string') {
+                        env.emitSegment(frame, { kind: 'reasoning', text: ev.value });
+                        return true;
+                    }
+                    return false;
+                }
+                return false;
+            },
+            onClose: function (env, frame) {
+                const c = frame.ctx;
+                const rec = frame.rec;
+                const f = rec.fields;
+                if (c === 'message') {
+                    if (f.role === 'tool') {
+                        if (!rec.contentEmitted) {
+                            env.emitSegment(frame, {
+                                kind: 'tool_result',
+                                toolUseId: f.tool_call_id === undefined ? '' : f.tool_call_id,
+                                content: f.content === undefined || f.content === null ? '' : f.content,
+                            });
+                        }
+                    } else if (f.content !== undefined && f.content !== null && !rec.contentEmitted) {
+                        env.emitSegment(frame, { kind: 'text', text: f.content });
+                    }
+                } else if (c === 'contentBlock') {
+                    const type = f.type;
+                    if (type === 'text' || type === 'input_text' || type === 'output_text') {
+                        env.emitSegment(frame, { kind: 'text', text: f.text === undefined ? '' : f.text });
+                    } else if (type === 'refusal') {
+                        env.emitSegment(frame, {
+                            kind: 'text',
+                            text: f.refusal === undefined ? (f.text === undefined ? '' : f.text) : f.refusal,
+                        });
+                    } else if (type === 'image_url') {
+                        const url = f.url === undefined ? '' : f.url;
+                        env.emitSegment(frame, { kind: 'image', name: clipText(url, 200) });
+                    } else {
+                        env.notice('未知内容块类型：' + (type === undefined ? '(缺 type)' : type), frame.path);
+                    }
+                } else if (c === 'toolCall') {
+                    env.emitSegment(frame, {
+                        kind: 'tool_use',
+                        name: f.name === undefined ? '' : f.name,
+                        toolUseId: f.id === undefined ? '' : f.id,
+                        input: rec.blobs.arguments === undefined ? null : rec.blobs.arguments,
+                    });
+                } else if (c === 'tool') {
+                    env.pushTool({
+                        name: f.name === undefined ? '' : f.name,
+                        description: f.description === undefined ? '' : f.description,
+                        schema: rec.blobs.schema === undefined ? null : rec.blobs.schema,
+                    });
+                }
+            },
+        },
+
+        'openai-responses': {
+            ctx: function (parent, key) {
+                switch (parent) {
+                    case 'root':
+                        if (key === 'input') return 'inputArray';
+                        if (key === 'tools') return 'toolsArray';
+                        return null;
+                    case 'inputArray': return 'inputItem';
+                    case 'inputItem':
+                        if (key === 'content') return 'contentArray';
+                        if (key === 'summary') return 'summaryArray';
+                        return null;
+                    case 'contentArray': return 'contentBlock';
+                    case 'summaryArray': return 'summaryBlock';
+                    case 'toolsArray': return 'tool';
+                    default: return null;
+                }
+            },
+            scalarKeys: function (c) {
+                switch (c) {
+                    case 'inputItem': return ['type', 'role', 'call_id', 'name', 'id'];
+                    case 'contentBlock': return ['type', 'text', 'refusal'];
+                    case 'summaryBlock': return ['type', 'text'];
+                    case 'tool': return ['type', 'name', 'description'];
+                    default: return [];
+                }
+            },
+            blobKeys: function (c) {
+                switch (c) {
+                    case 'inputItem':
+                        return {
+                            arguments: { name: 'arguments', parseString: true },
+                            output: { name: 'output', parseString: false },
+                        };
+                    case 'tool':
+                        return { parameters: { name: 'schema', parseString: true } };
+                    default: return {};
+                }
+            },
+            mergeOnClose: function () { return false; },
+            onScalar: function (env, frame, key, ev) {
+                const c = frame.ctx;
+                if (c === 'root') {
+                    if (key === 'model') { env.summary('模型', scalarOf(ev), 'model'); return true; }
+                    if (env.isParam(key)) { env.summary(key, scalarOf(ev), 'param'); return true; }
+                    if (key === 'instructions' && ev.type === 'string') {
+                        env.pushSystemText(ev.value);
+                        return true;
+                    }
+                    if (key === 'input' && ev.type === 'string') {
+                        env.pushUserText(ev.value);
+                        return true;
+                    }
+                    return false;
+                }
+                if (c === 'inputItem') {
+                    if (key === 'role') {
+                        frame.rec.fields.role = ev.value;
+                        env.setBlockRole(frame, ev.value);
+                        return true;
+                    }
+                    if (key === 'content' && ev.type === 'string') {
+                        env.emitSegment(frame, { kind: 'text', text: ev.value });
+                        return true;
+                    }
+                    return false;
+                }
+                return false;
+            },
+            onClose: function (env, frame) {
+                const c = frame.ctx;
+                const rec = frame.rec;
+                const f = rec.fields;
+                if (c === 'inputItem') {
+                    const type = f.type;
+                    if (type === 'message') {
+                        env.setBlockRole(frame, f.role === undefined ? 'user' : f.role);
+                    } else if (type === 'function_call') {
+                        env.setBlockRole(frame, 'assistant');
+                        env.emitSegment(frame, {
+                            kind: 'tool_use',
+                            name: f.name === undefined ? '' : f.name,
+                            toolUseId: f.call_id === undefined ? '' : f.call_id,
+                            input: rec.blobs.arguments === undefined ? null : rec.blobs.arguments,
+                        });
+                    } else if (type === 'function_call_output') {
+                        env.setBlockRole(frame, 'tool');
+                        env.emitSegment(frame, {
+                            kind: 'tool_result',
+                            toolUseId: f.call_id === undefined ? '' : f.call_id,
+                            content: flattenContent(rec.blobs.output),
+                        });
+                    } else if (type === 'reasoning') {
+                        env.setBlockRole(frame, 'assistant');
+                    } else {
+                        env.notice('未知 input 项类型：' + (type === undefined ? '(缺 type)' : type), frame.path);
+                    }
+                } else if (c === 'contentBlock') {
+                    const type = f.type;
+                    if (type === 'input_text' || type === 'output_text' || type === 'text') {
+                        env.emitSegment(frame, { kind: 'text', text: f.text === undefined ? '' : f.text });
+                    } else if (type === 'refusal') {
+                        env.emitSegment(frame, {
+                            kind: 'text',
+                            text: f.refusal === undefined ? (f.text === undefined ? '' : f.text) : f.refusal,
+                        });
+                    } else {
+                        env.notice('未知内容块类型：' + (type === undefined ? '(缺 type)' : type), frame.path);
+                    }
+                } else if (c === 'summaryBlock') {
+                    env.emitSegment(frame, { kind: 'reasoning', text: f.text === undefined ? '' : f.text });
+                } else if (c === 'tool') {
+                    env.pushTool({
+                        name: f.name === undefined ? '' : f.name,
+                        description: f.description === undefined ? '' : f.description,
+                        schema: rec.blobs.schema === undefined ? null : rec.blobs.schema,
+                    });
+                }
+            },
+        },
+    };
+
+    // Anthropic 内容块 → 段落
+    function anthropicSegment(frame, env) {
+        const f = frame.rec.fields;
+        const b = frame.rec.blobs;
+        switch (f.type) {
+            case 'text':
+                return { kind: 'text', text: f.text === undefined ? '' : f.text };
+            case 'thinking':
+                return { kind: 'thinking', text: f.thinking === undefined ? '' : f.thinking };
+            case 'redacted_thinking':
+                env.notice('思考块已被上游脱敏（redacted_thinking）', frame.path);
+                return { kind: 'thinking', text: '' };
+            case 'tool_use':
+                return {
+                    kind: 'tool_use',
+                    name: f.name === undefined ? '' : f.name,
+                    toolUseId: f.id === undefined ? '' : f.id,
+                    input: b.input === undefined ? null : b.input,
+                };
+            case 'tool_result':
+                return {
+                    kind: 'tool_result',
+                    toolUseId: f.tool_use_id === undefined ? '' : f.tool_use_id,
+                    content: flattenContent(b.content),
+                };
+            case 'image':
+                // 只记来源类型，不渲染二进制
+                return { kind: 'image', name: f.media_type === undefined ? '' : f.media_type };
+            default:
+                env.notice('未知内容块类型：' + (f.type === undefined ? '(缺 type)' : f.type), frame.path);
+                return null;
+        }
+    }
+
+    /**
+     * 请求侧解析器（事件处理器）。
+     * family —— 族 id；text —— 原文（子收集器靠它切片段，缺省时只出空 IR）。
+     */
+    function createRequestParser(family, text) {
+        const builder = createIRBuilder(family);
+        const src = typeof text === 'string' ? text : '';
+        const spec = REQUEST_SPECS[family] || null;
+        const stack = [];            // JSON 容器栈
+        const systemBlocks = [];     // 顶层 system/instructions 的块（提到消息之前）
+        let sawRoot = false;         // 是否见到顶层 JSON 对象
+        let merged = false;          // system 块是否已并入（finish 幂等）
+
+        if (!spec) builder.notice('未知协议族：' + (family === undefined || family === null ? '(空)' : family));
+
+        // 族钩子拿到的环境（引擎能力都收在这里）
+        const env = {
+            summary: function (label, value, kind) {
+                builder.pushSummary(summaryEntry(label, value, kind));
+            },
+            notice: function (msg, path) {
+                builder.notice(path && path.length ? msg + '（' + formatPath(path) + '）' : msg);
+            },
+            isParam: function (key) {
+                const f = FAMILIES[family];
+                return !!(f && f.request && f.request.params.indexOf(key) >= 0);
+            },
+            emitSegment: function (frame, seg) {
+                if (!seg) return;
+                if (frame.sysIdx >= 0) {
+                    builder.pushSegmentTo(systemBlocks[frame.sysIdx], seg);
+                    return;
+                }
+                builder.pushSegment(frame.blockIdx, seg);
+            },
+            setBlockRole: function (frame, role) {
+                const b = builder.ir.blocks[frame.blockIdx];
+                if (b) b.role = role;
+            },
+            pushTool: function (tool) { builder.pushTool(tool); },
+            pushSystemText: function (text2) {
+                systemBlocks.push({
+                    role: 'system',
+                    segments: [{ kind: 'text', text: text2 }],
+                    meta: {},
+                });
+            },
+            pushUserText: function (text2) {
+                builder.pushBlock({
+                    role: 'user',
+                    segments: [{ kind: 'text', text: text2 }],
+                    meta: {},
+                });
+            },
+        };
+
+        // 容器打开：定上下文、建块
+        function openContainer(frame, ev, parent) {
+            frame.blockIdx = parent ? parent.blockIdx : -1;
+            frame.sysIdx = parent ? parent.sysIdx : -1;
+            if (!parent) {
+                frame.ctx = 'root';
+                if (frame.kind === 'object') sawRoot = true;
+                return;
+            }
+            const pctx = parent.ctx;
+            if (pctx === null) { frame.ctx = null; return; }
+            const key = parent.kind === 'object' ? parent.pendingKey : null;
+
+            // 子收集器：整个容器单独 parse（tool_use.input / input_schema / parameters…）
+            const blobs = spec.blobKeys(pctx);
+            if (key !== null && blobs[key]) {
+                frame.ctx = 'blob';
+                frame.blob = { name: blobs[key].name, start: ev.start };
+                return;
+            }
+
+            const c = spec.ctx(pctx, key);
+            frame.ctx = c;
+            if (c === null) return;
+            if (c === 'message' || c === 'inputItem') {
+                frame.blockIdx = builder.pushBlock({ role: 'unknown', segments: [], meta: {} });
+            } else if (c === 'systemBlocks') {
+                systemBlocks.push({ role: 'system', segments: [], meta: {} });
+                frame.sysIdx = systemBlocks.length - 1;
+            }
+        }
+
+        // 容器关闭：子收集器落地 / 并入父记录 / 族解释
+        // endOffset —— 该容器在原文中的结束偏移（未闭合时取文末）
+        function closeFrame(frame, endOffset) {
+            const c = frame.ctx;
+            if (c === null || c === 'root') return;
+            const parent = stack[stack.length - 1];
+            if (c === 'blob') {
+                if (!parent) return;
+                const raw = src.slice(frame.blob.start, endOffset);
+                let parsed;
+                try {
+                    parsed = JSON.parse(raw);
+                } catch (e) {
+                    parsed = raw.length > BLOB_RAW_LIMIT ? raw.slice(0, BLOB_RAW_LIMIT) + '…' : raw;
+                }
+                parent.rec.blobs[frame.blob.name] = parsed;
+                return;
+            }
+            if (spec.mergeOnClose(c)) {
+                if (!parent) return;
+                const pf = Object.keys(frame.rec.fields);
+                for (let i = 0; i < pf.length; i++) parent.rec.fields[pf[i]] = frame.rec.fields[pf[i]];
+                const pb = Object.keys(frame.rec.blobs);
+                for (let i = 0; i < pb.length; i++) parent.rec.blobs[pb[i]] = frame.rec.blobs[pb[i]];
+                return;
+            }
+            spec.onClose(env, frame);
+        }
+
+        // 标量值：子收集器的字符串形态 → 族钩子 → 通用采集
+        function scalarValue(frame, ev) {
+            if (frame.ctx === null || frame.ctx === 'blob') return;
+            const key = frame.kind === 'object' ? frame.pendingKey : null;
+            if (key === null) return;
+            const blobs = spec.blobKeys(frame.ctx);
+            const bs = blobs[key];
+            if (bs) {
+                let v = ev.value;
+                if (bs.parseString && typeof v === 'string') {
+                    try { v = JSON.parse(v); } catch (e) { /* 解析失败：保留原始串 */ }
+                }
+                frame.rec.blobs[bs.name] = v;
+                return;
+            }
+            if (spec.onScalar(env, frame, key, ev)) return;
+            const keys = spec.scalarKeys(frame.ctx);
+            if (keys.indexOf(key) >= 0) frame.rec.fields[key] = ev.value;
+        }
+
+        function handle(ev) {
+            if (!spec || !ev) return;
+            const type = ev.type;
+            if (type === 'beginObject' || type === 'beginArray') {
+                const parent = stack.length ? stack[stack.length - 1] : null;
+                let path;
+                if (!parent) path = [];
+                else if (parent.kind === 'object') {
+                    path = parent.path.concat(parent.pendingKey === null ? '' : parent.pendingKey);
+                } else {
+                    path = parent.path.concat(parent.index);
+                }
+                if (parent && parent.kind === 'array') parent.index++;
+                const frame = {
+                    kind: type === 'beginObject' ? 'object' : 'array',
+                    path: path,
+                    pendingKey: null,
+                    index: 0,
+                    ctx: null,
+                    rec: { fields: {}, blobs: {} },
+                    blockIdx: -1,
+                    sysIdx: -1,
+                    blob: null,
+                };
+                stack.push(frame);
+                openContainer(frame, ev, parent);
+            } else if (type === 'endObject' || type === 'endArray') {
+                const frame = stack.pop();
+                if (frame) closeFrame(frame, ev.end);
+            } else if (type === 'key') {
+                const frame = stack[stack.length - 1];
+                if (frame && frame.kind === 'object') frame.pendingKey = ev.value;
+            } else if (type === 'string' || type === 'number' || type === 'bool' || type === 'null') {
+                const frame = stack[stack.length - 1];
+                if (!frame) return;
+                if (frame.kind === 'array') frame.index++;
+                scalarValue(frame, ev);
+            }
+        }
+
+        function finish(truncatedFlag) {
+            // 栈未清空 = 结构没闭合 = 撞上截断
+            const unclosed = stack.length > 0;
+            // 截断收尾：未闭合的容器按"尽力而为"落地 —— 已扫到的字段照样成段
+            // （否则最后一条 tool_use 会因为它的 input 没闭合而整段丢失）。
+            while (stack.length) {
+                const frame = stack.pop();
+                closeFrame(frame, src.length);
+            }
+            if (spec && !sawRoot) builder.notice(src ? '未解析出 JSON 对象' : '请求体为空');
+            if (!merged && systemBlocks.length) {
+                merged = true;
+                builder.ir.blocks = systemBlocks.concat(builder.ir.blocks);
+            }
+            return builder.finish(!!truncatedFlag || unclosed);
+        }
+
+        return {
+            handle: handle,
+            finish: finish,
+            notice: function (msg) { builder.notice(msg); },
+        };
+    }
+
+    /**
+     * 请求体 → IR（便捷封装：跑扫描器，把事件喂给解析器）。
+     * 直接消费生成器（不缓冲全部事件）：大 body 的事件流也是流式过。
+     */
+    function parseRequestFamily(family, text) {
+        const parser = createRequestParser(family, text);
+        if (!scan) {
+            parser.notice('JSON 扫描器不可用');
+            return parser.finish(false);
+        }
+        if (typeof text !== 'string' || !text) {
+            return parser.finish(false);
+        }
+        const it = scan(text);
+        let step = it.next();
+        while (!step.done) {
+            parser.handle(step.value);
+            step = it.next();
+        }
+        const status = step.value; // 生成器正常结束时的返回值：{ truncated }
+        return parser.finish(!!(status && status.truncated));
+    }
+
+    return {
+        FAMILIES, detectFamily, detectFamilyForSide,
+        createIRBuilder, createRequestParser, parseRequestFamily,
+    };
 });
