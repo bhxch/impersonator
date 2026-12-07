@@ -351,6 +351,134 @@ test('请求解析:告警带键路径,便于定位', () => {
     assert.match(ir.notices[0], /messages\[0\]\.content\[1\]/);
 });
 
+// ---- 段落类型映射的断言兜底（改错 kind 必须失败）----
+
+test('Responses function_call 段:tool_use + call_id 作 toolUseId', () => {
+    const ir = parseRequestFamily('openai-responses', JSON.stringify({
+        input: [{ type: 'function_call', call_id: 'call_1', name: 'f', arguments: '{"a":1}' }],
+    }));
+    const seg = ir.blocks[0].segments[0];
+    assert.strictEqual(seg.kind, 'tool_use');
+    assert.strictEqual(seg.toolUseId, 'call_1');
+    assert.strictEqual(seg.name, 'f');
+    assert.deepStrictEqual(seg.input, { a: 1 });
+});
+
+test('Responses function_call_output 段:tool_result + call_id 作 toolUseId', () => {
+    const ir = parseRequestFamily('openai-responses', JSON.stringify({
+        input: [{ type: 'function_call_output', call_id: 'call_1', output: 'ok' }],
+    }));
+    const seg = ir.blocks[0].segments[0];
+    assert.strictEqual(seg.kind, 'tool_result');
+    assert.strictEqual(seg.toolUseId, 'call_1');
+    assert.strictEqual(seg.content, 'ok');
+});
+
+test('Chat image_url 段:kind=image', () => {
+    const ir = parseRequestFamily('openai-chat', JSON.stringify({
+        messages: [{ role: 'user', content: [
+            { type: 'image_url', image_url: { url: 'https://x/y.png', detail: 'auto' } },
+        ] }],
+    }));
+    const seg = ir.blocks[0].segments[0];
+    assert.strictEqual(seg.kind, 'image');
+    assert.match(seg.url, /x\/y\.png$/);
+});
+
+test('Chat tool_use / tool_result 段带 toolUseId', () => {
+    const ir = parseRequestFamily('openai-chat', JSON.stringify({
+        messages: [
+            { role: 'assistant', content: null, tool_calls: [
+                { id: 'call_9', type: 'function', function: { name: 'f', arguments: '{}' } } ] },
+            { role: 'tool', tool_call_id: 'call_9', content: '42' },
+        ],
+    }));
+    assert.strictEqual(ir.blocks[0].segments[0].kind, 'tool_use');
+    assert.strictEqual(ir.blocks[0].segments[0].toolUseId, 'call_9');
+    assert.strictEqual(ir.blocks[1].segments[0].kind, 'tool_result');
+    assert.strictEqual(ir.blocks[1].segments[0].toolUseId, 'call_9');
+});
+
+// ---- 审查提出的其余必修项 ----
+
+test('未提供原文:嵌套对象落 null 并告警(不是空串)', () => {
+    // createRequestParser(family) 不带原文 → 子收集器切不出片段。
+    // 落 null（空串会让渲染器把"没解析出来"当成"没有参数"），并给出告警。
+    const parser = createRequestParser('anthropic');
+    const events = require('../../src/viewer/json-scan').scan(JSON.stringify({
+        messages: [{ role: 'assistant', content: [
+            { type: 'tool_use', id: 't1', name: 'f', input: { a: 1 } },
+        ] }],
+    }));
+    let step = events.next();
+    while (!step.done) { parser.handle(step.value); step = events.next(); }
+    const ir = parser.finish(false);
+    const seg = ir.blocks[0].segments[0];
+    assert.strictEqual(seg.kind, 'tool_use');
+    assert.strictEqual(seg.input, null, '没有原文时嵌套对象应落 null');
+    assert.ok(ir.notices.some(n => /未提供原文/.test(n)), '应告警说明嵌套对象没解析出来');
+});
+
+test('Chat 对象型参数 response_format 进摘要卡', () => {
+    // response_format 按 OpenAI API 永远是对象 → 不能只靠标量事件采集
+    const ir = parseRequestFamily('openai-chat', JSON.stringify({
+        model: 'gpt-x', temperature: 0.5,
+        response_format: { type: 'json_object' },
+        messages: [{ role: 'user', content: 'hi' }],
+    }));
+    const param = ir.summary.find(s => s.kind === 'param' && s.label === 'response_format');
+    assert.ok(param, 'response_format 应出现在摘要卡');
+    assert.match(String(param.value), /json_object/);
+});
+
+test('number 事件不当 JSON 字符串解析', () => {
+    // 扫描器的 number 事件带的是原始文本（'123' 也是 string）→ 不能按"是字符串"去 JSON.parse
+    // （否则 '123' 会被解成数字 123，与其余数字字段口径不一致）
+    const ir = parseRequestFamily('anthropic', JSON.stringify({
+        messages: [{ role: 'assistant', content: [
+            { type: 'tool_use', id: 't1', name: 'f', input: 123 },
+        ] }],
+    }));
+    const seg = ir.blocks[0].segments[0];
+    assert.strictEqual(seg.input, '123', '数字原文原样保留，不被 JSON.parse 成数字');
+});
+
+// ---- 审查提出的 Minor 项 ----
+
+test('顶层键类型不对(messages 不是数组)给告警', () => {
+    const ir = parseRequestFamily('anthropic', '{"model":"m","messages":"notarray"}');
+    assert.deepStrictEqual(ir.blocks, []);
+    assert.ok(ir.notices.some(n => /messages/.test(n) && /数组/.test(n)), '应告警 messages 应为数组');
+});
+
+test('Chat role=tool 且 content 是数组:内容并进 tool_result', () => {
+    const ir = parseRequestFamily('openai-chat', JSON.stringify({
+        messages: [{ role: 'tool', tool_call_id: 'c1', content: [{ type: 'text', text: '42' }] }],
+    }));
+    const segs = ir.blocks[0].segments;
+    assert.strictEqual(segs.length, 1, '只出一段，不该再叠一张空 tool_result');
+    assert.strictEqual(segs[0].kind, 'tool_result');
+    assert.strictEqual(segs[0].content, '42');
+});
+
+test('Anthropic 图片段记来源(media_type / 来源形态 / URL)', () => {
+    const base64Ir = parseRequestFamily('anthropic', JSON.stringify({
+        messages: [{ role: 'user', content: [
+            { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } },
+        ] }],
+    }));
+    assert.strictEqual(base64Ir.blocks[0].segments[0].kind, 'image');
+    assert.strictEqual(base64Ir.blocks[0].segments[0].name, 'image/png');
+
+    const urlIr = parseRequestFamily('anthropic', JSON.stringify({
+        messages: [{ role: 'user', content: [
+            { type: 'image', source: { type: 'url', url: 'https://x/y.png' } },
+        ] }],
+    }));
+    assert.strictEqual(urlIr.blocks[0].segments[0].name, 'url', '没有 media_type 时记来源形态');
+    assert.match(urlIr.blocks[0].segments[0].url, /x\/y\.png$/);
+});
+
 test('IR 构建器与请求解析器可单独使用', () => {
     const builder = createIRBuilder('anthropic');
     builder.pushSummary({ label: '模型', value: 'm', kind: 'model' });

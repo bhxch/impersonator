@@ -1,4 +1,4 @@
-// families.js —— 族描述表与族识别（浏览器/node 双端共享模块）
+// families.js —— 族描述表、族识别与请求侧族解析器（浏览器/node 双端共享模块）
 //
 // 本文件在 node 侧被 require、在浏览器侧经 /_admin/viewer/families.js 加载，
 // 两侧共用同一份实现（避免"两份识别逻辑漂移"）。
@@ -7,7 +7,9 @@
 //   ① FAMILIES —— 族描述表（各族的字段名口径 / usage 别名 / 结束标记 / 参数清单），
 //      解析器按表取字段、渲染器按表显示标签与口径；
 //   ② detectFamily —— 纯结构判据的族识别，**判不出就返回 null，绝不猜**；
-//   ③ detectFamilyForSide —— 叠一层"权威信号"（端点协议 / 后端协议）。
+//   ③ detectFamilyForSide —— 叠一层"权威信号"（端点协议 / 后端协议）；
+//   ④ 请求侧族解析器（createRequestParser / parseRequestFamily）—— 请求体 JSON →
+//      统一 IR（消息块 / 段落 / 工具清单 / 摘要卡），流式增量构建，截断体部分呈现。
 //
 // 依赖：增量 JSON 扫描器 src/viewer/json-scan.js
 //      （node 侧 require 同一份实现，浏览器侧取全局 ViewerJsonScan）。
@@ -430,15 +432,41 @@
         return api;
     }
 
+    // ---- 上下文 → 期望的容器形态（类型不对时告警，别让用户对着空时间线发呆）----
+    const CTX_SHAPE = {
+        messagesArray: { label: 'messages', kind: 'array' },
+        toolsArray: { label: 'tools', kind: 'array' },
+        inputArray: { label: 'input', kind: 'array' },
+        contentArray: { label: 'content', kind: 'array' },
+        toolCallsArray: { label: 'tool_calls', kind: 'array' },
+        systemBlocks: { label: 'system', kind: 'array' },
+        summaryArray: { label: 'summary', kind: 'array' },
+        message: { label: 'messages[] 项', kind: 'object' },
+        inputItem: { label: 'input[] 项', kind: 'object' },
+        contentBlock: { label: 'content[] 项', kind: 'object' },
+        systemBlock: { label: 'system[] 项', kind: 'object' },
+        tool: { label: 'tools[] 项', kind: 'object' },
+        toolCall: { label: 'tool_calls[] 项', kind: 'object' },
+        functionObj: { label: 'function', kind: 'object' },
+        sourceObj: { label: 'source', kind: 'object' },
+        imageUrlObj: { label: 'image_url', kind: 'object' },
+        summaryBlock: { label: 'summary[] 项', kind: 'object' },
+    };
+
     // ---- 各族的请求侧规则（描述表之外的口径差异都落在这里）----
     //
     // ctx(parent, key)   —— 父上下文 + 键 → 子上下文（null = 不采集，只维持栈平衡）
-    // scalarKeys(ctx)    —— 该上下文采集哪些标量键（未列出的键丢弃：不把无关大字符串留在内存里）
+    // scalarKeys(ctx)    —— 该上下文采集哪些标量键（**未列出的键刻意丢弃**：不认识就不留，
+    //                       也避免把无关的大字符串留在内存里；认识但暂不渲染的键才补进白名单）
     // blobKeys(ctx)      —— 子收集器：整段 JSON 单独 parse（parseString = 字符串形态也当 JSON 解）
     // mergeOnClose(ctx)  —— 关闭时并入父记录（function/source 这类"只包一层"的容器）
+    // rootShape(key)     —— 顶层键的期望形态（类型不对时告警）；null = 不约束
     // onScalar/onClose   —— 族的解释钩子（建段、建块、建工具清单）
     const REQUEST_SPECS = {
         'anthropic': {
+            rootShape: function (key) {
+                return (key === 'messages' || key === 'tools') ? 'array' : null;
+            },
             ctx: function (parent, key) {
                 switch (parent) {
                     case 'root':
@@ -461,7 +489,7 @@
                     case 'contentBlock':
                         return ['type', 'text', 'thinking', 'id', 'name', 'tool_use_id'];
                     case 'systemBlock': return ['type', 'text'];
-                    case 'sourceObj': return ['media_type'];
+                    case 'sourceObj': return ['media_type', 'type', 'url'];
                     case 'tool': return ['name', 'description'];
                     default: return [];
                 }
@@ -479,6 +507,10 @@
                 }
             },
             mergeOnClose: function (c) { return c === 'sourceObj'; },
+            // source 的 type（url/base64）与内容块的 type 不是一回事 → 改名再并入
+            scalarRename: function (c) {
+                return c === 'sourceObj' ? { type: 'sourceType' } : null;
+            },
             onScalar: function (env, frame, key, ev) {
                 const c = frame.ctx;
                 if (c === 'root') {
@@ -523,6 +555,9 @@
         },
 
         'openai-chat': {
+            rootShape: function (key) {
+                return (key === 'messages' || key === 'tools') ? 'array' : null;
+            },
             ctx: function (parent, key) {
                 switch (parent) {
                     case 'root':
@@ -546,6 +581,7 @@
             scalarKeys: function (c) {
                 switch (c) {
                     case 'message': return ['role', 'tool_call_id', 'reasoning_content'];
+                    // 注意：'content' 不在白名单里 —— 正文/工具返回由 onScalar 直接成段
                     case 'contentBlock': return ['type', 'text', 'refusal'];
                     case 'toolCall': return ['id', 'type'];
                     case 'functionObj': return ['name', 'description'];
@@ -581,6 +617,7 @@
                 if (c === 'message') {
                     if (key === 'role') {
                         rec.fields.role = ev.value;
+                        frame.msgRole = ev.value; // 往下传：内容块据此判断是正文还是工具返回
                         env.setBlockRole(frame, ev.value);
                         return true;
                     }
@@ -617,10 +654,15 @@
                 if (c === 'message') {
                     if (f.role === 'tool') {
                         if (!rec.contentEmitted) {
+                            // 工具返回：content 是字符串就用它；是数组则取其中文本块
+                            // （数组形态的文本已在内容块关闭时并进 toolText）
+                            const content = f.content !== undefined && f.content !== null
+                                ? f.content
+                                : (rec.toolText === undefined ? '' : rec.toolText);
                             env.emitSegment(frame, {
                                 kind: 'tool_result',
                                 toolUseId: f.tool_call_id === undefined ? '' : f.tool_call_id,
-                                content: f.content === undefined || f.content === null ? '' : f.content,
+                                content: content,
                             });
                         }
                     } else if (f.content !== undefined && f.content !== null && !rec.contentEmitted) {
@@ -629,7 +671,19 @@
                 } else if (c === 'contentBlock') {
                     const type = f.type;
                     if (type === 'text' || type === 'input_text' || type === 'output_text') {
-                        env.emitSegment(frame, { kind: 'text', text: f.text === undefined ? '' : f.text });
+                        const text = f.text === undefined ? '' : f.text;
+                        if (frame.msgRole === 'tool') {
+                            // role=tool 的消息：内容块不是正文，是"工具返回"的一部分
+                            // （并进 toolText，别单独出一张空 tool_result 卡）
+                            const mrec = frame.msgRec;
+                            if (mrec) {
+                                mrec.toolText = mrec.toolText === undefined
+                                    ? text
+                                    : mrec.toolText + '\n' + text;
+                            }
+                            return;
+                        }
+                        env.emitSegment(frame, { kind: 'text', text: text });
                     } else if (type === 'refusal') {
                         env.emitSegment(frame, {
                             kind: 'text',
@@ -637,7 +691,7 @@
                         });
                     } else if (type === 'image_url') {
                         const url = f.url === undefined ? '' : f.url;
-                        env.emitSegment(frame, { kind: 'image', name: clipText(url, 200) });
+                        env.emitSegment(frame, { kind: 'image', name: 'image_url', url: clipText(url, 200) });
                     } else {
                         env.notice('未知内容块类型：' + (type === undefined ? '(缺 type)' : type), frame.path);
                     }
@@ -659,6 +713,11 @@
         },
 
         'openai-responses': {
+            rootShape: function (key) {
+                // input 可以是字符串（整句提示）或数组
+                if (key === 'input') return 'arrayOrString';
+                return key === 'tools' ? 'array' : null;
+            },
             ctx: function (parent, key) {
                 switch (parent) {
                     case 'root':
@@ -806,8 +865,13 @@
                     content: flattenContent(b.content),
                 };
             case 'image':
-                // 只记来源类型，不渲染二进制
-                return { kind: 'image', name: f.media_type === undefined ? '' : f.media_type };
+                // 只记类型与来源，不渲染二进制：media_type（image/png）或来源形态（url/base64）
+                // + 来源 URL（data URL 可能很长，只留前缀）
+                return {
+                    kind: 'image',
+                    name: f.media_type || f.sourceType || '',
+                    url: f.url === undefined ? '' : clipText(f.url, 200),
+                };
             default:
                 env.notice('未知内容块类型：' + (f.type === undefined ? '(缺 type)' : f.type), frame.path);
                 return null;
@@ -826,6 +890,7 @@
         const systemBlocks = [];     // 顶层 system/instructions 的块（提到消息之前）
         let sawRoot = false;         // 是否见到顶层 JSON 对象
         let merged = false;          // system 块是否已并入（finish 幂等）
+        let blobNoticeShown = false; // "未提供原文"告警只报一次
 
         if (!spec) builder.notice('未知协议族：' + (family === undefined || family === null ? '(空)' : family));
 
@@ -891,11 +956,25 @@
                 return;
             }
 
+            // 顶层对象型参数（如 Chat 的 response_format，按 OpenAI API 它永远是对象）：
+            // 参数清单里的键若值是容器，整段取出来进摘要卡（标量形态走 onScalar）
+            if (pctx === 'root' && key !== null && env.isParam(key)) {
+                frame.ctx = 'param';
+                frame.blob = { name: key, start: ev.start };
+                return;
+            }
+
             const c = spec.ctx(pctx, key);
             frame.ctx = c;
             if (c === null) return;
+            // 键名对但类型不对（如 messages 不是数组）→ 告警，别让用户对着空时间线发呆
+            const shape = CTX_SHAPE[c];
+            if (shape && frame.kind !== shape.kind) {
+                env.notice(shape.label + ' 应为' + (shape.kind === 'array' ? '数组' : '对象'), frame.path);
+            }
             if (c === 'message' || c === 'inputItem') {
                 frame.blockIdx = builder.pushBlock({ role: 'unknown', segments: [], meta: {} });
+                frame.msgRec = frame.rec; // 内容块要往这条消息的记录里并（role=tool 形态）
             } else if (c === 'systemBlocks') {
                 systemBlocks.push({ role: 'system', segments: [], meta: {} });
                 frame.sysIdx = systemBlocks.length - 1;
@@ -910,6 +989,16 @@
             const parent = stack[stack.length - 1];
             if (c === 'blob') {
                 if (!parent) return;
+                if (!src) {
+                    // 没有原文 → 按偏移切不出子片段：落 null（**不是空串** ——
+                    // 渲染器要能分辨"没有参数"与"没解析出来"），并告警一次。
+                    parent.rec.blobs[frame.blob.name] = null;
+                    if (!blobNoticeShown) {
+                        blobNoticeShown = true;
+                        env.notice('未提供原文，嵌套对象无法解析', frame.path);
+                    }
+                    return;
+                }
                 const raw = src.slice(frame.blob.start, endOffset);
                 let parsed;
                 try {
@@ -918,6 +1007,18 @@
                     parsed = raw.length > BLOB_RAW_LIMIT ? raw.slice(0, BLOB_RAW_LIMIT) + '…' : raw;
                 }
                 parent.rec.blobs[frame.blob.name] = parsed;
+                return;
+            }
+            if (c === 'param') {
+                // 顶层对象型参数（如 Chat 的 response_format）：整段取出来进摘要卡
+                const raw = src.slice(frame.blob.start, endOffset);
+                let text;
+                try {
+                    text = JSON.stringify(JSON.parse(raw));
+                } catch (e) {
+                    text = raw;
+                }
+                env.summary(frame.blob.name, clipText(text, 200), 'param');
                 return;
             }
             if (spec.mergeOnClose(c)) {
@@ -940,15 +1041,33 @@
             const bs = blobs[key];
             if (bs) {
                 let v = ev.value;
-                if (bs.parseString && typeof v === 'string') {
+                // 判"是不是字符串"必须看**事件类型**：number 事件带的是原始文本
+                // （'123' 也是 string），用 typeof 会把数字当字符串去 JSON.parse。
+                if (bs.parseString && ev.type === 'string') {
                     try { v = JSON.parse(v); } catch (e) { /* 解析失败：保留原始串 */ }
                 }
                 frame.rec.blobs[bs.name] = v;
                 return;
             }
             if (spec.onScalar(env, frame, key, ev)) return;
+            // 顶层键类型不对（messages 不是数组等）→ 告警
+            if (frame.ctx === 'root' && spec.rootShape) {
+                const shape = spec.rootShape(key);
+                if (shape) {
+                    const ok = shape === 'arrayOrString' && ev.type === 'string';
+                    if (!ok) {
+                        env.notice(key + ' 应为' + (shape === 'array' ? '数组' : '数组或字符串'), frame.path);
+                        return;
+                    }
+                }
+            }
             const keys = spec.scalarKeys(frame.ctx);
-            if (keys.indexOf(key) >= 0) frame.rec.fields[key] = ev.value;
+            if (keys.indexOf(key) >= 0) {
+                // 同名键会撞车时改名（如 source.type 与内容块的 type 不是一回事）
+                const ren = spec.scalarRename ? spec.scalarRename(frame.ctx) : null;
+                const field = ren && ren[key] ? ren[key] : key;
+                frame.rec.fields[field] = ev.value;
+            }
         }
 
         function handle(ev) {
@@ -974,6 +1093,9 @@
                     blockIdx: -1,
                     sysIdx: -1,
                     blob: null,
+                    // 消息上下文往下传：role=tool 的消息，其内容块是"工具返回"的一部分
+                    msgRole: parent ? parent.msgRole : null,
+                    msgRec: parent ? parent.msgRec : null,
                 };
                 stack.push(frame);
                 openContainer(frame, ev, parent);
@@ -992,7 +1114,11 @@
         }
 
         function finish(truncatedFlag) {
-            // 栈未清空 = 结构没闭合 = 撞上截断
+            // truncated 的两个口径：
+            //   ① 结构没闭合（栈未清空）—— 两条路径一致；
+            //   ② "结构闭合但语法坏"（尾逗号、缺冒号……）—— 由**扫描器**裁决，
+            //      parseRequestFamily 用扫描器给的 truncated；手工喂事件的流式路径
+            //      看不到这一层，只判栈未清空。
             const unclosed = stack.length > 0;
             // 截断收尾：未闭合的容器按"尽力而为"落地 —— 已扫到的字段照样成段
             // （否则最后一条 tool_use 会因为它的 input 没闭合而整段丢失）。
