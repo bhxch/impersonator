@@ -366,6 +366,31 @@
         return String(v);
     }
 
+    // 待定文本：role 还没读到时先攒着，等定性（role 是不是 'tool'）。
+    // JSON 成员序不保证 —— role 可能排在 content 之后，所以**不能在容器打开时刻定角色**
+    // （那时的 role 恒为空，定性会整个走偏）。
+    function deferText(env, frame, text) {
+        const rec = frame.msgRec;
+        if (!rec) return;
+        if (rec.pendingAt === undefined) {
+            const b = env.blockOf(frame);
+            rec.pendingAt = b ? b.segments.length : 0;
+        }
+        if (!rec.pendingText) rec.pendingText = [];
+        rec.pendingText.push(text);
+    }
+
+    // 待定文本成段：放回内容数组原来的位置（段序不因 role 在 JSON 里的位置而变）
+    function flushPending(env, frame) {
+        const rec = frame.msgRec;
+        if (!rec || !rec.pendingText || !rec.pendingText.length) return;
+        const texts = rec.pendingText;
+        rec.pendingText = [];
+        const segs = [];
+        for (const t of texts) segs.push({ kind: 'text', text: t });
+        env.insertSegments(frame, rec.pendingAt, segs);
+    }
+
     /**
      * IR 增量构建器。
      * IR 是边扫边产出的产物：解析器产出多少，渲染器就渲染多少。
@@ -416,6 +441,27 @@
                 segments++;
                 block.segments.push(seg);
                 return block.segments.length - 1;
+            },
+            // 插到指定位置（保序）：role 迟到时把待定文本放回内容数组原来的位置
+            insertSegments: function (blockIdx, at, segs) {
+                const b = ir.blocks[blockIdx];
+                if (!b || !segs || !segs.length) return -1;
+                const room = IR_SEGMENT_LIMIT - segments;
+                if (room <= 0) {
+                    if (!segmentOverflow) {
+                        segmentOverflow = true;
+                        ir.notices.push('段落超过 ' + IR_SEGMENT_LIMIT + ' 个，后续不再展开');
+                    }
+                    return -1;
+                }
+                const take = segs.length > room ? segs.slice(0, room) : segs;
+                if (take.length < segs.length && !segmentOverflow) {
+                    segmentOverflow = true;
+                    ir.notices.push('段落超过 ' + IR_SEGMENT_LIMIT + ' 个，后续不再展开');
+                }
+                segments += take.length;
+                b.segments.splice(at, 0, ...take);
+                return b.segments.length - 1;
             },
             pushTool: function (tool) {
                 ir.tools.push(tool);
@@ -535,6 +581,14 @@
                 }
                 return false;
             },
+            // 数组元素本身是标量（content: ["42"]）：当正文段
+            onArrayScalar: function (env, frame, ev) {
+                if (frame.ctx === 'contentArray' && ev.type === 'string') {
+                    env.emitSegment(frame, { kind: 'text', text: ev.value });
+                    return true;
+                }
+                return false;
+            },
             onClose: function (env, frame) {
                 const c = frame.ctx;
                 const f = frame.rec.fields;
@@ -617,26 +671,22 @@
                 if (c === 'message') {
                     if (key === 'role') {
                         rec.fields.role = ev.value;
-                        frame.msgRole = ev.value; // 往下传：内容块据此判断是正文还是工具返回
                         env.setBlockRole(frame, ev.value);
+                        // role 到手：待定文本若不是工具返回，成段（放回原位，段序不受 role 位置影响）
+                        if (ev.value !== 'tool') flushPending(env, frame);
                         return true;
                     }
                     if (key === 'content') {
-                        if (ev.type === 'null') {
-                            rec.fields.content = null;
-                            rec.contentEmitted = true;
-                            return true;
-                        }
+                        if (ev.type === 'null') return true; // 没有正文
                         if (ev.type !== 'string') return false;
-                        // role=tool 的消息，content 是"工具返回"而不是正文；
-                        // role 还没到时先存着，等消息结束再定性。
+                        // role 可能是 'tool'（content 是"工具返回"而不是正文），也可能还没读到
+                        // —— 两种都先攒着，等定性；只有确定不是 tool 时才直接成段。
                         const role = rec.fields.role;
-                        if (role === undefined || role === 'tool') {
-                            rec.fields.content = ev.value;
+                        if (role !== undefined && role !== 'tool') {
+                            env.emitSegment(frame, { kind: 'text', text: ev.value });
                             return true;
                         }
-                        env.emitSegment(frame, { kind: 'text', text: ev.value });
-                        rec.contentEmitted = true;
+                        deferText(env, frame, ev.value);
                         return true;
                     }
                     if (key === 'reasoning_content' && ev.type === 'string') {
@@ -647,43 +697,49 @@
                 }
                 return false;
             },
+            // 数组元素本身是标量：content: ["42"]（Chat 允许字符串数组形态）
+            onArrayScalar: function (env, frame, ev) {
+                if (frame.ctx === 'contentArray' && ev.type === 'string') {
+                    const rec = frame.msgRec;
+                    const role = rec ? rec.fields.role : undefined;
+                    if (role !== undefined && role !== 'tool') {
+                        env.emitSegment(frame, { kind: 'text', text: ev.value });
+                        return true;
+                    }
+                    deferText(env, frame, ev.value);
+                    return true;
+                }
+                return false;
+            },
             onClose: function (env, frame) {
                 const c = frame.ctx;
                 const rec = frame.rec;
                 const f = rec.fields;
                 if (c === 'message') {
                     if (f.role === 'tool') {
-                        if (!rec.contentEmitted) {
-                            // 工具返回：content 是字符串就用它；是数组则取其中文本块
-                            // （数组形态的文本已在内容块关闭时并进 toolText）
-                            const content = f.content !== undefined && f.content !== null
-                                ? f.content
-                                : (rec.toolText === undefined ? '' : rec.toolText);
-                            env.emitSegment(frame, {
-                                kind: 'tool_result',
-                                toolUseId: f.tool_call_id === undefined ? '' : f.tool_call_id,
-                                content: content,
-                            });
-                        }
-                    } else if (f.content !== undefined && f.content !== null && !rec.contentEmitted) {
-                        env.emitSegment(frame, { kind: 'text', text: f.content });
+                        // 工具返回：正文形态的 content（字符串或块数组）都攒在待定文本里
+                        const parts = rec.pendingText || [];
+                        env.emitSegment(frame, {
+                            kind: 'tool_result',
+                            toolUseId: f.tool_call_id === undefined ? '' : f.tool_call_id,
+                            content: parts.join('\n'),
+                        });
+                    } else {
+                        flushPending(env, frame); // role 从没出现过的消息：待定文本按正文成段
                     }
                 } else if (c === 'contentBlock') {
                     const type = f.type;
                     if (type === 'text' || type === 'input_text' || type === 'output_text') {
                         const text = f.text === undefined ? '' : f.text;
-                        if (frame.msgRole === 'tool') {
+                        const mrec = frame.msgRec;
+                        const role = mrec ? mrec.fields.role : undefined;
+                        if (role !== undefined && role !== 'tool') {
+                            env.emitSegment(frame, { kind: 'text', text: text });
+                        } else {
                             // role=tool 的消息：内容块不是正文，是"工具返回"的一部分
-                            // （并进 toolText，别单独出一张空 tool_result 卡）
-                            const mrec = frame.msgRec;
-                            if (mrec) {
-                                mrec.toolText = mrec.toolText === undefined
-                                    ? text
-                                    : mrec.toolText + '\n' + text;
-                            }
-                            return;
+                            // （攒着，别单独出一张空 tool_result 卡）
+                            deferText(env, frame, text);
                         }
-                        env.emitSegment(frame, { kind: 'text', text: text });
                     } else if (type === 'refusal') {
                         env.emitSegment(frame, {
                             kind: 'text',
@@ -757,6 +813,14 @@
                 }
             },
             mergeOnClose: function () { return false; },
+            // input: ["hello"] —— 字符串数组形态：每个元素一个 user 块
+            onArrayScalar: function (env, frame, ev) {
+                if (frame.ctx === 'inputArray' && ev.type === 'string') {
+                    env.pushUserText(ev.value);
+                    return true;
+                }
+                return false;
+            },
             onScalar: function (env, frame, key, ev) {
                 const c = frame.ctx;
                 if (c === 'root') {
@@ -918,6 +982,18 @@
                 const b = builder.ir.blocks[frame.blockIdx];
                 if (b) b.role = role;
             },
+            blockOf: function (frame) {
+                return builder.ir.blocks[frame.blockIdx] || null;
+            },
+            insertSegments: function (frame, at, segs) {
+                const b = builder.ir.blocks[frame.blockIdx];
+                if (!b || !segs || !segs.length) return -1;
+                if (at === undefined || at < 0 || at > b.segments.length) {
+                    for (const s of segs) builder.pushSegmentTo(b, s);
+                    return b.segments.length - 1;
+                }
+                return builder.insertSegments(frame.blockIdx, at, segs);
+            },
             pushTool: function (tool) { builder.pushTool(tool); },
             pushSystemText: function (text2) {
                 systemBlocks.push({
@@ -975,6 +1051,10 @@
             if (c === 'message' || c === 'inputItem') {
                 frame.blockIdx = builder.pushBlock({ role: 'unknown', segments: [], meta: {} });
                 frame.msgRec = frame.rec; // 内容块要往这条消息的记录里并（role=tool 形态）
+            } else if (c === 'contentArray' && frame.msgRec) {
+                // 记下内容数组在块里的起始位置：role 迟到时把待定文本放回这里（保序）
+                const b = builder.ir.blocks[frame.blockIdx];
+                frame.msgRec.pendingAt = b ? b.segments.length : 0;
             } else if (c === 'systemBlocks') {
                 systemBlocks.push({ role: 'system', segments: [], meta: {} });
                 frame.sysIdx = systemBlocks.length - 1;
@@ -1011,12 +1091,27 @@
             }
             if (c === 'param') {
                 // 顶层对象型参数（如 Chat 的 response_format）：整段取出来进摘要卡
+                if (!src) {
+                    // 没有原文 → 切不出参数值：落 null（**不是空串**）+ 告警（同 blob 口径）
+                    env.summary(frame.blob.name, null, 'param');
+                    if (!blobNoticeShown) {
+                        blobNoticeShown = true;
+                        env.notice('未提供原文，嵌套对象无法解析', frame.path);
+                    }
+                    return;
+                }
                 const raw = src.slice(frame.blob.start, endOffset);
-                let text;
+                let text = null;
                 try {
                     text = JSON.stringify(JSON.parse(raw));
                 } catch (e) {
-                    text = raw;
+                    text = null;
+                }
+                if (text === null) {
+                    // 截断/畸形 → 不显示残缺 JSON 原文，标"未解析"
+                    env.summary(frame.blob.name, '未解析', 'param');
+                    env.notice('参数 ' + frame.blob.name + ' 未解析（内容不完整）', frame.path);
+                    return;
                 }
                 env.summary(frame.blob.name, clipText(text, 200), 'param');
                 return;
@@ -1034,8 +1129,13 @@
 
         // 标量值：子收集器的字符串形态 → 族钩子 → 通用采集
         function scalarValue(frame, ev) {
-            if (frame.ctx === null || frame.ctx === 'blob') return;
-            const key = frame.kind === 'object' ? frame.pendingKey : null;
+            if (frame.ctx === null || frame.ctx === 'blob' || frame.ctx === 'param') return;
+            if (frame.kind === 'array') {
+                // 数组元素本身是标量（如 content: ["42"]、input: ["hello"]）→ 交给族钩子定性
+                if (spec.onArrayScalar) spec.onArrayScalar(env, frame, ev);
+                return;
+            }
+            const key = frame.pendingKey;
             if (key === null) return;
             const blobs = spec.blobKeys(frame.ctx);
             const bs = blobs[key];
@@ -1093,8 +1193,8 @@
                     blockIdx: -1,
                     sysIdx: -1,
                     blob: null,
-                    // 消息上下文往下传：role=tool 的消息，其内容块是"工具返回"的一部分
-                    msgRole: parent ? parent.msgRole : null,
+                    // 消息记录往下传（**不拷 role**：JSON 成员序不保证，role 可能排在
+                    // content 之后 —— 角色定性一律推迟到"用得着的时候"现读 rec.fields.role）
                     msgRec: parent ? parent.msgRec : null,
                 };
                 stack.push(frame);

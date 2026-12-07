@@ -479,6 +479,94 @@ test('Anthropic 图片段记来源(media_type / 来源形态 / URL)', () => {
     assert.match(urlIr.blocks[0].segments[0].url, /x\/y\.png$/);
 });
 
+// ---- fix round 2：成员序无关性 / 无原文降级 / 字符串数组 input ----
+
+test('Chat role=tool:content 排在 role 前后都只出一段 tool_result', () => {
+    // JSON 成员序不保证：role 可能在 content 之后 → 定性必须推迟，不能在容器打开时刻定角色
+    const msgs = [
+        '{"role":"tool","tool_call_id":"c1","content":["42"]}',
+        '{"content":["42"],"role":"tool","tool_call_id":"c1"}',
+        '{"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"42"}]}',
+        '{"content":[{"type":"text","text":"42"}],"role":"tool","tool_call_id":"c1"}',
+    ];
+    for (const msg of msgs) {
+        const ir = parseRequestFamily('openai-chat', '{"messages":[' + msg + ']}');
+        const segs = ir.blocks[0].segments;
+        assert.strictEqual(segs.length, 1, '只出一段：' + msg);
+        assert.strictEqual(segs[0].kind, 'tool_result', msg);
+        assert.strictEqual(segs[0].toolUseId, 'c1', msg);
+        assert.strictEqual(segs[0].content, '42', msg);
+    }
+});
+
+test('Chat role=tool:content 是字符串时同样只出一段', () => {
+    for (const msg of [
+        '{"role":"tool","tool_call_id":"c1","content":"42"}',
+        '{"content":"42","role":"tool","tool_call_id":"c1"}',
+    ]) {
+        const ir = parseRequestFamily('openai-chat', '{"messages":[' + msg + ']}');
+        const segs = ir.blocks[0].segments;
+        assert.strictEqual(segs.length, 1, msg);
+        assert.strictEqual(segs[0].kind, 'tool_result', msg);
+        assert.strictEqual(segs[0].content, '42', msg);
+    }
+});
+
+test('Chat 非 tool 消息:content 排在 role 之前也成正文段', () => {
+    const ir = parseRequestFamily('openai-chat',
+        '{"messages":[{"content":"hi","role":"user"}]}');
+    assert.deepStrictEqual(ir.blocks[0].segments.map(s => s.kind), ['text']);
+    assert.strictEqual(ir.blocks[0].segments[0].text, 'hi');
+});
+
+test('Chat:content 排在 role 之前时段序仍按 JSON 序(text 在 tool_use 前)', () => {
+    // role 排在最后（JSON 成员序不保证）→ 待定文本要放回内容数组原来的位置，
+    // 否则会落到 tool_use 后面，段序与 JSON 序不符
+    const ir = parseRequestFamily('openai-chat', JSON.stringify({
+        messages: [{
+            content: [{ type: 'text', text: 'x' }],
+            tool_calls: [{ id: 'c1', type: 'function', function: { name: 'f', arguments: '{}' } }],
+            role: 'assistant',
+        }],
+    }));
+    assert.deepStrictEqual(ir.blocks[0].segments.map(s => s.kind), ['text', 'tool_use']);
+});
+
+test('Chat:缺 role 的消息也把内容成段(兜底 flush)', () => {
+    const ir = parseRequestFamily('openai-chat', '{"messages":[{"content":"hi"}]}');
+    assert.strictEqual(ir.blocks[0].role, 'unknown');
+    assert.deepStrictEqual(ir.blocks[0].segments.map(s => s.kind), ['text']);
+    assert.strictEqual(ir.blocks[0].segments[0].text, 'hi');
+});
+
+test('对象型参数:无原文时落 null 并告警', () => {
+    // createRequestParser(family) 无第二参 → 切不出 response_format 的值
+    const parser = createRequestParser('openai-chat');
+    const it = require('../../src/viewer/json-scan').scan('{"response_format":{"type":"json_object"}}');
+    let step = it.next();
+    while (!step.done) { parser.handle(step.value); step = it.next(); }
+    const ir = parser.finish(false);
+    const param = ir.summary.find(s => s.kind === 'param' && s.label === 'response_format');
+    assert.ok(param, '应有条目');
+    assert.strictEqual(param.value, null, '没有原文时参数值应落 null');
+    assert.ok(ir.notices.some(n => /未提供原文/.test(n)), '应告警');
+});
+
+test('对象型参数:内容被截断时标"未解析"而非残缺 JSON', () => {
+    const ir = parseRequestFamily('openai-chat',
+        '{"response_format":{"type":"json_object"');
+    const param = ir.summary.find(s => s.kind === 'param' && s.label === 'response_format');
+    assert.ok(param, '应有条目');
+    assert.strictEqual(param.value, '未解析');
+    assert.ok(!String(param.value).includes('json_object'), '不该显示残缺 JSON 原文');
+});
+
+test('Responses input 是字符串数组:每个元素一个 user 块', () => {
+    const ir = parseRequestFamily('openai-responses', JSON.stringify({ model: 'gpt-5', input: ['hello', 'world'] }));
+    assert.deepStrictEqual(ir.blocks.map(b => b.role), ['user', 'user']);
+    assert.deepStrictEqual(ir.blocks.map(b => b.segments[0].text), ['hello', 'world']);
+});
+
 test('IR 构建器与请求解析器可单独使用', () => {
     const builder = createIRBuilder('anthropic');
     builder.pushSummary({ label: '模型', value: 'm', kind: 'model' });
