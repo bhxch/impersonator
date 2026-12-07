@@ -1,0 +1,355 @@
+// capture-archive.js
+// 归档只读检索模块（服务端专用；不进浏览器共享目录）。
+//
+// 职责：把落盘的 zstd 抓包文件扫成"记录元数据索引"，供归档 API 与归档页使用：
+//   1. 文件枚举（listCaptureFiles）：只读列 capture-*.zst，标出活动文件；
+//   2. 扫描器（openArchive）：异步分片解压，逐行抽出轻量元数据（绝不带 body）；
+//   3. 索引缓存：按「文件路径|字节数|mtimeMs」缓存，LRU 上限 8 个文件。
+//
+// 硬约束（spec §7.2）：
+//   - 只读消费者：路径解析用 capture.resolveCaptureDirPath（纯路径版，绝不 mkdir）；
+//   - 未收尾的抓包文件在盘上是 0 字节（压缩器从不 flush）→ 读不出内容；
+//     文件级状态三态：ok / active / unreadable；
+//   - 扫描不得阻塞事件循环：每 200 行或累计 256KB 让出一次（await setImmediate）——
+//     100MB 压缩文件解开是 0.5–1.5GB 的 JSON 行，同步扫会整体卡死代理主链路与在途 SSE 流。
+
+const fs = require('fs');
+const path = require('path');
+const zlib = require('zlib');
+const { StringDecoder } = require('string_decoder');
+const { resolveCaptureDirPath, fileDateOf, makeName } = require('./capture');
+
+const fsp = fs.promises;
+
+// 让出事件循环一次（扫描分片用）
+const yieldToLoop = () => new Promise((resolve) => setImmediate(resolve));
+
+// 分片节奏：每 200 行或每累计 256KB 让出一次
+const SLICE_LINES = 200;
+const SLICE_BYTES = 256 * 1024;
+
+// 单文件索引条目上限（超出只索引前 N 条并标 truncated）
+const MAX_INDEX_ENTRIES = 500000;
+
+// 索引缓存 LRU 上限（文件数）
+const CACHE_MAX_FILES = 8;
+
+// 归档只认这一种文件名（与路由层白名单一致）：杜绝路径穿越
+const CAPTURE_NAME_RE = /^capture-\d{8}-\d{3,}\.zst$/;
+
+// ---------------------------------------------------------------------------
+// 索引缓存
+// ---------------------------------------------------------------------------
+
+// 键 = 文件路径|字节数|mtimeMs（文件变了自动失效）。
+// 键里带目录：不同目录下的同名文件不得互串（多目录并存时索引会张冠李戴）。
+const indexCache = new Map();
+
+// 同文件并发扫描去重：第二个请求等第一个的同一个 Promise，不重复扫（省 CPU）
+const inflight = new Map();
+
+// LRU 取：命中即移到最新
+function cacheGet(key) {
+    if (!indexCache.has(key)) return null;
+    const hit = indexCache.get(key);
+    indexCache.delete(key);
+    indexCache.set(key, hit);
+    return hit;
+}
+
+// LRU 存：超上限逐出最旧
+function cacheSet(key, value) {
+    indexCache.delete(key);
+    indexCache.set(key, value);
+    while (indexCache.size > CACHE_MAX_FILES) {
+        const oldest = indexCache.keys().next().value;
+        indexCache.delete(oldest);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 元数据抽取
+// ---------------------------------------------------------------------------
+
+// 归档条目字段（轻量元数据：绝不携带 header 数组与 body 全文）
+const ENTRY_FIELDS = [
+    't', 'id', 'method', 'path', 'endpoint', 'backend',
+    'modelRequested', 'modelFinal', 'status', 'protocolConverted', 'stream', 'durationMs',
+    'requestBodyBytes', 'responseBodyBytes', 'upstreamRequestBodyBytes', 'clientResponseBodyBytes',
+    'requestBodyTruncated', 'responseBodyTruncated',
+];
+
+// 快路径必须取到的字段（缺任一 → 回退整行 parse）：元数据段 + header 数组。
+// 快路径是优化不是前提：字段取不到就走全量 parse，不得静默给出缺字段的记录。
+const FAST_REQUIRED = [
+    't', 'id', 'method', 'path', 'endpoint', 'backend',
+    'modelRequested', 'modelFinal', 'status', 'protocolConverted', 'stream', 'durationMs',
+    'requestBodyTruncated', 'responseBodyTruncated',
+    'requestBodyBytes', 'responseBodyBytes', 'upstreamRequestBodyBytes',
+    'requestHeaders', 'responseHeaders',
+];
+
+// body 字段组的起始键：记录字面量里 body 恒在 header 数组之后。
+// 未转义的 `,"requestBody":` 只可能出现在键位置——body 是 JSON 字符串，其内部引号被
+// 转义成 \"，与本 needle 不匹配。
+const BODY_KEY_NEEDLES = [',"requestBody":', ',"responseBody":'];
+
+// 行内 body 起点（找不到 → 无快路径，整行 parse）
+function findBodyCut(line) {
+    let cut = -1;
+    for (const needle of BODY_KEY_NEEDLES) {
+        const i = line.indexOf(needle);
+        if (i >= 0 && (cut < 0 || i < cut)) cut = i;
+    }
+    return cut;
+}
+
+/**
+ * 元数据前缀快路径：只解析「元数据 + header 数组」这段有界前缀，body 一字节不碰。
+ * 切点取 body 字段组起点之前——比切在 `,"requestHeaders"` 之前多带三个 header 数组
+ * （几 KB），换来 content-type 也取得到；body 仍完全不解析。
+ * 取不到所需字段 → 返回 null，由调用方回退整行 parse。
+ */
+function fastParse(line) {
+    const cut = findBodyCut(line);
+    if (cut < 0) return null;
+    let obj;
+    try { obj = JSON.parse(line.slice(0, cut) + '}'); } catch { return null; }
+    for (const k of FAST_REQUIRED) {
+        if (!Object.prototype.hasOwnProperty.call(obj, k)) return null;
+    }
+    return obj;
+}
+
+// 整行 parse（快路径不可用时的回退路径）
+function fullParse(line) {
+    try { return JSON.parse(line); } catch { return null; }
+}
+
+// 从扁平 header 数组 [k,v,k,v,...] 取 content-type（键名大小写不敏感）；无则 undefined
+function contentTypeOf(headers) {
+    if (!Array.isArray(headers)) return undefined;
+    for (let i = 0; i + 1 < headers.length; i += 2) {
+        if (String(headers[i]).toLowerCase() === 'content-type') {
+            const v = headers[i + 1];
+            return v === null || v === undefined ? undefined : String(v);
+        }
+    }
+    return undefined;
+}
+
+// 记录 → 归档条目（轻量投影）
+function buildEntry(rec, line) {
+    const entry = { line };
+    for (const k of ENTRY_FIELDS) if (rec[k] !== undefined) entry[k] = rec[k];
+    const reqCt = contentTypeOf(rec.requestHeaders);
+    const resCt = contentTypeOf(rec.responseHeaders);
+    if (reqCt !== undefined) entry.requestContentType = reqCt;
+    if (resCt !== undefined) entry.responseContentType = resCt;
+    // 客户端侧 content-type：记录格式里没有 clientResponseHeaders（客户端 header 未抓），
+    // 取上游 responseHeaders 作近似（客户端收到的响应类型与上游一致，除改写外）
+    const clientCt = contentTypeOf(rec.clientResponseHeaders) ?? resCt;
+    if (clientCt !== undefined) entry.clientResponseContentType = clientCt;
+    return entry;
+}
+
+// 一行文本 → 归档条目；两次 parse 都失败返回 null（计坏行）
+function parseLine(text, line) {
+    const rec = fastParse(text) || fullParse(text);
+    return rec ? buildEntry(rec, line) : null;
+}
+
+// ---------------------------------------------------------------------------
+// 文件枚举
+// ---------------------------------------------------------------------------
+
+// 文件名里的序号（数字）：capture-<day>-<seq>.zst
+function seqOf(name, day) {
+    const text = name.slice(`capture-${day}-`.length, name.length - '.zst'.length);
+    const n = Number.parseInt(text, 10);
+    return Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * 列出归档目录里的抓包文件：只读 stat，绝不建目录。
+ * opts = { isActiveFile(name) }；按日期倒序、同日 seq 升序。
+ * 目录不存在（还没落过盘）返回空列表——只读侧不创建目录。
+ */
+async function listCaptureFiles(dir, opts = {}) {
+    const o = opts || {};
+    const isActiveFile = typeof o.isActiveFile === 'function' ? o.isActiveFile : () => false;
+    let names;
+    try {
+        names = await fsp.readdir(dir);
+    } catch (e) {
+        if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return [];
+        throw e;
+    }
+    const out = [];
+    for (const name of names) {
+        const day = fileDateOf(name);
+        if (!day || !name.endsWith('.zst')) continue;  // 只列 capture-*.zst
+        let st;
+        try { st = await fsp.stat(path.join(dir, name)); }
+        catch { continue; }                             // 并发删除：跳过
+        if (!st.isFile()) continue;
+        out.push({
+            name,
+            bytes: st.size,
+            mtimeMs: st.mtimeMs,
+            day,
+            seq: seqOf(name, day),
+            active: !!isActiveFile(name),
+        });
+    }
+    // 日期倒序、同日 seq 升序
+    out.sort((a, b) => (a.day === b.day ? a.seq - b.seq : (a.day < b.day ? 1 : -1)));
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// 扫描器
+// ---------------------------------------------------------------------------
+
+/**
+ * 扫描单文件：流式解压 → 逐行切分 → 抽轻量元数据。
+ * 异步分片推进（每 200 行 / 256KB 让出事件循环一次），不阻塞代理主链路。
+ * 返回 { name, entries, total, scanMs, state, badLines, truncated }。
+ */
+async function scanFile(filePath, name, opts) {
+    const started = Date.now();
+    const maxEntries = Number.isInteger(opts.maxIndexEntries) && opts.maxIndexEntries > 0
+        ? opts.maxIndexEntries : MAX_INDEX_ENTRIES;
+    const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : null;
+    const entries = [];
+    let badLines = 0;
+    let truncated = false;
+    let lineNo = 0;
+    let produced = 0;      // 解压产出字节数
+    let yieldedAt = 0;     // 上次让出时的产出字节数
+    let linesAtYield = 0;
+    let streamError = null;
+    let stop = false;
+
+    const rs = fs.createReadStream(filePath);
+    const zstd = zlib.createZstdDecompress();
+    // pipe 不转发源流错误：读盘出错必须显式砸掉解压流，否则 for await 永久悬挂
+    rs.on('error', (e) => { if (!streamError) streamError = e; zstd.destroy(e); });
+    zstd.on('error', (e) => { if (!streamError) streamError = e; });
+    rs.pipe(zstd);
+
+    // StringDecoder：多字节字符跨 chunk 边界不截断（中文 body 常见）
+    const decoder = new StringDecoder('utf8');
+    // 行首残留片段（上一批 chunk 里没遇到换行的部分）。
+    // 注意：换行只在"本批 chunk 内"找，残留片段只做拼接不做全文扫描——
+    // 若每批都对累计串 indexOf，会把累计串反复展平（O(n²)：100MB 行能把扫描拖成分钟级）。
+    let pending = '';
+
+    try {
+        for await (const chunk of zstd) {
+            produced += chunk.length;
+            const text = decoder.write(chunk);
+            let start = 0;
+            let idx;
+            while (!stop && (idx = text.indexOf('\n', start)) !== -1) {
+                const piece = text.slice(start, idx);
+                const lineText = pending ? pending + piece : piece;
+                pending = '';
+                start = idx + 1;
+                lineNo += 1;
+                if (lineText.trim()) {
+                    const entry = parseLine(lineText, lineNo);
+                    if (entry) entries.push(entry);
+                    else badLines += 1;
+                }
+                linesAtYield += 1;
+                if (linesAtYield >= SLICE_LINES) {
+                    linesAtYield = 0;
+                    yieldedAt = produced;
+                    if (onProgress) onProgress({ lines: lineNo, entries: entries.length, bytes: produced });
+                    await yieldToLoop();
+                }
+                if (entries.length >= maxEntries) { truncated = true; stop = true; }
+            }
+            const tail = text.slice(start);
+            pending = pending ? pending + tail : tail;
+            if (stop) break;
+            if (produced - yieldedAt >= SLICE_BYTES) {
+                yieldedAt = produced;
+                if (onProgress) onProgress({ lines: lineNo, entries: entries.length, bytes: produced });
+                await yieldToLoop();
+            }
+        }
+        // 末尾无换行的残余（末行可能没有结尾换行）
+        if (!stop) {
+            pending += decoder.end();
+            if (pending.trim()) {
+                lineNo += 1;
+                const entry = parseLine(pending, lineNo);
+                if (entry) entries.push(entry);
+                else badLines += 1;
+            }
+        }
+    } catch (e) {
+        if (!streamError) throw e;   // 非流错误（自身缺陷）→ 不吞
+    }
+
+    // 文件级状态三态（spec §7.2）：
+    //   active    —— 当前正在写的文件（活动文件名由 makeName(day, seq) 反推比对）
+    //   unreadable—— 解压产出为空（压缩帧未收尾：未 end 的文件在盘上是 0 字节）或解压流报错
+    //   ok        —— 正常解压出内容
+    const isActive = typeof opts.isActiveFile === 'function' && !!opts.isActiveFile(name);
+    let state;
+    if (isActive) state = 'active';
+    else if (streamError || produced === 0) state = 'unreadable';
+    else state = 'ok';
+
+    return {
+        name,
+        entries,
+        total: entries.length,
+        scanMs: Date.now() - started,
+        state,
+        badLines,
+        truncated,
+    };
+}
+
+// 返回副本：调用方重排/过滤返回的 entries 不会污染缓存（条目对象本身共享，约定只读）
+function resultCopy(res) {
+    return { ...res, entries: res.entries.slice() };
+}
+
+/**
+ * 打开归档：扫出某文件的记录元数据索引。
+ * opts = { maxIndexEntries = 500000, isActiveFile(name), onProgress }；
+ * onProgress 收到 { lines, entries, bytes }（扫描进度，分片让出时触发）。
+ * 文件不存在 → 抛错（不吞）；同名同大小同 mtime 的重复请求命中索引缓存。
+ */
+async function openArchive(dir, name, opts = {}) {
+    const o = opts || {};
+    if (typeof name !== 'string' || !CAPTURE_NAME_RE.test(name)) {
+        throw new Error(`非法抓包文件名: ${String(name)}`);
+    }
+    const filePath = path.join(dir, name);
+    const st = await fsp.stat(filePath);       // 文件不存在 → 抛（不吞）
+    const key = `${filePath}|${st.size}|${st.mtimeMs}`;
+    const cached = cacheGet(key);
+    if (cached) return resultCopy(cached);
+    const running = inflight.get(key);
+    if (running) return resultCopy(await running);   // 并发去重：等同一个扫描
+    const p = scanFile(filePath, name, o)
+        .then((res) => { cacheSet(key, res); return res; })
+        .finally(() => { inflight.delete(key); });
+    inflight.set(key, p);
+    return resultCopy(await p);
+}
+
+module.exports = {
+    // 纯路径解析（转出 capture.js 的只读版：只解析路径，绝不 mkdir）
+    resolveCaptureDirPath,
+    // 会话文件名（归档侧反推活动文件用 makeName(day, seq)）
+    makeName,
+    // 文件枚举 + 元数据索引扫描
+    listCaptureFiles, openArchive,
+};
