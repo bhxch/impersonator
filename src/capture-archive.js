@@ -295,9 +295,14 @@ async function scanFile(filePath, name, cap, onProgress) {
             pending += decoder.end();
             if (pending.trim()) {
                 lineNo += 1;
-                const entry = parseLine(pending, lineNo);
-                if (entry) entries.push(entry);
-                else badLines += 1;
+                // 残余行同样受上限约束：恰好 N 行 + 一条无换行残余 → 截断且不入库
+                if (entries.length >= cap) {
+                    truncated = true;
+                } else {
+                    const entry = parseLine(pending, lineNo);
+                    if (entry) entries.push(entry);
+                    else badLines += 1;
+                }
             }
         }
     } catch (e) {

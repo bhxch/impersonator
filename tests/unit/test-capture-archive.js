@@ -299,6 +299,15 @@ test('记录数恰好等于上限时不误报 truncated', async () => {
     assert.strictEqual(r.total, 2);
 });
 
+test('上限命中时末尾无换行的残余行也不得超限入库', async () => {
+    const dir = mkDir();
+    await writeRaw(dir, 'capture-20261206-001.zst',
+        JSON.stringify(REC(1)) + '\n' + JSON.stringify(REC(2)) + '\n' + JSON.stringify(REC(3)));
+    const r = await archive.openArchive(dir, 'capture-20261206-001.zst', { maxIndexEntries: 2 });
+    assert.strictEqual(r.entries.length, 2, '入库数不得超上限');
+    assert.strictEqual(r.truncated, true);
+});
+
 test('缓存键含索引上限: 小上限的预览不污染后续全量请求', async () => {
     const dir = mkDir();
     await writeCapture(dir, 'capture-20261206-001.zst', [REC(1), REC(2), REC(3)]);
