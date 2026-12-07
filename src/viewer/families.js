@@ -73,10 +73,15 @@
 
     // ---- 结构判据表（spec §7.12.4「族识别判据」）----
     //
-    // 只用"区分性字段"：两边都有的（text 块 / max_tokens / messages 本身）一律不作判据。
+    // 只用"区分性字段"：可能同时出现在多族里的字段一律不作判据。
     //
-    // 共享键：metadata / stream_options / parallel_tool_calls / tools[].type==='function'
-    // 在 Responses 族里也存在 → 它们与 Responses 的判据撞车时靠"Responses 优先"消解：
+    // metadata 三族共有（Chat 官方参考有 metadata，Responses 有，Anthropic 有
+    // metadata.user_id）→ 不作判据：拿它判 Anthropic 会把带 metadata 的 Chat 请求
+    // 静默认成 Anthropic（usage 别名与段落类型全错）。只靠 metadata 区分的 body
+    // 判不出 → null → 落通用 JSON + 用户手选（"不猜"硬要求）。
+    //
+    // 与 Responses 共享的键：stream_options / parallel_tool_calls / tools[].type==='function'
+    // → 它们与 Responses 的判据撞车时靠"Responses 优先"消解：
     // input / instructions / (object|type)==='response' 只出现在 Responses 族，命中即定族。
     //
     // 不用"content 是字符串"作 Chat 判据：Anthropic 的 messages[].content 也允许字符串，
@@ -85,8 +90,8 @@
     // 响应侧判据（spec §7.12.4「响应侧(非流式)」）：响应对象没有请求侧那些特征
     // （Chat 响应只有 choices、不带 messages），只能靠响应体自己的形状认族。
 
-    // Anthropic 特有：顶层字段
-    const TOP_KEYS_ANTHROPIC = ['system', 'thinking', 'stop_sequences', 'metadata'];
+    // Anthropic 特有：顶层字段（每条都只出现在 Anthropic 族）
+    const TOP_KEYS_ANTHROPIC = ['system', 'thinking', 'stop_sequences'];
     // OpenAI Chat 特有：顶层字段
     const TOP_KEYS_CHAT = ['response_format', 'stream_options', 'parallel_tool_calls',
         'max_completion_tokens', 'n', 'seed'];
@@ -111,6 +116,8 @@
             topObject: null,           // 顶层 object 值
             contentIsArray: false,     // 顶层 content 是数组
             outputIsArray: false,      // 顶层 output 是数组
+            inputIsArray: false,       // 顶层 input 是数组
+            inputIsString: false,      // 顶层 input 是字符串
             choicesHaveMessage: false, // choices[] 元素带 message 键
             toolHasFunction: false,    // tools[] 元素带 function 键
             toolTypeIsFunction: false, // tools[] 元素的 type == 'function'
@@ -169,12 +176,13 @@
         return shape;
     }
 
-    // 容器形状：顶层 content / output 是不是数组
+    // 容器形状：顶层 content / output / input 是不是数组
     function noteContainer(shape, frame) {
         if (frame.kind !== 'array') return;
         const p = frame.path;
         if (p.length === 1 && p[0] === 'content') shape.contentIsArray = true;
         else if (p.length === 1 && p[0] === 'output') shape.outputIsArray = true;
+        else if (p.length === 1 && p[0] === 'input') shape.inputIsArray = true;
     }
 
     // 成员键：只关心 tools[] 与 choices[] 元素里的特定键
@@ -196,6 +204,7 @@
         if (p.length === 0) {
             if (key === 'type') shape.topType = ev.value;
             else if (key === 'object') shape.topObject = ev.value;
+            else if (key === 'input' && ev.type === 'string') shape.inputIsString = true;
             return;
         }
         if (p.length === 2 && p[0] === 'tools') {
@@ -207,14 +216,16 @@
             return;
         }
         if (p.length === 4 && p[0] === 'messages' && p[2] === 'content') {
-            if (key === 'type' && typeof ev.value === 'string') shape.blockTypes.add(ev.value);
+            if (key === 'type' && ev.type === 'string') shape.blockTypes.add(ev.value);
             return;
         }
     }
 
     // 各族判据命中与否
     function hasResponsesEvidence(s) {
-        if (s.topKeys.has('input') || s.topKeys.has('instructions')) return true;
+        // 顶层 input 只认数组或字符串（spec §7.12.4）；instructions 是字符串参数
+        if (s.topKeys.has('input') && (s.inputIsArray || s.inputIsString)) return true;
+        if (s.topKeys.has('instructions')) return true;
         // 响应对象：object/type === 'response' 且 output 是数组
         if ((s.topObject === 'response' || s.topType === 'response') && s.outputIsArray) return true;
         return false;
@@ -257,8 +268,10 @@
         return null;
     }
 
-    // 端点协议判定为 Anthropic 兼容（config.js 的 PROTOCOL_ALIASES 把历史拼写
-    // 'anthropic' 也归一到 'anthropic-compat'，两种都认）
+    // 端点协议判定为 Anthropic 兼容。
+    // 注：配置装载时（src/config.js 的 PROTOCOL_ALIASES）端点协议已归一成
+    // 'anthropic-compat' / 'passthrough'，'anthropic' 分支只是历史拼写兼容
+    // （真实链路上不可达），留着无害。
     function isAnthropicCompat(protocol) {
         return protocol === 'anthropic-compat' || protocol === 'anthropic';
     }

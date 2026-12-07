@@ -71,6 +71,46 @@ test('描述表:字段映射/结束标记/参数清单齐备', () => {
     assert.ok(FAMILIES.anthropic.accent && FAMILIES['openai-chat'].accent);
 });
 
+// ---- 判据逐条覆盖：每条判据一条断言（改错一个键名/拼写必须失败）----
+
+test('判据逐条覆盖:Responses', () => {
+    assert.strictEqual(detectFamily('{"model":"m","input":"hi"}'), 'openai-responses', '顶层 input 字符串');
+    assert.strictEqual(detectFamily('{"model":"m","input":[{"role":"user"}]}'), 'openai-responses', '顶层 input 数组');
+    assert.strictEqual(detectFamily('{"model":"m","instructions":"sys"}'), 'openai-responses', '顶层 instructions');
+    assert.strictEqual(detectFamily('{"model":"m","input":123}'), null, 'input 只认数组或字符串');
+});
+
+test('判据逐条覆盖:Anthropic', () => {
+    assert.strictEqual(detectFamily('{"model":"m","system":"s","messages":[]}'), 'anthropic', '顶层 system');
+    assert.strictEqual(detectFamily('{"model":"m","thinking":{"type":"enabled"},"messages":[]}'), 'anthropic', '顶层 thinking');
+    assert.strictEqual(detectFamily('{"model":"m","stop_sequences":["x"],"messages":[]}'), 'anthropic', '顶层 stop_sequences');
+    assert.strictEqual(detectFamily('{"model":"m","messages":[],"tools":[{"name":"t","input_schema":{}}]}'), 'anthropic', 'tools[].input_schema');
+    assert.strictEqual(detectFamily('{"model":"m","messages":[{"role":"user","content":[{"type":"thinking","thinking":"x"}]}]}'), 'anthropic', '内容块 thinking');
+    assert.strictEqual(detectFamily('{"model":"m","messages":[{"role":"user","content":[{"type":"tool_use","name":"t","input":{}}]}]}'), 'anthropic', '内容块 tool_use');
+    assert.strictEqual(detectFamily('{"model":"m","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}'), 'anthropic', '内容块 tool_result');
+    assert.strictEqual(detectFamily('{"model":"m","messages":[{"role":"user","content":[{"type":"image","source":{}}]}]}'), 'anthropic', '内容块 image');
+});
+
+test('判据逐条覆盖:OpenAI Chat', () => {
+    assert.strictEqual(detectFamily('{"model":"m","messages":[{"role":"system","content":"s"}]}'), 'openai-chat', "messages[].role==='system'");
+    assert.strictEqual(detectFamily('{"model":"m","messages":[],"tools":[{"type":"function","function":{"name":"t","parameters":{}}}]}'), 'openai-chat', 'tools[].function');
+    assert.strictEqual(detectFamily('{"model":"m","messages":[],"tools":[{"type":"function","name":"t","parameters":{}}]}'), 'openai-chat', "tools[].type==='function'");
+    assert.strictEqual(detectFamily('{"model":"m","messages":[],"response_format":{"type":"json_object"}}'), 'openai-chat', '顶层 response_format');
+    assert.strictEqual(detectFamily('{"model":"m","messages":[],"stream_options":{"include_usage":true}}'), 'openai-chat', '顶层 stream_options');
+    assert.strictEqual(detectFamily('{"model":"m","messages":[],"parallel_tool_calls":true}'), 'openai-chat', '顶层 parallel_tool_calls');
+    assert.strictEqual(detectFamily('{"model":"m","messages":[],"max_completion_tokens":100}'), 'openai-chat', '顶层 max_completion_tokens');
+    assert.strictEqual(detectFamily('{"model":"m","messages":[],"n":2}'), 'openai-chat', '顶层 n');
+    assert.strictEqual(detectFamily('{"model":"m","messages":[],"seed":42}'), 'openai-chat', '顶层 seed');
+});
+
+test('metadata 三族共有 → 不作判据(带 metadata 的 Chat 请求不得判成 Anthropic)', () => {
+    // Chat 官方参考有 metadata（key-value pairs），Responses 也有，Anthropic 有 metadata.user_id
+    const chatWithMetadata = '{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"metadata":{"user_id":"u1"}}';
+    assert.strictEqual(detectFamily(chatWithMetadata), null, 'metadata 不是区分性字段');
+    // 同理：只带 metadata 的 Anthropic body 也判不出（不猜）
+    assert.strictEqual(detectFamily('{"model":"claude","messages":[],"metadata":{"user_id":"u1"}}'), null);
+});
+
 test('响应侧判据:message / chat.completion / response', () => {
     const anthropicRes = '{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"hi"}],"model":"claude","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":2}}';
     assert.strictEqual(detectFamily(anthropicRes), 'anthropic');
