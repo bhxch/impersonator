@@ -46,6 +46,22 @@ test('端点卡片折叠:开合 + localStorage 跨刷新记忆(只读模式同�
     await expect(card2.locator('.ep-fold')).toHaveAttribute('aria-expanded', 'true');
 });
 
+test('端点卡片折叠:编辑模式同样可用(记忆与只读模式共享)', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const card = cardByPath(page, '/mock/v1');
+    const fold = card.locator('.ep-fold');
+    const badges = card.locator('.badge-row');
+    await expect(badges).toBeVisible();
+
+    await fold.click();
+    await expect(badges).not.toBeVisible(); // body 收起(含映射表)
+    await expect(card.locator('.mappings-table')).not.toBeVisible();
+
+    await fold.click(); // 展开复原
+    await expect(badges).toBeVisible();
+    await expect(card.locator('.mappings-table')).toBeVisible();
+});
+
 test('端点拖拽(触屏长按):250ms 长按激活后拖动生效', async ({ page, context }) => {
     // CDP touch 事件走 Chromium 输入管线合成 pointerType='touch' 的 pointer 事件,
     // 覆盖手柄长按激活分支(快速滑动取消窗口在下,同 mouse 用例不再重复断言恢复)
@@ -138,6 +154,32 @@ test('映射行拖拽(mouse):同端点行序交换,放弃更改恢复', async ({
 
     await discardChanges(page);
     expect(await patOf()).toEqual(['^claude-']); // 复位:新增行随 working 复位消失
+});
+
+test('重载配置(dirty):确认模态先行——取消保留工作副本,确认丢弃后重载', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const card = cardByPath(page, '/mock/v1');
+    // 制造脏:加一行映射(仅工作副本)
+    await card.locator('button', { hasText: '+ 添加映射' }).click();
+    await page.locator('#edit-form input[aria-label="映射 pattern"]').fill('^zz-');
+    await page.locator('#edit-form select').first().selectOption('mock');
+    await page.locator('#edit-form button[type=submit]').click();
+    await expect(page.locator('#edit-overlay')).not.toBeVisible();
+    await expect(page.locator('#dirty-badge')).toBeVisible();
+
+    await page.locator('#ep-reload').click();
+    await expect(page.locator('#confirm-title')).toContainText('重载配置');
+    await page.locator('#confirm-cancel').click(); // 取消:不发请求,working 保留
+    await expect(page.locator('#confirm-modal')).not.toBeVisible();
+    await expect(page.locator('#dirty-badge')).toBeVisible();
+    await expect(page.locator('#save-ok')).toBeHidden(); // 未发生重载
+
+    await page.locator('#ep-reload').click();
+    await page.locator('#confirm-ok').click(); // 确认丢弃
+    await expect(page.locator('#save-ok')).toContainText('配置已重载');
+    await expect(page.locator('#dirty-badge')).toBeHidden(); // working 复位
+    // 新增行随 working 丢弃消失(文件未改,重载后基线还原)
+    await expect(card.locator('.mappings-table tbody tr')).toHaveCount(1, { timeout: 15_000 });
 });
 
 test('重载配置按钮:改 JSON 后免 SIGHUP 生效;坏 JSON 报明确错误;恢复原样', async ({ page }) => {
