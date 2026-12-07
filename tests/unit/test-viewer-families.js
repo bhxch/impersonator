@@ -71,7 +71,9 @@ test('描述表:字段映射/结束标记/参数清单齐备', () => {
     assert.strictEqual(FAMILIES['openai-responses'].request.input, 'input');
     assert.ok(FAMILIES.anthropic.request.params.includes('max_tokens'));
     assert.ok(FAMILIES['openai-responses'].request.params.includes('max_output_tokens'));
-    assert.deepStrictEqual(FAMILIES['openai-chat'].response.usage, ['prompt_tokens', 'completion_tokens']);
+    assert.deepStrictEqual(FAMILIES['openai-chat'].response.usage,
+        ['prompt_tokens', 'completion_tokens', 'total_tokens']);
+    assert.strictEqual(FAMILIES['openai-chat'].usage.total, 'total_tokens');
     assert.strictEqual(FAMILIES.anthropic.fields.messages, 'messages');
     assert.strictEqual(FAMILIES['openai-responses'].fields.messages, 'input');
     assert.ok(FAMILIES.anthropic.accent && FAMILIES['openai-chat'].accent);
@@ -789,5 +791,109 @@ test('响应解析器可单独使用(事件处理器)', () => {
     const ir = parser.finish(false);
     assert.strictEqual(ir.family, 'anthropic');
     assert.deepStrictEqual(ir.blocks, []);
+});
+
+// ---- 审查补的覆盖：新引入的共享引擎机制 + 对象形态入参 + 各族 usage 值 ----
+
+test('Chat 响应:多 choice 各成一块,结束原因归属各自的块', () => {
+    // frame.elemIndex 是共享引擎新引入的机制（数组元素下标）→ 动一下下标递增
+    // 位置，"结束原因"徽标会静默消失 —— 这里钉住
+    const ir = parseResponseFamily('openai-chat', JSON.stringify({
+        id: 'c1', model: 'gpt', object: 'chat.completion',
+        choices: [
+            { index: 0, message: { role: 'assistant', content: 'A' }, finish_reason: 'stop' },
+            { index: 1, message: { role: 'assistant', content: 'B' }, finish_reason: 'length' },
+        ],
+    }));
+    assert.strictEqual(ir.blocks.length, 2, '每个 choice 一块');
+    assert.deepStrictEqual(ir.blocks.map(b => b.segments[0].text), ['A', 'B']);
+    assert.deepStrictEqual(ir.blocks.map(b => b.meta.finishReason), ['stop', 'length']);
+    // 摘要卡只有一个"结束原因"位 → 取第 0 个 choice 的
+    const summary = Object.fromEntries(ir.summary.map(s => [s.kind, s.value]));
+    assert.strictEqual(summary.stop, 'stop');
+});
+
+test('Chat 响应:finish_reason 为 null 不出"结束原因"徽标', () => {
+    // SSE 末块常见 finish_reason: null → 显示"结束原因: null"是噪音
+    const ir = parseResponseFamily('openai-chat', JSON.stringify({
+        id: 'c1', model: 'gpt', object: 'chat.completion',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'A' }, finish_reason: null }],
+    }));
+    assert.ok(!ir.summary.some(s => s.kind === 'stop'), 'null 结束原因不该出徽标');
+    assert.strictEqual(ir.blocks[0].meta.finishReason, undefined);
+});
+
+test('Chat 响应:合计 token 单独一条徽标(usageTotal)', () => {
+    // total_tokens 常常 ≠ prompt_tokens + completion_tokens（缓存命中 /
+    // reasoning token 计入 total）→ 合计不能混进"输入→输出"里
+    const ir = parseResponseFamily('openai-chat', JSON.stringify({
+        id: 'c1', model: 'gpt', object: 'chat.completion',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 9 },
+    }));
+    const summary = Object.fromEntries(ir.summary.map(s => [s.kind, s.value]));
+    assert.strictEqual(summary.usage, '3 → 2');
+    assert.strictEqual(summary.usageTotal, '9');
+});
+
+test('Chat 响应:没有 total_tokens 时不产合计徽标', () => {
+    const ir = parseResponseFamily('openai-chat', JSON.stringify({
+        id: 'c1', model: 'gpt', object: 'chat.completion',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 3, completion_tokens: 2 },
+    }));
+    assert.ok(!ir.summary.some(s => s.kind === 'usageTotal'));
+});
+
+test('Anthropic / Responses 响应:usage 值按各族别名结算', () => {
+    // usage 别名是各族口径的核心：改错 FAMILIES[].usage.input 必须失败
+    const anth = parseResponseFamily('anthropic', JSON.stringify({
+        id: 'msg_1', model: 'claude', content: [{ type: 'text', text: '答' }],
+        usage: { input_tokens: 10, output_tokens: 5 },
+    }));
+    const aSummary = Object.fromEntries(anth.summary.map(s => [s.kind, s.value]));
+    assert.strictEqual(aSummary.usage, '10 → 5');
+
+    const resp = parseResponseFamily('openai-responses', JSON.stringify({
+        id: 'r1', model: 'gpt-5', status: 'completed',
+        output: [{ type: 'message', content: [{ type: 'output_text', text: '答' }] }],
+        usage: { input_tokens: 1, output_tokens: 2 },
+    }));
+    const rSummary = Object.fromEntries(resp.summary.map(s => [s.kind, s.value]));
+    assert.strictEqual(rSummary.usage, '1 → 2');
+});
+
+test('响应解析:对象形态入参直通(SSE 组装结果 → 同一套 IR)', () => {
+    // SSE 组装结果与非流式响应体同形 → 同一个解析器吃两种入参
+    const assembled = {
+        id: 'msg_9', model: 'claude-x',
+        content: [{ type: 'text', text: '你好' }],
+        stop_reason: 'end_turn',
+        usage: { input_tokens: 4, output_tokens: 2 },
+    };
+    const fromObj = parseResponseFamily('anthropic', assembled);
+    const fromText = parseResponseFamily('anthropic', JSON.stringify(assembled));
+    assert.deepStrictEqual(fromObj.blocks, fromText.blocks, '对象入参与文本入参结果一致');
+    assert.deepStrictEqual(fromObj.summary, fromText.summary);
+    assert.strictEqual(fromObj.blocks[0].segments[0].text, '你好');
+});
+
+test('响应解析:顶层键类型不对给告警(别让内容静默消失)', () => {
+    const ir = parseResponseFamily('anthropic', JSON.stringify({ id: 'm', content: 123 }));
+    assert.ok(ir.notices.some(n => /content/.test(n) && /数组/.test(n)), '应告警 content 应为数组');
+
+    const chatIr = parseResponseFamily('openai-chat', JSON.stringify({ id: 'c', choices: 'x' }));
+    assert.ok(chatIr.notices.some(n => /choices/.test(n) && /数组/.test(n)), '应告警 choices 应为数组');
+});
+
+test('响应解析:usage 为 null 不告警(缺值语义)', () => {
+    // Chat 的 SSE 组装结果恒带 usage 字段（可能为 null）→ null 不是类型错
+    const ir = parseResponseFamily('openai-chat', JSON.stringify({
+        id: 'c', model: 'gpt', object: 'chat.completion',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
+        usage: null,
+    }));
+    assert.ok(!ir.notices.some(n => /usage/.test(n)), 'usage: null 不该告警');
+    assert.ok(!ir.summary.some(s => s.kind === 'usage'), '没有 usage 就不该有 usage 摘要卡');
 });
 

@@ -34,7 +34,9 @@
     // ---- 族描述表（声明式：加一族 = 加一份描述 + 一个解析器，渲染器不动）----
     //
     // fields：逻辑字段名 → 该族实际使用的 JSON 键名（渲染器/解析器共用一张映射表）；
-    // usage ：token 计数的字段别名（Anthropic/Responses 用 input_tokens，Chat 用 prompt_tokens）；
+    // usage ：token 计数的字段别名（Anthropic/Responses 用 input_tokens，Chat 用 prompt_tokens；
+    //           Chat 另有合计口径 total_tokens —— total 常常 ≠ 输入+输出（缓存命中 /
+    //           reasoning token 计入 total），故合计单独一条徽标，不与"输入→输出"混在一起）；
     // stop  ：结束原因字段名；endEvent：流式结束标记；
     // request/response：请求侧与响应侧要取的字段 + 参数清单 / usage 清单。
     const FAMILIES = {
@@ -54,12 +56,12 @@
             accent: '#10a37f',
             // Chat 没有顶层 system：系统提示是 messages 里 role='system' 的那一条
             fields: { model: 'model', system: null, messages: 'messages', tools: 'tools' },
-            usage: { input: 'prompt_tokens', output: 'completion_tokens' },
+            usage: { input: 'prompt_tokens', output: 'completion_tokens', total: 'total_tokens' },
             stop: 'finish_reason', endEvent: '[DONE]',
             request: { messages: 'messages', tools: 'tools',
                 params: ['temperature', 'max_tokens', 'stream', 'response_format'] },
             response: { id: 'id', model: 'model', choices: 'choices', stop: 'finish_reason',
-                usage: ['prompt_tokens', 'completion_tokens'] },
+                usage: ['prompt_tokens', 'completion_tokens', 'total_tokens'] },
         },
         'openai-responses': {
             id: 'openai-responses', label: 'OpenAI Responses',
@@ -494,6 +496,17 @@
         return api;
     }
 
+    // ---- 顶层键的期望形态 → 中文标签（类型不对时告警，别让用户对着空时间线发呆）----
+    //
+    //   array         —— 必须是数组
+    //   arrayOrString —— 数组或字符串（Chat 的 input 可以是整句提示）
+    //   object        —— 必须是对象（**允许显式 null**：缺值语义，如 Chat 的 usage: null）
+    const ROOT_SHAPE_LABEL = {
+        array: '数组',
+        arrayOrString: '数组或字符串',
+        object: '对象',
+    };
+
     // ---- 上下文 → 期望的容器形态（类型不对时告警，别让用户对着空时间线发呆）----
     const CTX_SHAPE = {
         messagesArray: { label: 'messages', kind: 'array' },
@@ -534,9 +547,13 @@
     const ANTHROPIC_SOURCE_FIELDS = ['media_type', 'type', 'url'];
 
     // usage 摘要用的别名对（input_tokens vs prompt_tokens —— 口径错会让用户读错数据）
+    // 合计口径（total）只有 Chat 族有 → 有就一并采集
     function usageAliasKeys(family) {
         const f = FAMILIES[family];
-        return f && f.usage ? [f.usage.input, f.usage.output] : [];
+        if (!f || !f.usage) return [];
+        const keys = [f.usage.input, f.usage.output];
+        if (f.usage.total) keys.push(f.usage.total);
+        return keys;
     }
 
     // Chat 消息体的子结构：请求侧 messages[] 项与响应侧 choices[].message 同形
@@ -1004,7 +1021,10 @@
     //   createsBlock(ctx)  —— 该上下文是否新建消息块
     //   blockRole(ctx)     —— 新建块的初始角色（默认 'unknown'）
     //   initBlock(builder) —— 根对象打开时就建的块（响应侧的单块模型）
-    //   pendingContent     —— 内容是否走"待定缓冲"（请求侧 role 迟到问题）
+    //   pendingContent     —— 内容是否走"待定缓冲"（请求侧 role 迟到问题）。
+    //                        **同时管两件事**：① 新建块时把块记录往下传（msgRec）；
+    //                        ② 内容数组记起始位置，role 迟到时把待定文本放回原位。
+    //                        新增族时两件事要一起想，否则段序会错。
     //   sideBlockCtx(ctx)  —— 该上下文是否建侧块（请求侧的系统提示块）
     function createEventEngine(text, spec, builder, env) {
         const src = typeof text === 'string' ? text : '';
@@ -1170,9 +1190,11 @@
             if (frame.ctx === 'root' && spec.rootShape) {
                 const shape = spec.rootShape(key);
                 if (shape) {
-                    const ok = shape === 'arrayOrString' && ev.type === 'string';
+                    // 走到这里说明值是标量 → 与期望形态不符就是类型错
+                    const ok = (shape === 'arrayOrString' && ev.type === 'string')
+                        || (shape === 'object' && ev.type === 'null');
                     if (!ok) {
-                        env.notice(key + ' 应为' + (shape === 'array' ? '数组' : '数组或字符串'), frame.path);
+                        env.notice(key + ' 应为' + (ROOT_SHAPE_LABEL[shape] || shape), frame.path);
                         return;
                     }
                 }
@@ -1251,34 +1273,24 @@
     }
 
     /**
-     * 请求侧解析器（事件处理器）。
-     * family —— 族 id；text —— 原文（子收集器靠它切片段，缺省时只出空 IR）。
+     * 族钩子拿到的环境（引擎与族规格表之间的接口）。
+     *
+     * 两族侧共用一份实现（请求侧与响应侧的 env 曾经是逐字拷贝），
+     * 差异项用 opts 覆盖：isParam（请求侧才认参数清单）、emitSegment（请求侧要
+     * 路由到侧块）、createSideBlock（请求侧的系统提示块）。
      */
-    function createRequestParser(family, text) {
-        const builder = createIRBuilder(family);
-        const src = typeof text === 'string' ? text : '';
-        const spec = REQUEST_SPECS[family] || null;
-        const systemBlocks = [];     // 顶层 system/instructions 的块（提到消息之前）
-        let merged = false;          // system 块是否已并入（finish 幂等）
-
-        // 族钩子拿到的环境（引擎能力都收在这里）
-        const env = {
+    function makeEnv(builder, opts) {
+        const o = opts || {};
+        return {
             summary: function (label, value, kind) {
                 builder.pushSummary(summaryEntry(label, value, kind));
             },
             notice: function (msg, path) {
                 builder.notice(path && path.length ? msg + '（' + formatPath(path) + '）' : msg);
             },
-            isParam: function (key) {
-                const f = FAMILIES[family];
-                return !!(f && f.request && f.request.params.indexOf(key) >= 0);
-            },
-            emitSegment: function (frame, seg) {
+            isParam: o.isParam || function () { return false; },
+            emitSegment: o.emitSegment || function (frame, seg) {
                 if (!seg) return;
-                if (frame.sideIdx >= 0) {
-                    builder.pushSegmentTo(systemBlocks[frame.sideIdx], seg);
-                    return;
-                }
                 builder.pushSegment(frame.blockIdx, seg);
             },
             setBlockRole: function (frame, role) {
@@ -1298,25 +1310,55 @@
                 return builder.insertSegments(frame.blockIdx, at, segs);
             },
             pushTool: function (tool) { builder.pushTool(tool); },
-            pushSystemText: function (text2) {
-                systemBlocks.push({
-                    role: 'system',
-                    segments: [{ kind: 'text', text: text2 }],
-                    meta: {},
-                });
+            // 侧块（请求侧的系统提示块）；响应侧没有侧块 → 恒 -1
+            createSideBlock: o.createSideBlock || function () { return -1; },
+        };
+    }
+
+    /**
+     * 请求侧解析器（事件处理器）。
+     * family —— 族 id；text —— 原文（子收集器靠它切片段，缺省时只出空 IR）。
+     */
+    function createRequestParser(family, text) {
+        const builder = createIRBuilder(family);
+        const src = typeof text === 'string' ? text : '';
+        const spec = REQUEST_SPECS[family] || null;
+        const systemBlocks = [];     // 顶层 system/instructions 的块（提到消息之前）
+        let merged = false;          // system 块是否已并入（finish 幂等）
+
+        const env = makeEnv(builder, {
+            isParam: function (key) {
+                const f = FAMILIES[family];
+                return !!(f && f.request && f.request.params.indexOf(key) >= 0);
             },
-            pushUserText: function (text2) {
-                builder.pushBlock({
-                    role: 'user',
-                    segments: [{ kind: 'text', text: text2 }],
-                    meta: {},
-                });
+            // 请求侧的段可能要落到"侧块"（顶层 system/instructions）里
+            emitSegment: function (frame, seg) {
+                if (!seg) return;
+                if (frame.sideIdx >= 0) {
+                    builder.pushSegmentTo(systemBlocks[frame.sideIdx], seg);
+                    return;
+                }
+                builder.pushSegment(frame.blockIdx, seg);
             },
-            // 侧块（顶层 system/instructions）：单独一块，收尾时提到消息之前
             createSideBlock: function () {
                 systemBlocks.push({ role: 'system', segments: [], meta: {} });
                 return systemBlocks.length - 1;
             },
+        });
+        // 请求侧专属：系统提示块与"字符串 input"的便捷入口
+        env.pushSystemText = function (text2) {
+            systemBlocks.push({
+                role: 'system',
+                segments: [{ kind: 'text', text: text2 }],
+                meta: {},
+            });
+        };
+        env.pushUserText = function (text2) {
+            builder.pushBlock({
+                role: 'user',
+                segments: [{ kind: 'text', text: text2 }],
+                meta: {},
+            });
         };
 
         const engine = createEventEngine(text, spec, builder, env);
@@ -1387,6 +1429,12 @@
             initBlock: function (builder) {
                 return builder.pushBlock({ role: 'assistant', segments: [], meta: {} });
             },
+            // 顶层键类型不对时告警（content 不是数组 → 别让内容静默消失）
+            rootShape: function (key) {
+                if (key === 'content') return 'array';
+                if (key === 'usage') return 'object';
+                return null;
+            },
             ctx: function (parent, key) {
                 switch (parent) {
                     case 'root':
@@ -1449,6 +1497,12 @@
             // 每个 choice 一块（多 choice 时并排看两路候选）
             createsBlock: function (c) { return c === 'choice'; },
             blockRole: function () { return 'assistant'; },
+            // 顶层键类型不对时告警（choices 不是数组 → 别让内容静默消失）
+            rootShape: function (key) {
+                if (key === 'choices') return 'array';
+                if (key === 'usage') return 'object';
+                return null;
+            },
             ctx: function (parent, key) {
                 switch (parent) {
                     case 'root':
@@ -1508,7 +1562,8 @@
                 const f = rec.fields;
                 if (c === 'choice') {
                     // 结束原因：摘要卡只显示第一个 choice 的，其余记在块上（不丢信息）
-                    if (f.finish_reason !== undefined) {
+                    // null = 还没结束（SSE 末块常见）→ 不出徽标（与 Anthropic 侧同口径）
+                    if (f.finish_reason !== undefined && f.finish_reason !== null) {
                         if (frame.elemIndex === 0) env.summary('结束原因', f.finish_reason, 'stop');
                         const b = env.blockOf(frame);
                         if (b) b.meta.finishReason = f.finish_reason;
@@ -1542,6 +1597,13 @@
             // 响应只有一个 assistant 块：output[] 的各项按序进它
             initBlock: function (builder) {
                 return builder.pushBlock({ role: 'assistant', segments: [], meta: {} });
+            },
+            // 顶层键类型不对时告警（output 不是数组 → 别让内容静默消失）
+            rootShape: function (key) {
+                if (key === 'output') return 'array';
+                if (key === 'usage') return 'object';
+                if (key === 'incomplete_details') return 'object';
+                return null;
             },
             ctx: function (parent, key) {
                 switch (parent) {
@@ -1640,47 +1702,23 @@
         const src = typeof text === 'string' ? text : '';
         const spec = RESPONSE_SPECS[family] || null;
 
-        // 族钩子拿到的环境（引擎能力都收在这里）
-        const env = {
-            summary: function (label, value, kind) {
-                builder.pushSummary(summaryEntry(label, value, kind));
-            },
-            notice: function (msg, path) {
-                builder.notice(path && path.length ? msg + '（' + formatPath(path) + '）' : msg);
-            },
-            isParam: function () { return false; }, // 响应侧没有"请求参数"这一说
-            emitSegment: function (frame, seg) {
-                if (!seg) return;
-                builder.pushSegment(frame.blockIdx, seg);
-            },
-            setBlockRole: function (frame, role) {
-                const b = builder.ir.blocks[frame.blockIdx];
-                if (b) b.role = role;
-            },
-            blockOf: function (frame) {
-                return builder.ir.blocks[frame.blockIdx] || null;
-            },
-            insertSegments: function (frame, at, segs) {
-                const b = builder.ir.blocks[frame.blockIdx];
-                if (!b || !segs || !segs.length) return -1;
-                if (at === undefined || at < 0 || at > b.segments.length) {
-                    for (const s of segs) builder.pushSegmentTo(b, s);
-                    return b.segments.length - 1;
-                }
-                return builder.insertSegments(frame.blockIdx, at, segs);
-            },
-            pushTool: function (tool) { builder.pushTool(tool); },
-            createSideBlock: function () { return -1; },
-            // usage 摘要：按族的别名取值（input_tokens vs prompt_tokens）
-            emitUsage: function (fields, fam) {
-                const u = FAMILIES[fam] && FAMILIES[fam].usage;
-                if (!u) return;
-                const input = fields[u.input];
-                const output = fields[u.output];
-                if (input === undefined && output === undefined) return;
+        // 族钩子拿到的环境（与请求侧共用一份实现）
+        const env = makeEnv(builder);
+        // 响应侧专属：usage 结算（按族的别名取值 input_tokens vs prompt_tokens）
+        env.emitUsage = function (fields, fam) {
+            const u = FAMILIES[fam] && FAMILIES[fam].usage;
+            if (!u) return;
+            const input = fields[u.input];
+            const output = fields[u.output];
+            if (input === undefined && output === undefined) return;
+            builder.pushSummary(summaryEntry(
+                'Token', usageText(input) + ' → ' + usageText(output), 'usage'));
+            // 合计 token 单独一条徽标：total 常常 ≠ 输入+输出（缓存命中 /
+            // reasoning token 计入 total）→ 混进"输入→输出"会让人读错数据
+            if (u.total && fields[u.total] !== undefined) {
                 builder.pushSummary(summaryEntry(
-                    'Token', usageText(input) + ' → ' + usageText(output), 'usage'));
-            },
+                    'Token 合计', usageText(fields[u.total]), 'usageTotal'));
+            }
         };
 
         const engine = createEventEngine(text, spec, builder, env);
