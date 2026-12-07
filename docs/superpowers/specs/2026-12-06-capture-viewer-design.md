@@ -487,7 +487,7 @@ TimelineIR = {
   blocks: [ {                              // 消息时间线
       role: 'system' | 'user' | 'assistant' | 'tool',
       segments: [ { kind: 'text'|'thinking'|'reasoning'|'tool_use'|'tool_result'|'image',
-                    text?, name?, input?, toolUseId?, content? } ],
+                    text?, name?, input?, toolUseId?, content?, url? } ],
       meta: { id?, model?, finishReason? }
   } ],
   tools: [ { name, description, schema } ], // 工具清单(仅请求侧)
@@ -634,6 +634,7 @@ IRBuilder = {
   - text 段:保留换行,等宽字体。
   - thinking / reasoning 段:默认**折叠**,标题写"思考过程(N 字)",展开看全文——避免长思考淹没主线。
   - tool_use 段:一张"工具调用"卡,函数名 + 参数(参数是 JSON 时用高亮 + 折叠)。
+  - image 段:除 kind 外带 `name`(media_type 或来源形态)与 `url`(URL 形态的截断前缀;数据 URL 很长 → clipText)。
   - tool_result 段:一张"工具返回"卡,内容长时折叠。
 - **工具清单**:折叠区,列出函数名 + 描述摘要,`schema` 折叠高亮。
 - **增量渲染**:IR 是边扫边产出的,渲染器**边收边追加**(消息卡逐条插入),不必等扫描结束;扫描未完时末尾显示"解析中…"。
