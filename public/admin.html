@@ -3605,78 +3605,150 @@ try {
         }
     }
 
-    // 单行 DOM 填充：着色片段 span+textContent、纯文本片段 textNode（零 innerHTML）；
-    // tokenizer 降级（null）→ 整行单 textNode
-    function fillJsonLine(row, text) {
-        row.textContent = '';
-        var frags = tokenizeJsonLine(text);
-        if (!frags) {
-            row.appendChild(document.createTextNode(text));
-            return;
-        }
+    // token 片段 → DOM：带 cls 的建 span（着色），无 cls 的建纯文本节点（零 innerHTML）
+    function appendTokenFrags(node, frags) {
         for (var i = 0; i < frags.length; i++) {
             var f = frags[i];
             if (f.cls) {
                 var sp = document.createElement('span');
                 sp.className = f.cls;
                 sp.textContent = f.text;
-                row.appendChild(sp);
+                node.appendChild(sp);
             } else {
-                row.appendChild(document.createTextNode(f.text));
+                node.appendChild(document.createTextNode(f.text));
             }
         }
     }
 
-    // 挂载虚拟滚动查看器：spacer 总高 = 行数×行高撑出滚动条，行池内行 div 绝对定位按
-    // 行号摆放，滚动经 rAF 节流只重填可视窗（±OVERSCAN）。返回 { render, destroy }；
-    // 行数非正或 spacer 超高（病态形态）返回 null，调用方回退纯文本 <pre>
-    function mountJsonViewer(container, lines) {
-        if (!Array.isArray(lines) || lines.length === 0
-            || lines.length * JV_LINE_H > JV_MAX_SPACER) return null;
+    // 单行 DOM 填充：着色片段 span+textContent、纯文本片段 textNode（零 innerHTML）；
+    // highlight 回调返回 null（未提供或 tokenizer 降级）→ 整行单 textNode
+    function fillLine(row, text, highlight) {
+        row.textContent = '';
+        var frags = highlight ? highlight(text) : null;
+        if (!frags) {
+            row.appendChild(document.createTextNode(text));
+            return;
+        }
+        appendTokenFrags(row, frags);
+    }
+
+    // 通用虚拟滚动文本视图（spec §7.4）：沿用 JSON 查看器的既有手法——行池上限 JV_POOL_MAX、
+    // 可视窗 ±JV_OVERSCAN、行内容按行号 memo、scroll 经 rAF 节流只重填可视窗、
+    // destroy() 防在途帧空跑——在此之上泛化出三项能力：
+    //   ① 惰性取行：opts.getLine(index) 返回 null = 该行尚未扫到 → 该行渲染占位「…」，
+    //      并触发 opts.onNeedMore(缺口起始行号)；消费方补齐数据后调 render() 重绘该窗。
+    //   ② 可选高亮：opts.highlight(lineText) → [{cls,text}] 片段；返回 null → 整行纯文本节点。
+    //   ③ 可调行高/容器高：opts.lineHeight（默认 JV_LINE_H）、opts.height（滚动容器高 px）。
+    // opts = { lineCount, getLine, height, lineHeight, highlight, onReady, onNeedMore }
+    // lineCount 每次 render 重读：消费方扫描推进后改写 opts.lineCount 再调 render() 即重撑 spacer。
+    // 返回 { render, destroy }；getLine 缺失返回 null，调用方回退纯文本 <pre>
+    function mountVirtualText(container, opts) {
+        var o = opts || {};
+        var getLine = typeof o.getLine === 'function' ? o.getLine : null;
+        if (!getLine) return null;
+        var lineH = (typeof o.lineHeight === 'number' && o.lineHeight > 0) ? o.lineHeight : JV_LINE_H;
+        var highlight = typeof o.highlight === 'function' ? o.highlight : null;
+        var maxLines = Math.floor(JV_MAX_SPACER / lineH); // spacer 总高上限：越界浏览器元素高度失真
+        function lineCount() {
+            var n = Number(o.lineCount);
+            if (!isFinite(n) || n < 0) return 0;
+            return Math.min(Math.floor(n), maxLines);
+        }
         container.textContent = '';
         var scroller = el('div', 'jv-scroller');
         var spacer = el('div', 'jv-spacer');
-        spacer.style.height = (lines.length * JV_LINE_H) + 'px';
         scroller.appendChild(spacer);
         container.appendChild(scroller);
+        if (typeof o.height === 'number' && o.height > 0) { // 显式容器高：覆盖 .jv-scroller 的 CSS 上限
+            scroller.style.height = o.height + 'px';
+            scroller.style.maxHeight = o.height + 'px';
+        }
 
         var pool = [];
         var rafPending = false;
         var destroyed = false;
+        var shownTotal = -1;   // 已撑起的行数（增长式：lineCount 变化时重撑 spacer）
+        var needIndex = -1;    // 本轮可见窗内最小的缺行号（-1 = 无缺口）
+        var needCount = 0;     // 本轮可见窗内的缺行数
+        var reportedKey = '';   // 已上报的缺口签名（同一缺口不重复打扰）
+        var needTimer = null;  // 上报定时器（异步上报：消费方在回调里同步调 render 也不会递归）
 
         function ensurePool(count) {
             while (pool.length < count && pool.length < JV_POOL_MAX) {
                 var row = el('div', 'jv-line');
                 row._jvLine = -1;
+                row._jvPending = false;
+                if (lineH !== JV_LINE_H) { // 行高与 CSS 默认 20px 不同时需行内覆盖，保持行高恒定
+                    row.style.height = lineH + 'px';
+                    row.style.lineHeight = lineH + 'px';
+                }
                 spacer.appendChild(row);
                 pool.push(row);
             }
         }
 
+        // 缺口上报：缺口签名（起始行号:缺行数）变化才上报，同一缺口不重复打扰 → 消费方反复
+        // 补数据也不会自旋；缺口消解后签名清空，同一行号再次缺失仍会再报。异步上报（setTimeout）：
+        // 消费方在回调里同步调 render() 不会与本轮渲染递归。
+        function reportNeed() {
+            if (needIndex < 0) { reportedKey = ''; return; }
+            if (needTimer !== null) return;   // 已有待发上报：它会带出上报时刻的最新缺口
+            needTimer = setTimeout(function () {
+                needTimer = null;
+                if (destroyed || needIndex < 0) return;
+                var key = needIndex + ':' + needCount;
+                if (key === reportedKey) return;
+                reportedKey = key;
+                if (typeof o.onNeedMore === 'function') o.onNeedMore(needIndex);
+            }, 0);
+        }
+
         function render() {
+            var total = lineCount();
+            if (total !== shownTotal) {
+                shownTotal = total;
+                spacer.style.height = (total * lineH) + 'px';
+            }
             var vh = scroller.clientHeight;
-            if (!(vh > 0)) vh = 12 * JV_LINE_H; // 隐藏态挂载兜底：最小 12 行窗，可见后随滚动/重渲校正
-            var first = Math.floor(scroller.scrollTop / JV_LINE_H);
+            if (!(vh > 0)) vh = 12 * lineH; // 隐藏态挂载兜底：最小 12 行窗，可见后随滚动/重渲校正
+            var first = Math.floor(scroller.scrollTop / lineH);
             var start = Math.max(0, first - JV_OVERSCAN);
             var count = Math.min(
-                Math.ceil(vh / JV_LINE_H) + 2 * JV_OVERSCAN,
-                lines.length - start,
+                Math.ceil(vh / lineH) + 2 * JV_OVERSCAN,
+                total - start,
                 JV_POOL_MAX);
             if (count < 0) count = 0;
             var end = start + count;
             ensurePool(count);
+            needIndex = -1;
+            needCount = 0;
             for (var i = start; i < end; i++) {
                 var row = pool[i - start];
-                row.style.top = (i * JV_LINE_H) + 'px';
+                row.style.top = (i * lineH) + 'px';
                 row.style.display = '';
-                if (row._jvLine !== i) { // 行内容按行号 memo：滚动重叠区不重复 tokenize/建 DOM
-                    fillJsonLine(row, lines[i]);
-                    row._jvLine = i;
+                if (row._jvLine !== i || row._jvPending) { // 行内容按行号 memo：滚动重叠区不重复 tokenize/建 DOM
+                    var text = getLine(i);
+                    if (text === null || text === undefined) {
+                        // 该行尚未扫到：占位「…」（占位行不参与 memo，下轮重取 → 扫到后自动补实）
+                        if (row._jvLine !== i || !row._jvPending) {
+                            row.textContent = '';
+                            row.appendChild(document.createTextNode('…'));
+                        }
+                        row._jvLine = i;
+                        row._jvPending = true;
+                        needCount++;
+                        if (needIndex < 0) needIndex = i;
+                    } else {
+                        fillLine(row, String(text), highlight);
+                        row._jvLine = i;
+                        row._jvPending = false;
+                    }
                 }
             }
             for (var k = count; k < pool.length; k++) {
                 pool[k].style.display = 'none'; // 窗外行隐藏留池，不增删节点
             }
+            reportNeed();
         }
 
         function scheduleRender() {
@@ -3691,13 +3763,26 @@ try {
 
         function destroy() {
             destroyed = true; // 守卫在途 rAF（scroll 监听已摘除，但已排队帧仍会兑现）
+            if (needTimer !== null) { clearTimeout(needTimer); needTimer = null; }
             scroller.removeEventListener('scroll', scheduleRender);
             container.textContent = '';
         }
 
         scroller.addEventListener('scroll', scheduleRender, { passive: true });
         render();
+        if (typeof o.onReady === 'function') o.onReady(render); // 挂载完成回调：消费方拿 render 自行重绘
         return { render: render, destroy: destroy };
+    }
+
+    // JSON 查看器 = 通用虚拟滚动视图的薄封装（行数组 + JSON 逐行着色）
+    function mountJsonViewer(container, lines) {
+        if (!Array.isArray(lines) || lines.length === 0
+            || lines.length * JV_LINE_H > JV_MAX_SPACER) return null;
+        return mountVirtualText(container, {
+            lineCount: lines.length,
+            getLine: function (i) { return lines[i]; },
+            highlight: tokenizeJsonLine,
+        });
     }
 
     // JSON 简易格式化：解析成功且体量允许时缩进 pretty-print 纯文本展示
@@ -3717,6 +3802,23 @@ try {
 
     function buildBodyPre(text, allowPretty) {
         return el('pre', 'cap-pre', bodyDisplayText(text, allowPretty));
+    }
+
+    // 高亮 <pre>：按行 tokenize，键/串/数/字面量/标点着色；tokenizeJsonLine 对非 JSON
+    // 行会退化成纯文本片段（逐字符扫，遇引号/数字/字面量/标点才切段），不会抛错。
+    function buildHighlightedPre(text) {
+        var pre = el('pre', 'cap-pre');
+        var lines = String(text).split('\n');
+        for (var i = 0; i < lines.length; i++) {
+            if (i > 0) pre.appendChild(document.createTextNode('\n'));
+            var frags = tokenizeJsonLine(lines[i]);
+            if (!frags) { // 该行 tokenize 降级（未闭合字符串等）→ 整行纯文本
+                pre.appendChild(document.createTextNode(lines[i]));
+                continue;
+            }
+            appendTokenFrags(pre, frags);
+        }
+        return pre;
     }
 
     // 全文下载（>2MB 时的替代出口）：Blob URL + a[download]，不渲染进 DOM
@@ -3755,12 +3857,15 @@ try {
         var area = el('div');
         if (total <= CAP_PREVIEW) {
             // 全文直渲：安全边界不再依赖“≤64KB pretty 天然不膨胀”的旧假设，而是
-            // bodyDisplayText 内的二次上限复检（pretty 结果超 CAP_FULL_HARD 即回退原文）
-            area.appendChild(buildBodyPre(full, true));
+            // bodyDisplayText 内的二次上限复检（pretty 结果超 CAP_FULL_HARD 即回退原文）；
+            // 直渲带语法着色（键/串/数/字面量/标点分色）
+            area.appendChild(buildHighlightedPre(bodyDisplayText(full, true)));
             sec.appendChild(area);
             return sec;
         }
-        area.appendChild(buildBodyPre(full.slice(0, CAP_PREVIEW), false)); // 预览切片不 parse，原文展示
+        // 预览切片不 parse（原文展示），但同样着色：切片首行可能被截断成非法 JSON，
+        // tokenizeJsonLine 逐行降级为纯文本片段，不会抛错
+        area.appendChild(buildHighlightedPre(bodyDisplayText(full.slice(0, CAP_PREVIEW), false)));
         sec.appendChild(area);
         // JSON 判定惰性化 + memo：仅 >2MB 时需在构建期分辨"查看全文（JSON→查看器）/下载
         // （非 JSON）"才 parse；64KB–2MB 维持 Task 15 时序（点击才 parse），避免展开详情即付解析成本
@@ -4479,6 +4584,14 @@ try {
         if (ADMIN_MODE === 'log') initLogPage();
         else initCapturePage();
     }
+
+    // 测试钩子（spec §7.9/§7.17）：IIFE 内无可直调的 DOM 层函数，e2e 只能经页面交互覆盖。
+    // 仅暴露 DOM 层纯函数与只读句柄（不暴露内部状态），生产环境无害。
+    // 用合并写法：后续任务补充别的 DOM 层函数时不必改这一行。
+    window.__captureViewer = Object.assign(window.__captureViewer || {}, {
+        buildHighlightedPre: buildHighlightedPre,
+        mountVirtualText: mountVirtualText,
+    });
 })();
 </script>
 </body>
