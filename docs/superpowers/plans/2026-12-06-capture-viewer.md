@@ -1779,7 +1779,10 @@ Expected: FAIL —— `clientResponseBody` 不存在。
   requestHeaders, upstreamRequestHeaders, responseHeaders,
   requestBody, responseBody, [upstreamRequestBody], [clientResponseBody…]
   ```
-  - 归档扫描器(T10)的快路径切在 `,"requestHeaders"` 之前 → 恰好拿到元数据段(含字节数与截断标记),**不解析可能上兆的 body**。
+  - 归档扫描器(T10)的快路径切在 `,"requestBody":` 之前 → 拿到元数据段(含字节数与截断标记)+ 三个 header
+    数组(content-type 在 header 数组里),**body 完全不 parse**。
+  - **注意**:本条改动(把字节数等字段从 capture.js 的尾部追加改成写进字面量)是 T10 的快路径**真正生效**的前提——
+    字节数现在排在 record 尾部(`requestBody` 之后),切点取不到 → 快路径会退化成整行 parse。
   - `captureFile` 由 `src/capture.js` 在选定文件后回填 → 落在 JSON 末尾;归档侧按 (file, line) 定位不需要它在前缀里,无需调整。
   - 字节数在 `src/capture.js` 的 `ingest` 里也会被重算并覆盖(同值),**键的位置仍以字面量首次插入为准** → 落盘 JSON 里字节数位于元数据段 ✓。
 

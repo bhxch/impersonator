@@ -124,7 +124,10 @@
   - 同一文件**并发扫描去重**:第二个请求等待第一个的同一个 Promise,不重复扫。
 - **元数据前缀快路径**:记录是固定 key 顺序的字面量对象(impersonator.js:1021),元数据全部排在 body 之前。因此:
   - 写路径把 `requestBodyBytes` / `responseBodyBytes` / `upstreamRequestBodyBytes` 也放进**元数据段**(在 `requestHeaders` 之前),使"元数据全部位于行首"成立。
-  - 扫描时取行首到 `,"requestHeaders"` 之前的片段 + `}` → `JSON.parse` 得元数据;**解析失败则回退整行 `JSON.parse`**(路径等字段里若含该字面量会被误切,回退保证正确)。
+  - 扫描时取行首到 `,"requestBody":` 之前的片段 + `}` → `JSON.parse` 得元数据;**解析失败、或取不到所需字段 → 回退整行 `JSON.parse`**(快路径是优化不是前提:字段取不到就走全量 parse,不得静默给出缺字段的记录)。
+    - **切点为什么在 `,"requestBody":` 而不是 `,"requestHeaders"`**(2026-12-08 实施时修正):`requestContentType` /
+      `responseContentType` 来自 **header 数组**,而 header 数组排在 `requestHeaders` **之后** → 按原切点走快路径
+      会拿不到这两个字段。后移到 body 字段组起点,多 parse 三个 header 数组(量级 KB),body 仍完全不 parse。
   - 收益:1MB 的 body 行只解析几百字节而不是整行,扫描耗时从"解压+全量 parse"降到接近"解压"量级。
 - **容错**:
   - 单行 JSON 解析失败 → 该行跳过并计入 `badLines`,不中断整文件扫描。
@@ -138,7 +141,7 @@
     - Node 与 Bun 的差异(报错 vs 静默)必须归一:两者都映射到 `unreadable`。
 - 每行抽取**轻量元数据**:`line, t, id, method, path, endpoint, backend, modelRequested, modelFinal, status, protocolConverted, stream, durationMs, requestBodyBytes, responseBodyBytes, upstreamRequestBodyBytes, clientResponseBodyBytes, requestBodyTruncated, responseBodyTruncated, requestContentType, responseContentType, clientResponseContentType`。
   - 索引同时维护 `id → line` 映射(供 §7.1 的 (file, id) 定位);`id` 在文件内唯一。
-  - `requestContentType` / `responseContentType`:从 `requestHeaders` / `responseHeaders` 扁平数组里找 `content-type`(大小写不敏感)——前端据此判断是否 SSE。这两个字段在快路径下**取不到**(位于 cut 点之后)→ 快路径缺失时以整行 parse 补齐,或退而用 `responseBodyTruncated` 等已有字段;实现取其一即可,不影响功能。
+  - `requestContentType` / `responseContentType`:从 `requestHeaders` / `responseHeaders` 扁平数组里找 `content-type`(大小写不敏感)——前端据此判断是否 SSE。切点后移到 body 字段组起点后,这两个字段**在快路径内可取到**(header 数组被 parse,body 不被 parse)。
 - **索引缓存**:键 = `name|size|mtimeMs`(文件变了自动失效),进程内 LRU,最多 8 个文件索引;单文件索引条目上限 50 万条(超出只索引前 50 万并标 `truncated`)。
   - 内存量级:每条约 100–150B → 10 万条约 10–15MB,8 个文件上限约 100MB 量级。索引条目用**紧凑数组**(平行数组或定长字段对象)而非每条一个大对象。
 - **环形缓冲**:每个已扫描文件保留最近 **64 条原始行文本**(总字节上限 16MB,超出按 FIFO 丢),用于详情秒回。缓冲内容是**解压后的明文**,但只在进程内存里,不落盘(符合反目标)。
