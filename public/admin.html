@@ -3700,6 +3700,9 @@ try {
         // 缺口上报：缺口签名（起始行号:缺行数）变化才上报，同一缺口不重复打扰 → 消费方反复
         // 补数据也不会自旋；缺口消解后签名清空，同一行号再次缺失仍会再报。异步上报（setTimeout）：
         // 消费方在回调里同步调 render() 不会与本轮渲染递归。
+        // 回调签名 onNeedMore(needIndex, needCount)：needIndex = 缺口起始行号，needCount =
+        // 本轮可见窗内缺失行数（消费方据此决定扫描批次大小；只给起始行号会让消费方无从
+        // 判断该扫多少行，只能盲扫或逐行试探）。缺行不连续时只报起始行 + 总缺行数。
         function reportNeed() {
             if (needIndex < 0) { reportedKey = ''; return; }
             if (needTimer !== null) return;   // 已有待发上报：它会带出上报时刻的最新缺口
@@ -3709,7 +3712,7 @@ try {
                 var key = needIndex + ':' + needCount;
                 if (key === reportedKey) return;
                 reportedKey = key;
-                if (typeof o.onNeedMore === 'function') o.onNeedMore(needIndex);
+                if (typeof o.onNeedMore === 'function') o.onNeedMore(needIndex, needCount);
             }, 0);
         }
 

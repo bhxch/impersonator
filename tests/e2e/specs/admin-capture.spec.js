@@ -309,8 +309,8 @@ test('body 超 64KB 落 ② 档:预览切片纯文本无着色 span + 逐字节�
 });
 
 // 通用虚拟滚动视图(mountVirtualText)的惰性取行契约:getLine 返回 null = 该行尚未扫到
-// → 渲染占位「…」并回调 onNeedMore;消费方补齐数据后调 render() 即补实。走页面测试钩子
-// (window.__captureViewer,spec §7.9)直调 DOM 层函数,不依赖抓包链路。
+// → 渲染占位「…」并回调 onNeedMore(起始行号, 缺行数);消费方补齐数据后调 render() 即补实。
+// 走页面测试钩子(window.__captureViewer,spec §7.9)直调 DOM 层函数,不依赖抓包链路。
 test('通用虚拟滚动视图:惰性取行占位 + onNeedMore 回调 + 补齐后重绘', async ({ page }) => {
     await page.goto('/_admin/capture');
     const out = await page.evaluate(async () => {
@@ -322,7 +322,7 @@ test('通用虚拟滚动视图:惰性取行占位 + onNeedMore 回调 + 补齐�
         const view = window.__captureViewer.mountVirtualText(host, {
             lineCount: lines.length,
             getLine: (i) => lines[i],       // 未扫到的行以 null 表示
-            onNeedMore: (index) => need.push(index),
+            onNeedMore: (index, count) => need.push([index, count]),
             onReady: (render) => { readyArg = typeof render; },
         });
         await new Promise((r) => setTimeout(r, 50));   // 等上报定时器
@@ -346,9 +346,10 @@ test('通用虚拟滚动视图:惰性取行占位 + onNeedMore 回调 + 补齐�
     // 未扫到的行渲染占位「…」
     expect(out.before.texts[1], '未扫到的行应渲染占位').toBe('…');
     expect(out.before.texts[0], '已扫到的行应渲染正文').toBe('{"a":1}');
-    // 缺口上报 onNeedMore
+    // 缺口上报 onNeedMore:带起始行号 + 缺行数(消费方据此决定扫描批次大小)
     expect(out.before.need.length, '应上报一次缺口').toBeGreaterThan(0);
-    expect(out.before.need[0], '上报的行号应为缺口起始行').toBe(1);
+    expect(out.before.need[0][0], '上报的行号应为缺口起始行').toBe(1);
+    expect(out.before.need[0][1], '上报应带缺行数').toBeGreaterThanOrEqual(1);
     // 补齐后重绘 → 占位被正文替换
     expect(out.after[1], '补齐后重绘应替换占位').toBe('{"c":3}');
     // destroy 清空容器
