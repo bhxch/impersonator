@@ -1537,7 +1537,8 @@ what: searchArchive 全量异步分片扫描，按 side 限定字段，大小写
 - Consumes: Task 10–12 的 `src/capture-archive.js` 导出、Task 2 的 `captureFile` 字段
 - Produces: 新增路由（均在 `/_admin/api/capture/` 前缀下）
   - `GET /files`（登录会话）→ `{ available, dir, files: [{name, bytes, mtimeMs, day, seq, active}] }`
-  - `GET /archive?file=&offset=&limit=&status=&from=&to=&trunc=`（登录会话）→ `{ file, total, totalAll, offset, entries, scanMs, state, badLines, truncated }`
+  - `GET /archive?file=&offset=&limit=&status=&from=&to=&trunc=`（登录会话）→ `{ file, total, totalAll, offset, entries, scanMs, state, badLines, truncated, error }`
+    - `total` = **过滤后**的条数；`totalAll` = **索引到的**条数（= 归档模块的 `indexed`，**不是**扫描总行数——那个叫 `total` 且含坏行，别混）
   - `GET /archive/record?file=&line=[&download=1]`（sudo）→ 完整记录 JSON;`download=1` → `Content-Disposition: attachment` + `Content-Type: application/json`
   - `GET /archive/search?file=&q=&side=&limit=`（sudo）→ `{ hits, total, truncated }`
   - `GET /body?id=[&file=][&side=]`（sudo）→ `text/plain; charset=utf-8` + 响应头 `X-Capture-Truncated` / `X-Capture-Bytes` / `X-Capture-Side`
@@ -1580,7 +1581,7 @@ Expected: FAIL —— 路由未实现(404)。
   ```
 - `/files`:`cfg.capture.dir` 未配置 → `{ available: false, dir: '', files: [] }`;否则用 `archive.listCaptureFiles(archive.resolveCaptureDirPath(cfg.capture.dir), { isActiveFile })`。
   - `isActiveFile`:用 `capture.makeName(state.files.day, state.files.seq)` 反推当前活动文件名（`state.files` 无 name 字段）。
-- `/archive`:`file` 不匹配白名单 → 404;否则 `await archive.openArchive(...)` 拿 entries,再按 `status`/`from`/`to`/`trunc` **在内存里过滤**,返回 `total`(过滤后)与 `totalAll`(原始),`offset`/`limit` 切片(`limit` 默认 200、上限 1000)。
+- `/archive`:`file` 不匹配白名单 → 404;否则 `await archive.openArchive(...)` 拿 entries,再按 `status`/`from`/`to`/`trunc` **在内存里过滤**,返回 `total`(过滤后)与 `totalAll`(= 归档模块的 `indexed`,即实际入库条数),`offset`/`limit` 切片(`limit` 默认 200、上限 1000)。
 
 - [ ] **Step 4: 实现 `/archive/record`、`/archive/search`、`/body`**
 
