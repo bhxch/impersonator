@@ -181,6 +181,53 @@ test('抓包详情 body 内联高亮(键/值着色生效)', async ({ page }) => 
     await expect(page.locator('#capture-status')).toContainText('已停止', { timeout: 10_000 });
 });
 
+// body 渲染行数护栏(spec §7.5):字节 ≤64KB 但 pretty 后行数超 CAP_INLINE_LINES(2000) 的 body
+// 不走 ① 档内联直渲(逐行建 span → 万级节点),落 ② 档:原文预览 + 「查看全文」→ 虚拟滚动查看器。
+// 断言:① 档确实消失(预览文本 = 发出的原始 body 逐字节,pretty 版会含换行缩进 → 不等),
+// 且预览文本未被截断/篡改,「查看全文」能进虚拟滚动查看器(退路本身可解卡)。
+test('body 行数超限落 ② 档:预览原文逐字节一致 + 查看全文进虚拟滚动', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    // 开抓包窗口(详情属 sudo 门禁,记录也只在窗口开启期采集)
+    await page.locator('#btn-capture').click();
+    await page.locator('#capture-minutes').fill('2');
+    await page.locator('#capture-start').click();
+    await expect(page.locator('#capture-status')).toContainText('运行中', { timeout: 10_000 });
+    await page.keyboard.press('Escape');
+    // 观测页常驻:其 2s 轮询维持服务端内存缓冲的惰性窗口
+    await page.goto('/_admin/capture');
+    await expect(page.locator('#cap-status')).toContainText('运行中', { timeout: 10_000 });
+    // 紧凑数组:原始 ~14KB(≤64KB),但 pretty 后 3000+ 行(>2000)→ 必须落 ② 档
+    const raw = '{"model":"claude-guard","items":['
+        + Array.from({ length: 3000 }, (_, i) => i).join(',') + ']}';
+    expect(raw.length, '原始 body 应 ≤64KB(本用例只测行数维度)').toBeLessThan(64 * 1024);
+    await api.post(`${PROXY}/mock/v1/chat`, {
+        headers: { authorization: 'Bearer inbound-e2e-token', 'content-type': 'application/json' },
+        data: raw,
+    });
+    // 用唯一模型名定位本用例的记录(前序用例的卡片同在列表里,不能取 first)
+    const card = page.locator('#cap-list .cap-item').filter({ hasText: 'claude-guard' }).first();
+    await expect(card).toBeVisible({ timeout: 15_000 });
+    await card.locator('.cap-expand').click();
+    // 请求体段(标题含「请求体 requestBody」;上游段是「上游请求体 upstreamRequestBody…」)
+    const reqSec = card.locator('.cap-sec').filter({ hasText: '请求体 requestBody' });
+    await expect(reqSec.locator('.cap-pre')).toBeVisible({ timeout: 10_000 });
+    // ① 档已消失 + 内容零篡改:预览文本与发出的原始 body 逐字节相同
+    expect(await reqSec.locator('.cap-pre').textContent()).toBe(raw);
+    // ② 档出口:「查看全文」→ 虚拟滚动查看器(行数再多也只渲染窗口内的行)
+    const fullBtn = reqSec.locator('button', { hasText: '查看全文' });
+    await expect(fullBtn).toBeVisible({ timeout: 10_000 });
+    await fullBtn.click();
+    await expect(reqSec.locator('.jv-scroller')).toBeVisible({ timeout: 15_000 });
+    const rowCount = await reqSec.locator('.jv-line').count();
+    expect(rowCount).toBeGreaterThan(5);
+    expect(rowCount).toBeLessThan(300);
+    // 收尾:停表恢复关闭态(不向后续 spec 泄漏运行态)
+    await page.goto('/_admin');
+    await page.locator('#btn-capture').click();
+    await page.locator('#capture-stop').click();
+    await expect(page.locator('#capture-status')).toContainText('已停止', { timeout: 10_000 });
+});
+
 // 通用虚拟滚动视图(mountVirtualText)的惰性取行契约:getLine 返回 null = 该行尚未扫到
 // → 渲染占位「…」并回调 onNeedMore;消费方补齐数据后调 render() 即补实。走页面测试钩子
 // (window.__captureViewer,spec §7.9)直调 DOM 层函数,不依赖抓包链路。

@@ -3316,6 +3316,9 @@ try {
     var CAP_FULL_HARD = 2 * 1024 * 1024;    // 全文渲染硬上限：超出提示下载，不进主线程
     var CAP_JSON_PRETTY_MAX = 10 * 1024 * 1024; // JSON.parse 主线程保护（先于渲染硬上限生效）
     var CAP_DETAIL_CAP = 20;                // 详情缓存上限（LRU，越界丢最旧）
+    // 渲染行数护栏（spec §7.5）：行数比字节数更能预测 DOM 量——64KB 紧凑 JSON pretty 后
+    // 可达数万行，逐行建 span 即十万级节点（实测 48K 行 → 112K 节点），必须按行数封顶
+    var CAP_INLINE_LINES = 2000;            // ① 内联直渲的渲染后行数上限：超限落 ② 档（预览+查看全文）
 
     var capEntries = [];     // 元数据缓存（seq 升序）
     var capSince = null;     // 增量游标；null=尚未拉过（首发 since=0）
@@ -3804,6 +3807,16 @@ try {
         return el('pre', 'cap-pre', bodyDisplayText(text, allowPretty));
     }
 
+    // 文本行数（不分配 split 数组：2MB pretty 文本 split 会造两万多个字符串）
+    function countLines(text) {
+        var s = String(text);
+        var n = 1;
+        for (var i = 0; i < s.length; i++) {
+            if (s.charCodeAt(i) === 10) n++;
+        }
+        return n;
+    }
+
     // 高亮 <pre>：按行 tokenize，键/串/数/字面量/标点着色；tokenizeJsonLine 对非 JSON
     // 行会退化成纯文本片段（逐字符扫，遇引号/数字/字面量/标点才切段），不会抛错。
     function buildHighlightedPre(text) {
@@ -3856,12 +3869,19 @@ try {
         }
         var area = el('div');
         if (total <= CAP_PREVIEW) {
-            // 全文直渲：安全边界不再依赖“≤64KB pretty 天然不膨胀”的旧假设，而是
-            // bodyDisplayText 内的二次上限复检（pretty 结果超 CAP_FULL_HARD 即回退原文）；
-            // 直渲带语法着色（键/串/数/字面量/标点分色）
-            area.appendChild(buildHighlightedPre(bodyDisplayText(full, true)));
-            sec.appendChild(area);
-            return sec;
+            // ① 内联直渲：字节 ≤ CAP_PREVIEW **且** 渲染后行数 ≤ CAP_INLINE_LINES。
+            // 行数护栏是硬门槛（spec §7.5）：紧凑 JSON body 16KB 起 pretty 就超 2000 行，
+            // 逐行建 span 到万级节点、展开秒级；字节门槛单独不够。
+            // 安全边界不再依赖“≤64KB pretty 天然不膨胀”的旧假设，而是 bodyDisplayText 内的
+            // 二次上限复检（pretty 结果超 CAP_FULL_HARD 即回退原文）。
+            var inlineText = bodyDisplayText(full, true);
+            if (countLines(inlineText) <= CAP_INLINE_LINES) {
+                // 直渲带语法着色（键/串/数/字面量/标点分色）
+                area.appendChild(buildHighlightedPre(inlineText));
+                sec.appendChild(area);
+                return sec;
+            }
+            // 行数超限 → 落 ② 档（预览 + 查看全文 → 虚拟滚动查看器），不 return
         }
         // 预览切片不 parse（原文展示），但同样着色：切片首行可能被截断成非法 JSON，
         // tokenizeJsonLine 逐行降级为纯文本片段，不会抛错
