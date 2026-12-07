@@ -23,7 +23,7 @@ fs.writeFileSync(endpointsFile, JSON.stringify([
     { path: '/mock/v1', protocol: 'openai', default_backend: 'mock',
       mappings: [{ pattern: '^claude-', target_backend: 'mock', target_model: 'mock-model' }] },
     { path: '/mock/peak', protocol: 'openai', default_backend: 'mock',
-      peak: { tz: 'UTC', windows: [{ start: '00:00', end: '12:00' }, { start: '12:00', end: '00:00' }] } },
+      peak: { tz: 'UTC', spillMin: 0, windows: [{ start: '00:00', end: '12:00' }, { start: '12:00', end: '00:00' }] } },
 ], null, 2));
 
 const envFile = path.join(tmp, 'imp.env');

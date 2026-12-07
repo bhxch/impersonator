@@ -256,7 +256,7 @@ describe('mergeEnvFirstWins', () => {
 });
 
 // ---------- peak 配置(三层解析 + BACKEND_PEAKS 保留键/文件覆盖) ----------
-const PEAK = { tz: 'UTC', windows: [{ start: '09:00', end: '10:00' }] };
+const PEAK = { tz: 'UTC', spillMin: 0, windows: [{ start: '09:00', end: '10:00' }] }; // spillMin:0 保持窗口原值断言(溢出行为另测)
 const bk = (peak) => JSON.stringify({ a: { target: 'https://x', ...(peak ? { peak } : {}) } });
 
 describe('peak 配置', () => {
@@ -273,7 +273,7 @@ describe('peak 配置', () => {
         assert.deepEqual(cfg.peakOverriddenEnv, {});
     });
     it('文件模式：BACKEND_PEAKS 覆盖 env peak 并记入 peakOverriddenEnv；引用缺失抛错', () => {
-        const PEAK2 = { tz: 'UTC', windows: [{ start: '11:00', end: '12:00' }] };
+        const PEAK2 = { tz: 'UTC', spillMin: 0, windows: [{ start: '11:00', end: '12:00' }] };
         const cfg = config.buildConfig({ BACKENDS: bk(PEAK), BACKEND_PEAKS: JSON.stringify({ a: PEAK2 }), ENDPOINTS: '[]' });
         assert.equal(cfg.backends.a._peak.windows[0].startMin, 660);
         assert.equal(cfg.backends.a.peak.windows[0].start, '11:00');

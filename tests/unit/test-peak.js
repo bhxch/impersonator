@@ -8,7 +8,7 @@ const peak = require('../../src/peak');
 const hm = m => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
 
 describe('validatePeakConfig/parsePeakConfig', () => {
-    const P = { tz: 'UTC', windows: [{ start: '09:00', end: '10:00' }] };
+    const P = { tz: 'UTC', spillMin: 0, windows: [{ start: '09:00', end: '10:00' }] };
     it('合法 peak 解析为分钟数并保留原始窗口', () => {
         const r = peak.parsePeakConfig(P, 'x');
         assert.deepEqual(r.windows, [{ startMin: 540, endMin: 600 }]);
@@ -32,12 +32,52 @@ describe('validatePeakConfig/parsePeakConfig', () => {
         assert.doesNotThrow(() => peak.parsePeakConfig({ tz: 'utc', windows: [{ start: '09:00', end: '10:00' }] }, 'x'));
     });
     it('窗口重叠拒绝（含跨午夜归一化）；相邻不拒', () => {
-        const ov = { windows: [{ start: '08:00', end: '10:00' }, { start: '09:00', end: '12:00' }] };
+        const ov = { spillMin: 0, windows: [{ start: '08:00', end: '10:00' }, { start: '09:00', end: '12:00' }] };
         assert.throws(() => peak.parsePeakConfig(ov, 'x'), /重叠/);
-        const ovWrap = { windows: [{ start: '22:00', end: '02:00' }, { start: '01:00', end: '03:00' }] };
+        const ovWrap = { spillMin: 0, windows: [{ start: '22:00', end: '02:00' }, { start: '01:00', end: '03:00' }] };
         assert.throws(() => peak.parsePeakConfig(ovWrap, 'x'), /重叠/);
-        const adj = { windows: [{ start: '08:00', end: '09:00' }, { start: '09:00', end: '10:00' }] };
+        const adj = { spillMin: 0, windows: [{ start: '08:00', end: '09:00' }, { start: '09:00', end: '10:00' }] };
         assert.doesNotThrow(() => peak.parsePeakConfig(adj, 'x'));
+    });
+    it('spillMin:缺省 1 物化延伸;显式 0 关闭;非法值拒绝', () => {
+        // 缺省 1:09:00–10:00 → 08:59–10:01(实际拦截窗口)
+        const d = peak.parsePeakConfig({ tz: 'UTC', windows: [{ start: '09:00', end: '10:00' }] }, 'x');
+        assert.deepEqual(d.windows, [{ startMin: 539, endMin: 601 }]);
+        assert.equal(d.spill, 1);
+        assert.deepEqual(d.windowsRaw, [{ start: '09:00', end: '10:00' }], 'windowsRaw 保留原值');
+        // 显式 0:原样
+        const z = peak.parsePeakConfig({ tz: 'UTC', spillMin: 0, windows: [{ start: '09:00', end: '10:00' }] }, 'x');
+        assert.deepEqual(z.windows, [{ startMin: 540, endMin: 600 }]);
+        // 非法:非整数/负/超上限/字符串
+        for (const bad of [-1, 1.5, '2', 31]) {
+            assert.throws(
+                () => peak.parsePeakConfig({ tz: 'UTC', spillMin: bad, windows: [{ start: '09:00', end: '10:00' }] }, 'x'),
+                /spillMin/,
+                `spillMin=${JSON.stringify(bad)} 应拒绝`,
+            );
+        }
+    });
+    it('spillMin 延伸物化:跨午夜归一;延伸后间隔 < 2×spill 的窗口重叠拒绝', () => {
+        // 23:50–23:59 +20 → 起点 23:30(1410)、终点次日 00:19(19):跨午夜窗表达
+        const w = peak.parsePeakConfig({ tz: 'UTC', spillMin: 20, windows: [{ start: '23:50', end: '23:59' }] }, 'x');
+        assert.deepEqual(w.windows, [{ startMin: 1410, endMin: 19 }]);
+        // 延伸后间隔 1 分钟的双窗交叠 → 拒;间隔 ≥ 2×spill → 不拒
+        assert.throws(() => peak.parsePeakConfig({
+            tz: 'UTC', spillMin: 1,
+            windows: [{ start: '09:00', end: '10:00' }, { start: '10:01', end: '11:00' }],
+        }, 'x'), /重叠/);
+        assert.doesNotThrow(() => peak.parsePeakConfig({
+            tz: 'UTC', spillMin: 1,
+            windows: [{ start: '09:00', end: '10:00' }, { start: '10:02', end: '11:00' }],
+        }, 'x'));
+    });
+    it('spillMin 判定边界:官方窗+1 → 00:59 拦 / 00:58 放 / 04:00 拦 / 04:01 放', () => {
+        const ds = peak.parsePeakConfig({ tz: 'UTC', spillMin: 1, windows: [{ start: '01:00', end: '04:00' }] }, 'x');
+        const MON = Date.UTC(2026, 5, 15); // 周一
+        assert.ok(peak.activeWindow(ds, MON + 59 * 60000), '00:59(延伸后起点)应拦');
+        assert.equal(peak.activeWindow(ds, MON + 58 * 60000), null, '00:58 应放');
+        assert.ok(peak.activeWindow(ds, MON + 240 * 60000), '04:00(延伸后含头不含尾终点为 04:01)应拦');
+        assert.equal(peak.activeWindow(ds, MON + 241 * 60000), null, '04:01 应放');
     });
     it('S1: 窗口对象未知键拒绝（白名单仅 start/end）', () => {
         assert.throws(
@@ -253,11 +293,11 @@ describe('周几(days)窗口', () => {
     const SUN = Date.UTC(2026, 5, 14, 12, 0);  // 2026-06-14 周日
 
     it('days 校验:缺省=每天;合法值归一排序去重;空数组/越界/非整数/非数组拒绝', () => {
-        const r = peak.parsePeakConfig({ tz: 'UTC', windows: [{ start: '09:00', end: '10:00', days: [5, 1, 5] }] }, 'x');
+        const r = peak.parsePeakConfig({ tz: 'UTC', spillMin: 0, windows: [{ start: '09:00', end: '10:00', days: [5, 1, 5] }] }, 'x');
         assert.deepEqual(r.windows, [{ startMin: 540, endMin: 600, days: [1, 5] }]);
         assert.deepEqual(r.windowsRaw, [{ start: '09:00', end: '10:00', days: [1, 5] }]);
         assert.deepEqual(
-            peak.parsePeakConfig({ tz: 'UTC', windows: [{ start: '09:00', end: '10:00' }] }, 'x').windows,
+            peak.parsePeakConfig({ tz: 'UTC', spillMin: 0, windows: [{ start: '09:00', end: '10:00' }] }, 'x').windows,
             [{ startMin: 540, endMin: 600 }], // 缺 days 不带键(回显/深比较稳定)
         );
         for (const bad of [[], [0], [8], ['1'], [1.5], '135', 5]) { // null 与缺省同义(=每天),不拒
@@ -339,6 +379,7 @@ describe('节假日过滤(holiday:"cn")', () => {
     it('once 跳过休息日窗次:Mon+Sat 双日窗,周六休息日被跳过 → 落到周一窗结束', () => {
         const p = peak.parsePeakConfig({
             tz: 'UTC',
+            spillMin: 0, // 全天双窗,任何溢出都会延伸重叠,显式关闭
             windows: [{ start: '00:00', end: '12:00', days: [1, 6] }, { start: '12:00', end: '00:00', days: [1, 6] }],
             holiday: 'cn',
         }, 'x');

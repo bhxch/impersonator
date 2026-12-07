@@ -116,6 +116,8 @@ test('端点编辑器给 /mock/v1 加 peak → 保存 → 面板出现新绑定(
     // (radio 组名按控件实例自增唯一,用前缀匹配)
     await page.locator('#edit-form input[name^="peak-mode"][value="weekdays"]').check();
     await page.locator('#edit-form select[aria-label="peak 时区 tz"]').selectOption('');
+    // 溢出显式 0(编辑器缺省 1 会把窗口前后各延伸 1 分钟,摘要断言按原窗)
+    await page.locator('#edit-form input[aria-label="peak 窗口溢出分钟"]').fill('0');
     await page.locator('#edit-form input[aria-label="窗口开始"]').fill(start);
     await page.locator('#edit-form input[aria-label="窗口结束"]').fill(end);
     await page.locator('#edit-form button[type=submit]').click();

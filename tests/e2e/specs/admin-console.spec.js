@@ -297,8 +297,10 @@ test('高峰编辑器:按周几模式(工作日窗)保存→面板摘要与徽�
     await card.locator('.ep-actions button', { hasText: '编辑' }).click();
     await expect(page.locator('#edit-overlay')).toBeVisible();
 
-    // 按周几模式:窗口 09:00–10:00,仅周一~周五(去掉周六/周日两枚 chips)
+    // 按周几模式:窗口 09:00–10:00,仅周一~周五(去掉周六/周日两枚 chips);溢出显式 0
+    // (编辑器缺省 1 会延伸窗口,摘要断言按原窗)
     await page.locator('#edit-form input[name^="peak-mode"][value="weekdays"]').check();
+    await page.locator('#edit-form input[aria-label="peak 窗口溢出分钟"]').fill('0');
     await page.locator('#edit-form input[aria-label="窗口开始"]').fill('09:00');
     await page.locator('#edit-form input[aria-label="窗口结束"]').fill('10:00');
     await page.locator('#edit-form .peak-day', { hasText: '六' }).locator('input').uncheck();
@@ -334,9 +336,11 @@ test.describe('高峰编辑器非节假日与 DeepSeek 往返(浏览器 UTC)', (
     await card.locator('.ep-actions button', { hasText: '编辑' }).click();
     await expect(page.locator('#edit-overlay')).toBeVisible();
 
-    // 非节假日模式:窗口 09:00–18:00(无 chips——窗口每天生效、休息日整日放行),holiday:'cn'
+    // 非节假日模式:窗口 09:00–18:00(无 chips——窗口每天生效、休息日整日放行),holiday:'cn';
+    // 溢出显式 0(编辑器缺省 1 会延伸窗口,摘要断言按原窗)
     await page.locator('#edit-form input[name^="peak-mode"][value="workday"]').check();
     await expect(page.locator('#edit-form .peak-days').first()).toBeHidden(); // chips 仅按周几挡显示
+    await page.locator('#edit-form input[aria-label="peak 窗口溢出分钟"]').fill('0');
     await page.locator('#edit-form input[aria-label="窗口开始"]').fill('09:00');
     await page.locator('#edit-form input[aria-label="窗口结束"]').fill('18:00');
     await page.locator('#edit-form button[type=submit]').click();

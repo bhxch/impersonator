@@ -40,6 +40,7 @@ test('peak 编辑器新配置 tz 下拉默认选浏览器时区,DeepSeek 说明�
     const tzSelect = page.locator('#edit-form select[aria-label="peak 时区 tz"]');
     await expect(tzSelect).toHaveValue('Asia/Calcutta');                 // 默认 = 浏览器时区
     await expect(tzSelect.locator('option:checked')).toHaveText(/Asia\/Calcutta（浏览器）/);
+    await expect(page.locator('#edit-form input[aria-label="peak 窗口溢出分钟"]')).toHaveValue('1'); // 溢出缺省 1
 
     // 切「每周固定时段」后默认值保持(所见即所得:time 输入填的就是浏览器墙钟)
     await page.locator('#edit-form input[name^="peak-mode"][value="weekdays"]').check();
@@ -53,4 +54,28 @@ test('peak 编辑器新配置 tz 下拉默认选浏览器时区,DeepSeek 说明�
     // 只读检查:取消关闭,不落盘
     await page.locator('#edit-form button', { hasText: '取消' }).click();
     await expect(overlay).not.toBeVisible();
+});
+
+test('DeepSeek 挡溢出:应用后后端卡片摘要显示延伸窗(换算+含溢出尾注)', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    await page.locator('#backends-tbody tr', { hasText: 'mock' })
+        .locator('button[title^="编辑后端高峰时段"]').click();
+    const overlay = page.locator('#edit-overlay');
+    await expect(overlay).toBeVisible();
+    // DeepSeek 挡:溢出输入可见且默认 1(编辑区收起但溢出仍可调)
+    await page.locator('#edit-form input[name^="peak-mode"][value="deepseek"]').check();
+    await expect(page.locator('#edit-form input[aria-label="peak 窗口溢出分钟"]')).toHaveValue('1');
+    await page.locator('#edit-form button[type=submit]').click(); // 应用(仅 working)
+    await expect(overlay).not.toBeVisible();
+
+    // 后端卡片摘要:官方窗+1 延伸后换算到 IST(UTC 00:59–04:01/05:59–10:01 → IST 06:29–09:31/11:29–15:31),
+    // 尾注含溢出;title 为配置原值(官方窗)
+    const summary = page.locator('#backends-tbody tr', { hasText: 'mock' }).locator('.peak-summary');
+    await expect(summary).toContainText('06:29–09:31（周一至周五）, 11:29–15:31（周一至周五）');
+    await expect(summary).toContainText('含溢出 1 分钟');
+    await expect(summary).toHaveAttribute('title', /01:00–04:00（周一至周五）, 06:00–10:00（周一至周五） UTC/);
+
+    await page.locator('#ep-discard').click();
+    await page.locator('#confirm-ok').click(); // 放弃更改复位,不落盘
+    await expect(page.locator('#confirm-modal')).not.toBeVisible();
 });
