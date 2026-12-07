@@ -226,7 +226,25 @@ input[type="checkbox"], input[type="radio"] {
 }
 .ep-head { display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; justify-content: space-between; }
 .ep-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+/* 拖拽排序手柄（端点卡头部 / 映射行首列）：⠿ 视觉提示 + grab 光标；touch-action:none
+   让触屏按下即由 JS 接管（长按激活拖拽），不会被浏览器滚动/选择打断 */
+.drag-handle {
+    cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none;
+    color: var(--muted-fg, #888); font-size: 16px; letter-spacing: -1px;
+    padding: 2px 6px; border-radius: 4px; flex: none;
+}
+.drag-handle:hover { background: var(--accent-bg, rgba(0,0,0,.05)); }
+.drag-handle:active { cursor: grabbing; }
+.ep-head-left { display: flex; align-items: center; gap: 4px; min-width: 0; }
+/* 折叠钮：纯字形 chevron，aria-expanded 由 JS 维护 */
+.ep-fold { cursor: pointer; background: none; border: none; padding: 2px 4px; color: var(--muted-fg, #888); font-size: 13px; flex: none; }
+/* 拖拽中的元素与全局抑制（文本选择在拖动路径上会造成误选/闪烁） */
+.endpoint-card.dragging, .mappings-table tr.dragging { opacity: .45; outline: 2px dashed var(--accent-fg, #06c); }
+body.drag-active { user-select: none; -webkit-user-select: none; }
+/* 筛选激活时禁用拖拽：隐藏卡片使 DOM 序 ≠ 数据序，重排语义不清 */
+.drag-handle.drag-disabled { pointer-events: none; opacity: .35; cursor: default; }
 .cell-check { width: 30px; text-align: center; }
+.cell-drag { width: 34px; text-align: center; padding: 0; }
 .cell-ops { white-space: nowrap; }
 .cell-ops .btn-sm { margin-left: 4px; }
 /* 映射表 pattern/target_model 列换行：长正则/长模型名不断行会撑爆横向滚动（全局 th,td nowrap 不动） */
@@ -455,6 +473,8 @@ try {
             <button type="button" id="ep-select-matches" class="btn-sm hidden">全选匹配项</button>
             <span id="ep-filter-count" class="ctrl-note"></span>
             <span class="flex-spacer"></span>
+            <!-- 重载:仅重读 ENDPOINTS_FILE 并热重载(env 层不动)——外部/agent 修改配置 JSON 后免 SIGHUP -->
+            <button type="button" id="ep-reload" class="btn-sm" title="重读 ENDPOINTS_FILE 并热重载（env 配置不动；外部/agent 修改配置 JSON 后可用）">重载配置</button>
             <span id="dirty-badge" class="badge badge-warn hidden">有未保存更改</span>
             <button type="button" id="ep-save" class="hidden">保存</button>
             <button type="button" id="ep-discard" class="btn-sm btn-danger hidden">放弃更改</button>
@@ -857,9 +877,17 @@ try {
 
     function renderEndpointsRead(list) {
         endpointsList.textContent = '';
+        var ft = filterLower();
         list.forEach(function (ep) {
             var card = el('div', 'card endpoint-card');
-            card.appendChild(el('h3', 'endpoint-path mono', ep.path));
+            var head = el('div', 'ep-head');
+            var headLeft = el('div', 'ep-head-left');
+            var body = el('div', 'ep-body');
+            headLeft.appendChild(foldBtnFor(ep.path, body, !!ft));
+            headLeft.appendChild(el('h3', 'endpoint-path mono', ep.path));
+            head.appendChild(headLeft);
+            card.appendChild(head);
+            card.appendChild(body);
 
             var badges = el('div', 'badge-row');
             badges.appendChild(badge('protocol: ' + (ep.protocol || 'passthrough'), 'badge-accent'));
@@ -867,14 +895,14 @@ try {
             if (ep.stripPathPrefix) badges.appendChild(badge('剥离前缀'));
             if (!isNull(ep.default_backend)) badges.appendChild(badge('default_backend: ' + ep.default_backend));
             if (!isNull(ep.maxRetryAfter)) badges.appendChild(badge('maxRetryAfter: ' + ep.maxRetryAfter));
-            card.appendChild(badges);
+            body.appendChild(badges);
 
             var inbound = el('div', 'inbound-row');
             inbound.appendChild(inboundItem('inboundBearer', ep.inboundBearer));
             inbound.appendChild(inboundItem('inboundApiKey', ep.inboundApiKey));
-            card.appendChild(inbound);
+            body.appendChild(inbound);
 
-            card.appendChild(buildMappings(ep.mappings));
+            body.appendChild(buildMappings(ep.mappings));
             endpointsList.appendChild(card);
         });
     }
@@ -937,9 +965,18 @@ try {
             shownCards++;
             shownRows += rows.filter(function (m) { return rowMatches(m, ft); }).length; // 行高亮/计数仍按行级命中
             var card = el('div', 'card endpoint-card');
+            card.setAttribute('data-ep-idx', i); // 拖拽提交按 DOM 序映射回 working 索引
 
             var head = el('div', 'ep-head');
-            head.appendChild(el('h3', 'endpoint-path mono', ep.path));
+            var headLeft = el('div', 'ep-head-left');
+            var body = el('div', 'ep-body');
+            headLeft.appendChild(foldBtnFor(ep.path, body, !!ft));
+            var dragHandle = el('span', 'drag-handle' + (ft ? ' drag-disabled' : ''), '⠿');
+            dragHandle.title = ft ? '筛选激活时不可拖拽排序' : '拖拽排序（顺序敏感，首中生效；触屏长按后拖动）';
+            dragHandle.setAttribute('aria-label', '拖拽排序端点 ' + ep.path);
+            headLeft.appendChild(dragHandle);
+            headLeft.appendChild(el('h3', 'endpoint-path mono', ep.path));
+            head.appendChild(headLeft);
             var acts = el('div', 'ep-actions');
             acts.appendChild(actionBtn('↑', '上移该端点（顺序敏感，首中生效）', i === 0, function () { moveEndpoint(i, -1); }, '上移该端点'));
             acts.appendChild(actionBtn('↓', '下移该端点', i === list.length - 1, function () { moveEndpoint(i, 1); }, '下移该端点'));
@@ -948,6 +985,7 @@ try {
             acts.appendChild(actionBtn('删除', '删除端点', false, function () { deleteEndpoint(i); }));
             head.appendChild(acts);
             card.appendChild(head);
+            card.appendChild(body);
 
             var badges = el('div', 'badge-row');
             badges.appendChild(badge('protocol: ' + (ep.protocol || 'passthrough'), 'badge-accent'));
@@ -955,15 +993,17 @@ try {
             if (ep.stripPathPrefix) badges.appendChild(badge('剥离前缀'));
             if (!isNull(ep.default_backend)) badges.appendChild(badge('default_backend: ' + ep.default_backend));
             if (!isNull(ep.maxRetryAfter)) badges.appendChild(badge('maxRetryAfter: ' + ep.maxRetryAfter));
-            card.appendChild(badges);
+            body.appendChild(badges);
 
             var inbound = el('div', 'inbound-row');
             inbound.appendChild(inboundItemEdit(i, 'inboundBearer', 'inboundBearer'));
             inbound.appendChild(inboundItemEdit(i, 'inboundApiKey', 'inboundApiKey'));
-            card.appendChild(inbound);
+            body.appendChild(inbound);
 
-            card.appendChild(buildMappingsEdit(i, rows, ft));
+            body.appendChild(buildMappingsEdit(i, rows, ft));
             endpointsList.appendChild(card);
+            // 拖拽接线(仅非筛选态:隐藏卡片使 DOM 序≠数据序)
+            if (!ft) enableDragReorder(dragHandle, card, endpointsList, 'ep-idx', reorderEndpointsByDom);
         });
         if (ft) {
             epFilterCount.textContent = '命中 ' + shownCards + ' 个端点 / ' + shownRows + ' 行映射';
@@ -989,6 +1029,9 @@ try {
         var table = el('table', 'mappings-table');
         var thead = document.createElement('thead');
         var headRow = document.createElement('tr');
+        var thDrag = el('th', 'cell-drag', '');
+        thDrag.title = '行首 ⠿ 拖拽排序（首中语义靠前优先）';
+        headRow.appendChild(thDrag);
         var thSel = el('th', 'cell-check');
         var selAll = document.createElement('input'); // 行首“全选本端点”
         selAll.type = 'checkbox';
@@ -1016,7 +1059,15 @@ try {
         var tbody = document.createElement('tbody');
         rows.forEach(function (m, mi) {
             var tr = document.createElement('tr');
+            tr.setAttribute('data-map-key', i + ':' + mi); // 拖拽提交按 DOM 序映射回映射下标
             if (rowMatches(m, ft)) tr.classList.add('row-match');
+            var tdDrag = el('td', 'cell-drag');
+            var rowHandle = el('span', 'drag-handle' + (ft ? ' drag-disabled' : ''), '⠿');
+            rowHandle.title = ft ? '筛选激活时不可拖拽排序' : '拖拽排序（首中语义靠前优先；触屏长按后拖动）';
+            rowHandle.setAttribute('aria-label', '拖拽排序映射 ' + m.pattern);
+            tdDrag.appendChild(rowHandle);
+            tr.appendChild(tdDrag);
+            if (!ft) enableDragReorder(rowHandle, tr, tbody, 'map-key', function (order) { reorderMappingsByDom(i, order); });
             var tdSel = el('td', 'cell-check');
             var cb = document.createElement('input');
             cb.type = 'checkbox';
@@ -1446,6 +1497,7 @@ try {
     var epEditNote = document.getElementById('ep-edit-note');
     var epSave = document.getElementById('ep-save');
     var epDiscard = document.getElementById('ep-discard');
+    var epReload = document.getElementById('ep-reload');
     var dirtyBadge = document.getElementById('dirty-badge');
     var epSaveBanner = document.getElementById('ep-save-banner');
     var epSaveError = document.getElementById('ep-save-error');
@@ -1865,6 +1917,160 @@ try {
         } else {
             hide(epSaveBanner);
         }
+    }
+
+    // --- 端点卡片折叠（localStorage 按 path 记忆;筛选激活时一律展开——隐藏卡片会让
+    // 「命中计数对但看不见行」,筛选命中语义优先于折叠记忆） ---
+    var COLLAPSE_KEY = 'impersonator.epCollapsed';
+    var collapsedPaths = (function () {
+        try {
+            var raw = localStorage.getItem(COLLAPSE_KEY);
+            var obj = raw ? JSON.parse(raw) : null;
+            var s = new Set();
+            if (obj && typeof obj === 'object') {
+                Object.keys(obj).forEach(function (k) { if (obj[k]) s.add(k); });
+            }
+            return s;
+        } catch (e) { return new Set(); }
+    })();
+    function persistCollapsed() {
+        try {
+            var obj = {};
+            collapsedPaths.forEach(function (p) { obj[p] = true; });
+            localStorage.setItem(COLLAPSE_KEY, JSON.stringify(obj));
+        } catch (e) { /* 存储不可用:仅本次会话生效 */ }
+    }
+    // 折叠钮（chevron 字形,aria-expanded 供读屏）:点击切换记忆并就地显隐 body,
+    // 不走 rerender(筛选输入/结构操作触发的重绘自会按记忆重建)
+    function foldBtnFor(path, bodyEl, filtering) {
+        var btn = el('button', 'ep-fold');
+        btn.type = 'button';
+        var sync = function () {
+            var folded = !filtering && collapsedPaths.has(path);
+            btn.textContent = folded ? '▸' : '▾';
+            btn.setAttribute('aria-expanded', folded ? 'false' : 'true');
+            btn.setAttribute('aria-label', (folded ? '展开' : '收起') + '端点 ' + path);
+            if (bodyEl) setHidden(bodyEl, folded);
+        };
+        btn.addEventListener('click', function () {
+            if (collapsedPaths.has(path)) collapsedPaths.delete(path); else collapsedPaths.add(path);
+            persistCollapsed();
+            sync();
+        });
+        sync();
+        return btn;
+    }
+
+    // --- 拖拽排序（端点卡 / 映射行共用;pointer events 统一鼠标与触屏） ---
+    // 鼠标按下即拖;触屏/手写笔长按 DRAG_LONGPRESS_MS 激活(快速滑动视为滚动手势,让给
+    // 浏览器——handle 上 touch-action:none 只拦截拖拽激活后的默认行为)。激活后实时移动
+    // DOM 所见即所得;松手按 DOM 序回调 onCommit(构建时索引数组),由调用方重排 working
+    // 副本并 rerender。拖拽期间无全量重建风险:renderEndpoints 仅在结构操作/筛选输入/
+    // 门控翻转时调用,常态每秒 tick 只写状态单元格文本(peak 面板同款指纹保护)
+    var DRAG_LONGPRESS_MS = 250;  // 触屏长按激活延迟
+    var DRAG_MOVE_CANCEL_PX = 10; // 激活前指针位移超过该值取消长按(视为滚动)
+    function enableDragReorder(handle, item, listEl, idxAttr, onCommit) {
+        var timer = null, startX = 0, startY = 0, active = false;
+        // 拖拽中的 move/up 挂 document(指针常离开小手柄;setPointerCapture 对合成
+        // 指针/部分触控栈不可靠,document 级监听是兼容面最稳的做法)
+        var onDragMove = function (ev) {
+            if (!active) return;
+            ev.preventDefault();
+            // 找列表中第一个「中线在指针之下」的兄弟项插入其前;全在指针上方则插到末尾
+            var below = null;
+            Array.prototype.forEach.call(listEl.children, function (c) {
+                if (c === item || below) return;
+                var r = c.getBoundingClientRect();
+                if (ev.clientY < r.top + r.height / 2) below = c;
+            });
+            if (below) listEl.insertBefore(item, below);
+            else listEl.appendChild(item);
+        };
+        var onDragUp = function () {
+            if (!active) { cleanup(); return; } // 长按未激活的松手:纯清理
+            var order = Array.prototype.map.call(listEl.children, function (c) {
+                return Number(c.getAttribute('data-' + idxAttr));
+            });
+            cleanup();
+            onCommit(order); // 数据重排 + rerender(按数据重建 DOM,拖拽态样式随之清除)
+        };
+        var onDragCancel = function () {
+            var wasActive = active;
+            cleanup();
+            if (wasActive) rerender(); // 系统打断(来电/手势接管):DOM 已被移动,按数据恢复
+        };
+        var cleanup = function () {
+            if (timer) { clearTimeout(timer); timer = null; }
+            document.removeEventListener('pointermove', onDragMove);
+            document.removeEventListener('pointerup', onDragUp);
+            document.removeEventListener('pointercancel', onDragCancel);
+            document.body.classList.remove('drag-active');
+            item.classList.remove('dragging');
+            active = false;
+        };
+        var activate = function (ev) {
+            timer = null;
+            active = true;
+            item.classList.add('dragging');
+            document.body.classList.add('drag-active');
+            document.addEventListener('pointermove', onDragMove);
+            document.addEventListener('pointerup', onDragUp);
+            document.addEventListener('pointercancel', onDragCancel);
+            if (ev.pointerType !== 'mouse' && navigator.vibrate) {
+                try { navigator.vibrate(10); } catch (e) { /* 无振动硬件 */ } // 长按激活触觉反馈
+            }
+        };
+        handle.addEventListener('pointerdown', function (ev) {
+            if (ev.button !== undefined && ev.button !== 0) return; // 仅主键
+            ev.preventDefault(); // 阻止原生文本选择/拖图
+            startX = ev.clientX; startY = ev.clientY;
+            if (ev.pointerType === 'mouse') { activate(ev); return; }
+            // 触屏长按窗口:先超时激活;窗口内大幅位移即放弃(不抢滚动手势)
+            timer = setTimeout(function () { activate(ev); }, DRAG_LONGPRESS_MS);
+            var onFirstMove = function (m) {
+                if (Math.hypot(m.clientX - startX, m.clientY - startY) > DRAG_MOVE_CANCEL_PX) {
+                    if (timer) { clearTimeout(timer); timer = null; }
+                    handle.removeEventListener('pointermove', onFirstMove);
+                }
+            };
+            handle.addEventListener('pointermove', onFirstMove);
+            handle.addEventListener('pointerup', function () { handle.removeEventListener('pointermove', onFirstMove); }, { once: true });
+        });
+    }
+
+    // 端点拖拽提交:order 为构建时索引的 DOM 序;working/originalPaths/baseIdx 三平行数组
+    // 同序重排,选中键按排列重映射(mi 不变)。拖回原位不标脏不重绘
+    function reorderEndpointsByDom(order) {
+        if (order.length !== working.length || order.some(function (v) { return !isFinite(v); })) return;
+        var ident = order.every(function (v, idx) { return v === idx; });
+        if (ident) return;
+        working = order.map(function (old) { return working[old]; });
+        originalPaths = order.map(function (old) { return originalPaths[old]; });
+        baseIdx = order.map(function (old) { return baseIdx[old]; });
+        var map = {};
+        order.forEach(function (old, neu) {
+            var rows = working[neu].mappings || [];
+            for (var mi = 0; mi < rows.length; mi++) map[old + ':' + mi] = neu + ':' + mi;
+        });
+        var next = new Set();
+        selected.forEach(function (k) { next.add(map[k] || k); });
+        selected = next;
+        rerender();
+    }
+
+    // 映射行拖拽提交:仅重排该端点 mappings,选中键按排列重映射(同端点内 mi 变换)
+    function reorderMappingsByDom(ei, order) {
+        var arr = working[ei] && working[ei].mappings;
+        if (!arr || order.length !== arr.length || order.some(function (v) { return !isFinite(v); })) return;
+        var ident = order.every(function (v, idx) { return v === idx; });
+        if (ident) return;
+        working[ei].mappings = order.map(function (old) { return arr[old]; });
+        var map = {};
+        order.forEach(function (old, neu) { map[ei + ':' + old] = ei + ':' + neu; });
+        var next = new Set();
+        selected.forEach(function (k) { next.add(map[k] || k); });
+        selected = next;
+        rerender();
     }
 
     // --- 区块 6：结构操作（移动/删除/复制；working 与 originalPaths 同步平移，选中键重映射） ---
@@ -2905,6 +3111,27 @@ try {
     epAdd.addEventListener('click', function () { openEndpointEditor(-1); });
     epSave.addEventListener('click', function () { doSave(); });
     epDiscard.addEventListener('click', function () { doDiscard(); });
+    epReload.addEventListener('click', async function () {
+        // dirty 确认:重载以磁盘上的 ENDPOINTS_FILE 为准,未保存 working 将被丢弃
+        if (isDirty() && !(await confirmDialog({ title: '重载配置', body: '有未保存更改，重载后将丢弃（以磁盘上的配置文件为准）。继续？', tone: 'warning' }))) return;
+        hide(epSaveError); hide(saveOk);
+        var res;
+        try {
+            res = await fetchJSON('/_admin/api/endpoints/reload', { method: 'POST' });
+        } catch (e) {
+            setError(epSaveError, '重载请求失败', { error: e.message });
+            return;
+        }
+        if (res.status === 200 && res.data && res.data.ok) {
+            if (isDirty()) resetEditState(); // 确认丢弃后复位 working(loadConfig 干净态才与新配置对齐)
+            setText(saveOk, '配置已重载');
+            show(saveOk);
+            await loadConfig();
+            return;
+        }
+        // 403 由 fetchJSON 全局挂钩自动弹提权表单;500 透传服务端首个具体校验错误
+        setError(epSaveError, '重载失败（HTTP ' + res.status + '）', res.data);
+    });
     epFilter.addEventListener('input', function () {
         filterText = epFilter.value;
         renderEndpoints(); // 仅重绘列表：选中集与批量栏保持不变

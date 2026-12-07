@@ -57,6 +57,7 @@ fs.writeFileSync(path.join(__dirname, '.e2e-credentials.json'), JSON.stringify({
     listenPort: LISTEN_PORT,
     mockPort: MOCK_PORT,
     captureDir,
+    endpointsFile, // 重载用例直接改写该文件再点「重载配置」(agent 免 SIGHUP 全链路)
 }));
 
 const child = spawn('bun', ['src/impersonator.js'], {
