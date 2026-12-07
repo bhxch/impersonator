@@ -313,6 +313,54 @@ test('流首 BOM 不吞掉第一个事件', () => {
     assert.strictEqual(r.family, 'openai-chat');
 });
 
+test('坏工具入参在流末结算时也只告警一次且指向最后一个增量', () => {
+    // 不带 content_block_stop → 走流末结算分支
+    const text = [
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"f","input":{}}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{坏"}}\n\n',
+    ].join('');
+    const r = assembleSse(text, {});
+    assert.strictEqual(r.warnings.length, 1, '流末结算只该有一条告警');
+    assert.match(r.warnings[0], /第 2 个事件（content_block_delta）/);
+    assert.strictEqual(r.result.content[0].input, '{坏');
+});
+
+test('多个入参增量时告警指向最后一个而非第一个', () => {
+    const text = [
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"f","input":{}}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{坏"}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"更坏"}}\n\n',
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+    ].join('');
+    const r = assembleSse(text, {});
+    assert.strictEqual(r.warnings.length, 1);
+    assert.match(r.warnings[0], /第 3 个事件（content_block_delta）/,
+        '告警应指向最后一个 input_json_delta（第 3 个事件），不是第一个（第 2 个）');
+    assert.strictEqual(r.result.content[0].input, '{坏更坏');
+});
+
+test('同一 chunk 内两个无 index 的 tool_calls 各成一条、函数名不串接', () => {
+    const text = [
+        'data: {"id":"c1","model":"gpt","choices":[{"index":0,"delta":{"tool_calls":[' +
+        '{"id":"a","type":"function","function":{"name":"f","arguments":"{}"}},' +
+        '{"id":"b","type":"function","function":{"name":"g","arguments":"{}"}}]}}]}\n\n',
+    ].join('');
+    const r = assembleSse(text, {});
+    const calls = r.result.choices[0].message.tool_calls;
+    assert.strictEqual(calls.length, 2, '两个并行调用应各自独立成条');
+    assert.deepStrictEqual(calls.map((c) => c.id), ['a', 'b']);
+    assert.deepStrictEqual(calls.map((c) => c.function.name), ['f', 'g'], '函数名不该被串接');
+});
+
+test('同一 chunk 内两个无 index 的 choices 各成一条', () => {
+    const text = [
+        'data: {"id":"c1","model":"gpt","choices":[{"delta":{"content":"A"}},{"delta":{"content":"B"}}]}\n\n',
+    ].join('');
+    const r = assembleSse(text, {});
+    assert.strictEqual(r.result.choices.length, 2, '两个并行 choice 应各自独立成条');
+    assert.deepStrictEqual(r.result.choices.map((c) => c.message.content), ['A', 'B']);
+});
+
 test('浏览器分支:挂到全局 ViewerSse 并能组装', () => {
     const code = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'viewer', 'sse-assemble.js'), 'utf8');
     const sandbox = { self: {} };

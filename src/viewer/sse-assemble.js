@@ -417,30 +417,41 @@
         const choices = new Map();           // key → { numIndex, seq, role, parts, ... }
         let usage = null;
         let seq = 0;
-        let anon = 0;
-        let lastKey;    // 最近一个 choice 的键（供无 index 的 chunk 归位）
+        const lastChoiceKeys = [];   // 位置 → 上一 chunk 该位置用过的键（无 index 项继承它）
 
         // 没有 index 的 choice：归到最近一个 choice（与 Anthropic 侧 lastKey 同口径），
-        // 首个无 index 的 choice 走独立键空间（'#N'），避免与数字 index 撞键
-        function choiceKey(index) {
-            if (typeof index === 'number') return index;
-            if (lastKey !== undefined) return lastKey;
-            return '#' + (anon++);
+        /**
+         * choice 的键：
+         *   带 index → 用 index；
+         *   不带 index → 继承**上一 chunk 同位置** choice 的键（顺序到达的续片归同一条），
+         *     没有可继承的才新建独立键（'#位置'）。
+         *
+         * 不能用"并入最近一个"：同一 chunk 内的多个无 index choice 是**并行**的，
+         * 并进同一条会把两路内容搅在一起（合并目标还会随 chunk 内遍历顺序漂移）。
+         */
+        function choiceKey(index, pos) {
+            if (typeof index === 'number') {
+                lastChoiceKeys[pos] = index;
+                return index;
+            }
+            if (lastChoiceKeys[pos] !== undefined) return lastChoiceKeys[pos];
+            const key = '#' + pos;
+            lastChoiceKeys[pos] = key;
+            return key;
         }
 
-        function getChoice(index) {
-            const key = choiceKey(index);
+        function getChoice(index, pos) {
+            const key = choiceKey(index, pos);
             let c = choices.get(key);
             if (!c) {
                 c = {
                     numIndex: typeof index === 'number' ? index : undefined,
                     seq: seq++,
                     role: undefined, parts: [], reasoning: undefined, refusal: undefined,
-                    toolCalls: new Map(), finishReason: undefined, anon: 0, lastToolKey: undefined,
+                    toolCalls: new Map(), finishReason: undefined, lastToolKeys: [],
                 };
                 choices.set(key, c);
             }
-            lastKey = key;
             return c;
         }
 
@@ -456,9 +467,10 @@
             if (j.created !== undefined && skeleton.created === undefined) skeleton.created = j.created;
 
             if (Array.isArray(j.choices)) {
-                for (const ch of j.choices) {
+                for (let pos = 0; pos < j.choices.length; pos++) {
+                    const ch = j.choices[pos];
                     if (!ch || typeof ch !== 'object') continue;
-                    const c = getChoice(ch.index);
+                    const c = getChoice(ch.index, pos);
                     const d = ch.delta && typeof ch.delta === 'object' ? ch.delta : null;
                     const msg = ch.message && typeof ch.message === 'object' ? ch.message : null;
                     const src = d || msg;
@@ -474,12 +486,21 @@
                                 + (typeof src.refusal === 'string' ? src.refusal : '');
                         }
                         if (Array.isArray(src.tool_calls)) {
-                            for (const tc of src.tool_calls) {
+                            for (let tpos = 0; tpos < src.tool_calls.length; tpos++) {
+                                const tc = src.tool_calls[tpos];
                                 if (!tc || typeof tc !== 'object') continue;
-                                // 无 index 的 tool_call 归到最近一个（流式续片），首个走独立键空间
-                                const key = typeof tc.index === 'number'
-                                    ? tc.index
-                                    : (c.lastToolKey !== undefined ? c.lastToolKey : '#' + (c.anon++));
+                                // 与 choice 同口径：无 index 的 tool_call 继承上一 chunk 同位置的那一个
+                                // （顺序到达的续片归同一条）；同一 chunk 内的并行项各自独立
+                                let key;
+                                if (typeof tc.index === 'number') {
+                                    key = tc.index;
+                                    c.lastToolKeys[tpos] = tc.index;
+                                } else if (c.lastToolKeys[tpos] !== undefined) {
+                                    key = c.lastToolKeys[tpos];
+                                } else {
+                                    key = '#' + tpos;
+                                    c.lastToolKeys[tpos] = key;
+                                }
                                 let call = c.toolCalls.get(key);
                                 if (!call) {
                                     call = {
@@ -490,16 +511,14 @@
                                     };
                                     c.toolCalls.set(key, call);
                                 }
-                                c.lastToolKey = key;
                                 if (tc.id !== undefined) call.id = tc.id;
                                 if (tc.type !== undefined) call.type = tc.type;
                                 if (tc.function && typeof tc.function === 'object') {
-                                    // name 只在首个分片出现一次；arguments 分片到达 → 累加
+                                    // name 只在首个分片出现一次 → 覆盖（官方 SDK 同此口径，
+                                    // 不做累加：累加会把并行的两个函数名串成一条）
                                     const name = tc.function.name;
-                                    if (typeof name === 'string' && name) {
-                                        if (!call.function.name) call.function.name = name;
-                                        else if (call.function.name !== name) call.function.name += name;
-                                    }
+                                    if (typeof name === 'string' && name) call.function.name = name;
+                                    // arguments 分片到达 → 累加
                                     if (typeof tc.function.arguments === 'string') {
                                         call.function.arguments += tc.function.arguments;
                                     }
