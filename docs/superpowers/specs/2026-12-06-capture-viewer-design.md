@@ -553,10 +553,16 @@ IRBuilder = {
 | 族 | 区分性字段(命中任一即判定) |
 |---|---|
 | Responses | 顶层 `input`(数组或字符串)或 `instructions` |
-| Anthropic | `tools[].input_schema`;顶层 `system`;顶层 `thinking`;`stop_sequences`;`metadata`;content 块 `type ∈ {thinking, tool_use, tool_result, image}` |
-| Chat | `tools[].function` 或 `tools[].type==='function'`;`messages[].role==='system'`;`response_format`;`stream_options`;`parallel_tool_calls`;`max_completion_tokens`;`n`;`seed`;content 为字符串 |
+| Anthropic | `tools[].input_schema`;顶层 `system`;顶层 `thinking`;`stop_sequences`;content 块 `type ∈ {thinking, tool_use, tool_result, image}` |
+| Chat | `tools[].function` 或 `tools[].type==='function'`;`messages[].role==='system'`;`response_format`;`stream_options`;`parallel_tool_calls`;`max_completion_tokens`;`n`;`seed` |
 
 - **`text` 块不是区分性字段**:Anthropic 与 OpenAI Chat 都用 `{type:'text', text}` → 不能拿它单独判族(builder 检查发现原判据漏了 `text`,导致最典型的 Anthropic 请求反而识别不出)。
+- **`metadata` 同样不是区分性字段**(2026-12-07 实施时补正):`metadata` 是**三族共有**的顶层参数
+  (OpenAI Chat Completions 官方有 "Set of 16 key-value pairs"、Responses 也有、Anthropic 有
+  `metadata.user_id`)→ 已从 Anthropic 判据里去掉。实测:合法 Chat 请求体
+  `{"model":"gpt-4o","messages":[...],"metadata":{...}}` 曾被判成 Anthropic → usage 别名
+  (input_tokens/output_tokens vs prompt_tokens/completion_tokens)与段落类型全错,正是本设计要消灭的误判。
+- **"content 为字符串"同样不是区分性字段**(2026-12-07 实施时补正):Anthropic 的 `messages[].content` **也允许字符串**,故纯字符串 content 的 body 在两族下都合法 → 拿它当 Chat 判据会让典型 Anthropic 请求被误判成 Chat。**该判据已从表里去掉**;代价:不带 system 角色消息 / tools / response_format 的纯 Chat 形态 body 判不出(→ null → 用户手动选族)。
 - **`max_tokens` 不是区分性字段**:Anthropic 强制要求它,但 OpenAI Chat 请求也常带 → 不作为判据。
 - **歧义处理(既不猜、又不把用户堵死)**:结构判据不唯一命中时 → **「结构化」tab 仍然出现**,但内容区显示"无法自动识别协议族,请手动选择" + 一个**协议族选择器**(`自动 / Anthropic / Chat / Responses`)。选定后用对应族的解析器重新消费事件流(重扫一次,或复用已缓存的事件流)。
   - 例:`{model, max_tokens, messages:[{role:'user',content:[{type:'text',text:'hi'}]}]}`(无 system / tools)——Anthropic 与 Chat 结构上不可区分 → **不自动选**,让用户选;用户选 Anthropic 就按 V1 渲染。
