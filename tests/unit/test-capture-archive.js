@@ -778,7 +778,9 @@ test('空关键词不命中任何记录', async () => {
     const dir = mkDir();
     await writeCapture(dir, 'capture-20261206-001.zst', [REC(1, { requestBody: 'needle' })]);
     const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', '', { side: 'both' });
-    assert.deepStrictEqual(r, { hits: [], total: 0, truncated: false, badLines: 0 });
+    assert.deepStrictEqual(r, {
+        hits: [], total: 0, truncated: false, badLines: 0, scannedLines: 0,
+    });
 });
 
 test('空关键词也先校验文件（不存在则抛错,不静默返回空）', async () => {
@@ -1094,6 +1096,34 @@ test('关键词按字面量匹配（正则元字符不得当模式）', async ()
     assert.ok(r.hits[0].snippet.includes('a.b'));
     const r2 = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'a(b', { side: 'request' });
     assert.strictEqual(r2.hits.length, 0);
+});
+
+test('达上限即早停：扫过的行数远少于文件总行数（删掉早停必须变红）', async () => {
+    // 早停的可观测证据是"扫过的行数"：命中到上限就停流，不必解压完整个大文件。
+    // 只断言"最后一条命中行 < 400"区分不了早停（不早停时也一样成立）→ 必须断言行数。
+    const dir = mkDir();
+    const records = [];
+    for (let i = 1; i <= 400; i++) records.push(REC(i, { requestBody: 'needle' }));
+    await writeCapture(dir, 'capture-20261206-001.zst', records);
+    const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'needle', { side: 'request' });
+    assert.strictEqual(r.hits.length, 200, '命中数恰好等于上限');
+    assert.strictEqual(r.truncated, true);
+    assert.ok(r.scannedLines < 400, `早停后不该扫完整个文件, 实扫 ${r.scannedLines} 行`);
+    assert.ok(r.scannedLines <= 205, `早停后应只扫到命中上限附近, 实扫 ${r.scannedLines} 行`);
+    assert.ok(r.hits[r.hits.length - 1].line < 400, '早停后不应扫到文件末尾');
+});
+
+test('恰好命中上限条且自然读完 → 不置 truncated（未截断不得误报截断）', async () => {
+    // 口径与扫描器一致（capture-archive.js 的截断约定）：恰好填满上限、且后面没有更多行
+    // → 循环自然结束 → truncated 保持 false。"恰好 200 条"不等于"被截断"。
+    const dir = mkDir();
+    const records = [];
+    for (let i = 1; i <= 200; i++) records.push(REC(i, { requestBody: 'needle' }));
+    await writeCapture(dir, 'capture-20261206-001.zst', records);
+    const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'needle', { side: 'request' });
+    assert.strictEqual(r.hits.length, 200);
+    assert.strictEqual(r.truncated, false, '恰好命中上限但自然读完 → 未截断');
+    assert.strictEqual(r.scannedLines, 200, '应把整份文件扫完');
 });
 
 test('粗筛无前缀歧义：连续反斜杠关键词不得指数回溯', async () => {

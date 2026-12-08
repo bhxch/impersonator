@@ -836,13 +836,15 @@ function effectiveSearchLimit(limit) {
  *   limit —— 返回的命中条数上限（默认与硬上限均为 200；0/负数/小数等非法值回落默认——
  *            0 表示"没给上限"，不是"不要结果"）。
  *
- * 返回 { hits, total, truncated, badLines }：
- *   hits      —— 命中条目 [{ line, side, snippet }]，按行号升序、同行按侧别与出现位置排；
- *                snippet = 命中位置前后各 120 字符的正文片段；
- *   total     —— 本次返回的命中条目数（达上限早停时就是 limit；= hits.length）；
- *   truncated —— 是否因达上限而提前结束（可能还有更多命中没扫到；达上限即 true）；
- *   badLines  —— 扫描中发现的坏记录行数（损坏记录不再被静默当作"没有命中"）：
- *                 结构上不是 JSON 对象的行（截断/损坏），或 body 字面量解码失败的行。
+ * 返回 { hits, total, truncated, badLines, scannedLines }：
+ *   hits        —— 命中条目 [{ line, side, snippet }]，按行号升序、同行按侧别与出现位置排；
+ *                  snippet = 命中位置前后各 120 字符的正文片段；
+ *   total       —— 本次返回的命中条目数（= hits.length；达上限早停时就是 limit）；
+ *   truncated   —— 是否因达上限而提前结束（**恰好命中上限条且自然读完时为 false**：
+ *                  未截断不得误报截断；口径与扫描器的 truncated 一致）；
+ *   badLines    —— 扫描中发现的坏记录行数（损坏记录不再被静默当作"没有命中"）：
+ *                   结构上不是 JSON 对象的行（截断/损坏），或 body 字面量解码失败的行。
+ *   scannedLines—— 实际扫描过的行数（早停时小于文件总行数 → 早停可观测）。
  *
  * 口径：
  *   - 行号与归档索引**同一口径**（共用 forEachLine 的切行实现）→ hits[].line 可直接
@@ -887,7 +889,9 @@ async function searchArchive(dir, name, q, opts = {}) {
         // 未收尾的抓包文件在盘上是 0 字节（压缩器从不 flush）→ 搜不出内容
         throw new Error('抓包文件不可读: 文件为空（抓包尚未收尾）');
     }
-    if (!query) return { hits: [], total: 0, truncated: false, badLines: 0 };
+    if (!query) {
+        return { hits: [], total: 0, truncated: false, badLines: 0, scannedLines: 0 };
+    }
     const coarse = buildCoarsePattern(query);              // 编码无关的粗筛模式
     const reLine = new RegExp(coarse, 'i');               // 行级粗筛（无 g：不留 lastIndex）
     const reSide = new RegExp(coarse, 'gi');              // 侧级粗筛（g：用 lastIndex 限定区间）
@@ -895,9 +899,15 @@ async function searchArchive(dir, name, q, opts = {}) {
     const literalRe = makeStringLiteralRe();               // 字符串字面量定位（sticky：按 lastIndex 定位）
     const hits = [];
     let badLines = 0;
+    let scannedLines = 0;
+    let stoppedEarly = false;    // 达上限 → 提前停流（真·截断）
     const stats = { produced: 0, error: null };
     await forEachLine(filePath, stats, (no, buf) => {
-        if (hits.length >= limit) return false;     // 达上限 → 提前停流（省掉后续解压）
+        // 上限判定放在"取这一行之前"（与扫描器同口径，capture-archive.js 的截断约定）：
+        // 恰好命中上限条、后面没有更多行 → 循环自然结束 → 不置 truncated
+        //（未截断不得误报截断）；后面还有行 → 提前停流 → 置 truncated。
+        if (hits.length >= limit) { stoppedEarly = true; return false; }
+        scannedLines += 1;
         const text = buf.toString('utf8');
         // 首尾空白定位（不分配 trimmed 副本：body 可达 MB 级，每行一次拷贝太贵）
         let b = 0;
@@ -942,7 +952,7 @@ async function searchArchive(dir, name, q, opts = {}) {
         // 解压/读盘失败 → 抛错（不得静默返回空结果：会被误读成"没有命中"）
         throw new Error(`抓包文件不可读: ${stats.error.message}`);
     }
-    return { hits, total: hits.length, truncated: hits.length >= limit, badLines };
+    return { hits, total: hits.length, truncated: stoppedEarly, badLines, scannedLines };
 }
 
 module.exports = {
