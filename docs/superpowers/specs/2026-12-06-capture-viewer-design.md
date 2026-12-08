@@ -185,12 +185,17 @@
 > `side` ∈ `response`(默认,**上游**响应)/ `request`(客户端入站请求)/ `upstreamRequest`(协议转换后的上游请求体,仅 `protocolConverted` 记录有)/ `clientResponse`(**客户端实际收到**的响应,仅转换/改写场景有,见 §7.16)。**四侧口径全文档统一**(§7.3 表、§7.7.3 的四条链接、§7.2 的 `search(side)` 都是这四个值)。
 > - `upstreamRequest` 与 `clientResponse` 侧**从不截断**(前者是转换后的完整请求体,后者虽按 `CAPTURE_MAX_BODY` 收但语义上是完整下游流的截断前缀——**截断标记按各侧实际截断情况给**),其"是否截断"分别取 `upstreamRequestBodyTruncated`(恒 false)与 `clientResponseBodyTruncated`。
 
-**`GET /files`** → `{ available, dir, files: [{name, bytes, mtimeMs, day, seq}] }`
+**`GET /files`** → `{ available, files: [{name, bytes, mtimeMs, day, seq, active}] }`
+- **不返回抓包目录的绝对路径**（见下方 `/archive` 同款约束）;`active` 标出当前正在写的文件。
 - `available=false` 表示未配置 `CAPTURE_DIR`(页面显示空态引导,与抓包页空态两支同风格)。
 
 **`GET /archive`** → `{ file, total, totalAll, offset, entries, scanMs, state, badLines, truncated, error }`
 - `state` ∈ `ok` / `active`（当前正在写）/ `unreadable`（未收尾或损坏）;`error` 仅在 unreadable 时给出原因。
 - **不返回抓包目录的绝对路径**（管理台唯一泄漏服务端文件系统路径的接口，且门禁只到登录会话）。
+  错误响应里的 `detail` 也**不得带绝对路径**（只留 errno 码），否则等于换个字段名泄漏。
+- **`active` 优先于"损坏"判定**:`state` 由文件名反推（不依赖解压），而 Node 的 zstd 对**未收尾**帧会抛
+  `Z_BUF_ERROR`（Bun 静默 end）→ 若先看 `scan.error`，Node 下每个"抓包进行中"的文件都会被误报成损坏。
+  故判定顺序必须是 **先 `state==='active'`（→ 404 未收尾），再看 `scan.error`（→ 500 损坏）**。
 - `file` 必填,必须匹配 `capture-*.zst` 且在目录内(**路径穿越防护:文件名只允许 `^[A-Za-z0-9._-]+$` 且不含 `/`**)。
 - 首次调用该文件时**异步扫描建索引**(大文件数秒,期间让出事件循环,不阻塞代理主链路),响应带 `scanMs`,页面显示加载态。同一文件的并发请求共享同一次扫描。
 - `limit` 默认 200、上限 1000;`offset` 默认 0。
