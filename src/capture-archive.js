@@ -6,6 +6,8 @@
 //   2. 扫描器（openArchive）：异步分片解压，逐行抽出轻量元数据（绝不带 body）；
 //   3. 索引缓存：按「文件路径|字节数|mtimeMs|索引上限」缓存，LRU 上限 8 个文件；
 //      缓存只存文件派生量——state 按每次调用现算（活动文件滚动后不得挂"正在写入"）。
+//   4. 环形缓冲：每个已扫文件留最近 64 条记录原文（明文总量上限 16MB，FIFO 丢最旧）；
+//      取整行记录（getArchiveRecord）先查缓冲（秒回），未命中才重扫定位到该行。
 //
 // 硬约束（spec §7.2）：
 //   - 只读消费者：路径解析用 capture.resolveCaptureDirPath（纯路径版，绝不 mkdir）；
@@ -13,16 +15,17 @@
 //     文件级状态三态：ok / active / unreadable；
 //   - 扫描不得阻塞事件循环：每 200 行或累计 256KB 让出一次（await setImmediate）——
 //     100MB 压缩文件解开是 0.5–1.5GB 的 JSON 行，同步扫会整体卡死代理主链路与在途 SSE 流。
+//   - 索引抽取不得整行 JSON.parse：元数据前缀快路径优先，字段取不到才回退整行 parse。
+//     （getArchiveRecord 是例外：它要的就是整条记录，且一次只解析一行。）
 
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
-const { StringDecoder } = require('string_decoder');
 const { resolveCaptureDirPath, fileDateOf, makeName } = require('./capture');
 
 const fsp = fs.promises;
 
-// 让出事件循环一次（扫描分片用）
+// 让出事件循环一次（扫描/重扫分片用）
 const yieldToLoop = () => new Promise((resolve) => setImmediate(resolve));
 
 // 分片节奏：每 200 行或每累计 256KB 让出一次
@@ -216,6 +219,206 @@ async function listCaptureFiles(dir, opts = {}) {
 }
 
 // ---------------------------------------------------------------------------
+// 行切分（扫描器与重扫共用同一实现）
+// ---------------------------------------------------------------------------
+
+/**
+ * 流式解压抓包文件 → 逐物理行切分 → 逐行回调。
+ *
+ * 行号口径（**扫描与重扫共用本函数**，两边必须一致，否则"按行号取记录"会取错行）：
+ *   每个以 '\n'(0x0A) 结尾的段都占一个号（空行也占号）；
+ *   末尾无换行的残余段只有非空白才占号。
+ *
+ * onLine(no, buf, residual)：no = 物理行号（从 1 起），buf = 该行原始字节（不含换行符），
+ * residual = true 表示末尾无换行的残余段。返回 false 即停止（不再解压后续内容）。
+ *
+ * 按字节切分是安全的：UTF-8 多字节序列里不会出现 0x0A，切分点不会把一个字符劈成两半；
+ * 跨 chunk 的行由字节拼接兜住（等价于旧的 StringDecoder 跨块拼接，但解码只发生在
+ * 真正要读的那一行）。
+ *
+ * 分片让出：每 SLICE_LINES 行或每累计 SLICE_BYTES 产出字节让出一次事件循环，
+ * 扫描与重扫共用同一节奏（都不得整体阻塞代理主链路）。
+ *
+ * stats = { produced, error }：回填解压产出字节数与流错误（自身缺陷不吞，交调用方抛）。
+ */
+async function forEachLine(filePath, stats, onLine, onSlice) {
+    const rs = fs.createReadStream(filePath);
+    const zstd = zlib.createZstdDecompress();
+    let streamError = null;
+    // pipe 不转发源流错误：读盘出错必须显式砸掉解压流，否则 for await 永久悬挂
+    rs.on('error', (e) => { if (!streamError) streamError = e; zstd.destroy(e); });
+    zstd.on('error', (e) => { if (!streamError) streamError = e; });
+    rs.pipe(zstd);
+
+    let no = 0;            // 物理行号（从 1 起）
+    let parts = [];        // 跨 chunk 的行片段（字节）
+    let partsLen = 0;
+    let produced = 0;      // 解压产出字节数
+    let linesSinceYield = 0;
+    let bytesSinceYield = 0;
+
+    try {
+        for await (const chunk of zstd) {
+            produced += chunk.length;
+            stats.produced = produced;
+            let start = 0;
+            let idx;
+            while ((idx = chunk.indexOf(0x0A, start)) !== -1) {
+                no += 1;
+                const piece = chunk.subarray(start, idx);
+                let buf;
+                if (partsLen) {
+                    // 行跨 chunk：字节拼接（只拼这一行，不牵动别的行）
+                    parts.push(piece);
+                    buf = Buffer.concat(parts, partsLen + piece.length);
+                    parts = [];
+                    partsLen = 0;
+                } else {
+                    buf = piece;
+                }
+                if (onLine(no, buf, false) === false) return;
+                linesSinceYield += 1;
+                if (linesSinceYield >= SLICE_LINES) {
+                    linesSinceYield = 0;
+                    bytesSinceYield = produced;
+                    if (onSlice) onSlice(no, produced);
+                    await yieldToLoop();
+                }
+                start = idx + 1;
+            }
+            if (start < chunk.length) {
+                parts.push(chunk.subarray(start));
+                partsLen += chunk.length - start;
+            }
+            if (produced - bytesSinceYield >= SLICE_BYTES) {
+                bytesSinceYield = produced;
+                if (onSlice) onSlice(no, produced);
+                await yieldToLoop();
+            }
+        }
+        // 末尾无换行的残余段（末行可能没有结尾换行）：非空白才算一行
+        if (partsLen) {
+            const buf = Buffer.concat(parts, partsLen);
+            parts = [];
+            partsLen = 0;
+            if (buf.toString('utf8').trim()) {
+                no += 1;
+                if (onLine(no, buf, true) === false) return;
+            }
+        }
+    } catch (e) {
+        if (!streamError) throw e;   // 非流错误（自身缺陷）→ 不吞
+    } finally {
+        stats.error = streamError;   // 流错误交调用方判定（解压/读盘失败）
+        // 提前退出（回调叫停）时关掉流：文件句柄不得泄漏
+        rs.destroy();
+        zstd.destroy();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 环形缓冲（记录原文 → 详情秒回）
+// ---------------------------------------------------------------------------
+
+// 每个文件保留的最近记录条数（超出按 FIFO 丢最旧）
+const RING_MAX_LINES = 64;
+// 环形缓冲的明文总字节上限（body 明文只在进程内存暂存，超限按 FIFO 丢最旧）
+const RING_MAX_BYTES = 16 * 1024 * 1024;
+// 同时保留缓冲的文件数上限（LRU）——归档文件天天滚动，缓冲不得无限增长
+const RING_MAX_FILES = 8;
+
+// 键 = 文件路径；值 = { version, lines: [{ line, text, bytes }], index: Set<line>, bytes, seq }
+// version = "字节数|mtimeMs"：文件被改写后旧原文整份作废（不得返回旧内容）。
+// 键不带版本、版本另存字段，是为了让"同一路径换了内容"直接覆盖旧缓冲，
+// 而不是在 Map 里留两份同路径的缓冲（旧那份永远占着内存）。
+// index：行号集合（去重 O(1)——扫描时每条记录都推一次，线性找会拖慢扫描）。
+// seq：最近使用序号（LRU 判定用；不做每行一次的 Map 删插，扫描才不卡）。
+const ringBuffers = new Map();
+// 全部缓冲当前占用的明文字节数（全局上限核算）
+let ringTotalBytes = 0;
+// 单调递增的使用序号（LRU）
+let ringSeq = 0;
+
+// 文件版本串（与索引缓存同口径：文件一改即换版本）
+function versionOf(st) {
+    return `${st.size}|${st.mtimeMs}`;
+}
+
+// 取某行的原文（版本不符视为未命中——文件已改写）
+function ringLookup(filePath, version, line) {
+    const buf = ringBuffers.get(filePath);
+    if (!buf || buf.version !== version) return null;
+    for (const it of buf.lines) if (it.line === line) return it.text;
+    return null;
+}
+
+// 最久未用的缓冲键（seq 最小者）
+function oldestRingKey() {
+    let bestKey = null;
+    let bestSeq = Infinity;
+    for (const [k, v] of ringBuffers) {
+        if (v.seq < bestSeq) { bestSeq = v.seq; bestKey = k; }
+    }
+    return bestKey;
+}
+
+// 写入一条记录原文（同一行号只留一份；超条数/字节上限按 FIFO 丢最旧）
+function ringPush(filePath, version, line, text, bytes) {
+    let buf = ringBuffers.get(filePath);
+    if (!buf || buf.version !== version) {
+        // 文件换了版本：旧原文整份作废
+        if (buf) ringTotalBytes -= buf.bytes;
+        buf = { version, lines: [], index: new Set(), bytes: 0, seq: 0 };
+        ringBuffers.set(filePath, buf);
+    }
+    buf.seq = ++ringSeq;
+    const at = buf.index.has(line) ? buf.lines.findIndex((it) => it.line === line) : -1;
+    if (at >= 0) {
+        // 同一行再推一次（重扫写回）：原地换内容，不动 FIFO 次序
+        const old = buf.lines[at];
+        buf.bytes += bytes - old.bytes;
+        ringTotalBytes += bytes - old.bytes;
+        old.text = text;
+        old.bytes = bytes;
+    } else {
+        buf.index.add(line);
+        buf.lines.push({ line, text, bytes });
+        buf.bytes += bytes;
+        ringTotalBytes += bytes;
+    }
+    // 单文件条数上限：FIFO 丢最旧
+    while (buf.lines.length > RING_MAX_LINES) {
+        const old = buf.lines.shift();
+        buf.index.delete(old.line);
+        buf.bytes -= old.bytes;
+        ringTotalBytes -= old.bytes;
+    }
+    // 全局明文上限：先丢最久未用文件里的最旧行
+    while (ringTotalBytes > RING_MAX_BYTES && ringBuffers.size > 0) {
+        const key = oldestRingKey();
+        if (key === null) break;
+        const oldest = ringBuffers.get(key);
+        const dropped = oldest.lines.shift();
+        if (!dropped) {
+            ringTotalBytes -= oldest.bytes;
+            ringBuffers.delete(key);
+            continue;
+        }
+        oldest.index.delete(dropped.line);
+        oldest.bytes -= dropped.bytes;
+        ringTotalBytes -= dropped.bytes;
+        if (!oldest.lines.length) ringBuffers.delete(key);
+    }
+    // 文件数上限：逐出最久未用的整份缓冲
+    while (ringBuffers.size > RING_MAX_FILES) {
+        const key = oldestRingKey();
+        if (key === null) break;
+        ringTotalBytes -= ringBuffers.get(key).bytes;
+        ringBuffers.delete(key);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 扫描器
 // ---------------------------------------------------------------------------
 
@@ -226,88 +429,47 @@ async function listCaptureFiles(dir, opts = {}) {
  * 返回**文件派生量**（不含 state）：{ name, entries, total, indexed, badLines,
  * truncated, scanMs, produced, error }。
  * state 不在这里算——活动文件会随滚动收尾而变化，固化进缓存会长期挂"正在写入"。
+ *
+ * ring 非空（{ path, version }）时把记录原文入环形缓冲：详情页点开最近若干条时可秒回。
  */
-async function scanFile(filePath, name, cap, onProgress) {
+async function scanFile(filePath, name, cap, onProgress, ring) {
     const started = Date.now();
     const entries = [];
     let badLines = 0;
     let truncated = false;
     let lineNo = 0;
-    let produced = 0;      // 解压产出字节数
-    let yieldedAt = 0;     // 上次让出时的产出字节数
-    let linesAtYield = 0;
-    let streamError = null;
-    let stop = false;
+    const stats = { produced: 0, error: null };
 
-    const rs = fs.createReadStream(filePath);
-    const zstd = zlib.createZstdDecompress();
-    // pipe 不转发源流错误：读盘出错必须显式砸掉解压流，否则 for await 永久悬挂
-    rs.on('error', (e) => { if (!streamError) streamError = e; zstd.destroy(e); });
-    zstd.on('error', (e) => { if (!streamError) streamError = e; });
-    rs.pipe(zstd);
-
-    // StringDecoder：多字节字符跨 chunk 边界不截断（中文 body 常见）
-    const decoder = new StringDecoder('utf8');
-    // 行首残留片段（上一批 chunk 里没遇到换行的部分）。
-    // 注意：换行只在"本批 chunk 内"找，残留片段只做拼接不做全文扫描——
-    // 若每批都对累计串 indexOf，会把累计串反复展平（O(n²)：100MB 行能把扫描拖成分钟级）。
-    let pending = '';
-
-    try {
-        for await (const chunk of zstd) {
-            produced += chunk.length;
-            const text = decoder.write(chunk);
-            let start = 0;
-            let idx;
-            while (!stop && (idx = text.indexOf('\n', start)) !== -1) {
-                // 上限判断前移到"取下一行之前"：恰好 N 条时循环自然结束，
-                // truncated 保持 false（未截断不得误报截断）
-                if (entries.length >= cap) { truncated = true; stop = true; break; }
-                const piece = text.slice(start, idx);
-                const lineText = pending ? pending + piece : piece;
-                pending = '';
-                start = idx + 1;
-                lineNo += 1;
-                if (lineText.trim()) {
-                    const entry = parseLine(lineText, lineNo);
-                    if (entry) entries.push(entry);
-                    else badLines += 1;
-                }
-                linesAtYield += 1;
-                if (linesAtYield >= SLICE_LINES) {
-                    linesAtYield = 0;
-                    yieldedAt = produced;
-                    if (onProgress) onProgress({ lines: lineNo, entries: entries.length, bytes: produced });
-                    await yieldToLoop();
-                }
-            }
-            const tail = text.slice(start);
-            pending = pending ? pending + tail : tail;
-            if (stop) break;
-            if (produced - yieldedAt >= SLICE_BYTES) {
-                yieldedAt = produced;
-                if (onProgress) onProgress({ lines: lineNo, entries: entries.length, bytes: produced });
-                await yieldToLoop();
+    const onLine = (no, buf, residual) => {
+        if (residual) {
+            // 末尾无换行的残余行：行号照计，超上限则截断且不入库
+            lineNo = no;
+            if (entries.length >= cap) { truncated = true; return false; }
+        } else {
+            // 上限判断前移到"取下一行之前"：恰好 N 条时循环自然结束，
+            // truncated 保持 false（未截断不得误报截断）
+            if (entries.length >= cap) { truncated = true; return false; }
+            lineNo = no;
+        }
+        const text = buf.toString('utf8');
+        if (text.trim()) {
+            const entry = parseLine(text, no);
+            if (entry) {
+                entries.push(entry);
+                // 记录原文入环形缓冲：详情页点开最近若干条时可秒回（不必重扫）
+                if (ring) ringPush(ring.path, ring.version, no, text, buf.length);
+            } else {
+                badLines += 1;
             }
         }
-        // 末尾无换行的残余（末行可能没有结尾换行）
-        if (!stop) {
-            pending += decoder.end();
-            if (pending.trim()) {
-                lineNo += 1;
-                // 残余行同样受上限约束：恰好 N 行 + 一条无换行残余 → 截断且不入库
-                if (entries.length >= cap) {
-                    truncated = true;
-                } else {
-                    const entry = parseLine(pending, lineNo);
-                    if (entry) entries.push(entry);
-                    else badLines += 1;
-                }
-            }
-        }
-    } catch (e) {
-        if (!streamError) throw e;   // 非流错误（自身缺陷）→ 不吞
-    }
+        return undefined;
+    };
+
+    const onSlice = (no, bytes) => {
+        if (onProgress) onProgress({ lines: no, entries: entries.length, bytes });
+    };
+
+    await forEachLine(filePath, stats, onLine, onSlice);
 
     return {
         name,
@@ -317,8 +479,8 @@ async function scanFile(filePath, name, cap, onProgress) {
         badLines,
         truncated,
         scanMs: Date.now() - started,
-        produced,                    // 解压产出字节数（判 unreadable 用）
-        error: streamError ? streamError.message : undefined,  // 解压/读盘错误原因
+        produced: stats.produced,    // 解压产出字节数（判 unreadable 用）
+        error: stats.error ? stats.error.message : undefined,  // 解压/读盘错误原因
     };
 }
 
@@ -365,7 +527,9 @@ async function openArchive(dir, name, opts = {}) {
         let running = inflight.get(key);
         if (!running) {
             const onProgress = typeof o.onProgress === 'function' ? o.onProgress : null;
-            running = scanFile(filePath, name, cap, onProgress)
+            // 扫描时顺带把记录原文入环形缓冲（详情秒回用）
+            const ring = { path: filePath, version: versionOf(st) };
+            running = scanFile(filePath, name, cap, onProgress, ring)
                 .then((res) => { cacheSet(key, res); return res; })
                 .finally(() => { inflight.delete(key); });
             inflight.set(key, running);
@@ -376,6 +540,81 @@ async function openArchive(dir, name, opts = {}) {
     return { ...resultCopy(scan), state: stateOf(scan, isActive) };
 }
 
+// ---------------------------------------------------------------------------
+// 取整行记录（缓冲命中 / 重扫定位）
+// ---------------------------------------------------------------------------
+
+/**
+ * 重扫定位到某一行：流式解压、逐行计数，到目标行即停。
+ * 前面的行**只做字节跳过**：不解码、不 JSON.parse（简报硬要求）。
+ * 扫完未到目标行 → null。
+ */
+async function rescanRawLine(filePath, target) {
+    const stats = { produced: 0, error: null };
+    let found = null;
+    await forEachLine(filePath, stats, (no, buf) => {
+        if (no === target) {
+            found = { text: buf.toString('utf8'), bytes: buf.length };
+            return false;         // 命中即停：不再解压后面的内容
+        }
+        return undefined;         // 前面的行只做字节跳过
+    });
+    return found;
+}
+
+/**
+ * 取归档里某行的**完整记录**（含 body）。
+ *   缓冲命中 → 直接 JSON.parse 该行原文（秒回，不再读盘）；
+ *   缓冲未命中 → 重扫到该行（前面的行只做字节跳过），结果写回缓冲。
+ * 行号不存在 / 文件不存在 → null；文件名非法 → 抛错（杜绝路径穿越）。
+ */
+async function getArchiveRecord(dir, name, line) {
+    if (typeof dir !== 'string' || !dir) {
+        throw new Error(`非法抓包目录: ${String(dir)}`);
+    }
+    if (typeof name !== 'string' || !CAPTURE_NAME_RE.test(name)) {
+        throw new Error(`非法抓包文件名: ${String(name)}`);
+    }
+    const target = typeof line === 'number' ? line : Number(line);
+    if (!Number.isInteger(target) || target < 1) return null;
+    const filePath = path.join(dir, name);
+    let st;
+    try {
+        st = await fsp.stat(filePath);
+    } catch (e) {
+        if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return null;   // 文件不存在
+        throw e;
+    }
+    const version = versionOf(st);
+    // 缓冲命中：秒回（不读盘）
+    const cached = ringLookup(filePath, version, target);
+    if (cached !== null) {
+        return fullParse(cached);
+    }
+    // 未命中：重扫定位到该行
+    const raw = await rescanRawLine(filePath, target);
+    if (!raw) return null;
+    const rec = fullParse(raw.text);
+    if (!rec) return null;
+    ringPush(filePath, version, target, raw.text, raw.bytes);   // 写回缓冲（下次秒回）
+    return rec;
+}
+
+/**
+ * 在索引条目里按记录 id 找行号（(file, id) → line 的映射）。
+ * 命中 → 行号；未命中 → null。
+ */
+function findLineById(entries, id) {
+    if (!Array.isArray(entries)) return null;
+    const target = typeof id === 'number' ? id : Number(id);
+    if (!Number.isFinite(target)) return null;
+    for (const e of entries) {
+        if (!e || e.id === null || e.id === undefined) continue;
+        if (Number(e.id) === target) return e.line;
+    }
+    return null;
+}
+
 module.exports = {
     // 纯路径解析（转出 capture.js 的只读版：只解析路径，绝不 mkdir）
     resolveCaptureDirPath,
@@ -383,4 +622,6 @@ module.exports = {
     makeName,
     // 文件枚举 + 元数据索引扫描
     listCaptureFiles, openArchive,
+    // 取整行记录（缓冲命中/重扫）+ 按 id 定位行号
+    getArchiveRecord, findLineById,
 };

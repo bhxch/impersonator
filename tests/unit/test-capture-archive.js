@@ -20,6 +20,16 @@ const mkDir = () => {
 };
 after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
 
+// 统计抓包文件的读盘次数：环形缓冲命中与"重扫"的唯一外部可见差异
+// （命中即秒回 → 不再 createReadStream）
+async function withReadCount(fn) {
+    const orig = fs.createReadStream;
+    let n = 0;
+    fs.createReadStream = function (...args) { n += 1; return orig.apply(fs, args); };
+    try { await fn(); } finally { fs.createReadStream = orig; }
+    return n;
+}
+
 // 写原始文本（异常形态用：坏行/空行）
 function writeRaw(dir, name, text) {
     const zstd = zlib.createZstdCompress();
@@ -386,3 +396,164 @@ test('扫描分片让出事件循环, 不得整体阻塞', async () => {
     assert.strictEqual(r.entries.length, 1000);
     assert.ok(yields >= 5, `每 200 行让出一次 → 1000 行至少 5 次, 实得 ${yields}`);
 });
+
+// ---------------------------------------------------------------------------
+// T11：环形缓冲、按 id 定位与取行
+// ---------------------------------------------------------------------------
+
+test('getArchiveRecord 返回指定行的完整记录', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1), REC(2), REC(3)]);
+    const rec = await archive.getArchiveRecord(dir, 'capture-20261206-001.zst', 2);
+    assert.strictEqual(rec.id, 2);
+    assert.strictEqual(rec.responseBody, 'cde');
+});
+
+test('findLineById 命中正确行', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1), REC(2), REC(3)]);
+    const r = await archive.openArchive(dir, 'capture-20261206-001.zst', {});
+    assert.strictEqual(archive.findLineById(r.entries, 3), 3);
+    assert.strictEqual(archive.findLineById(r.entries, 999), null);
+});
+
+test('环形缓冲命中与重扫两条路径返回同一条记录', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1), REC(2), REC(3)]);
+    await archive.openArchive(dir, 'capture-20261206-001.zst', {});   // 建索引并填缓冲
+    const hit = await archive.getArchiveRecord(dir, 'capture-20261206-001.zst', 3);  // 缓冲命中
+    assert.strictEqual(hit.id, 3);
+    // 未命中路径（重扫）必须给出同一条记录
+    const dir2 = mkDir();
+    await writeCapture(dir2, 'capture-20261206-001.zst', [REC(1), REC(2), REC(3)]);
+    const rescanned = await archive.getArchiveRecord(dir2, 'capture-20261206-001.zst', 3);
+    assert.deepStrictEqual(hit, rescanned);
+});
+
+test('缓冲命中不再读盘（详情秒回）', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1), REC(2), REC(3)]);
+    await archive.openArchive(dir, 'capture-20261206-001.zst', {});   // 建索引并填缓冲
+    const reads = await withReadCount(async () => {
+        const rec = await archive.getArchiveRecord(dir, 'capture-20261206-001.zst', 2);
+        assert.strictEqual(rec.id, 2);
+    });
+    assert.strictEqual(reads, 0, '缓冲命中不得再打开文件');
+});
+
+test('缓冲未命中时重扫到该行', async () => {
+    const dir = mkDir();
+    const records = [];
+    for (let i = 1; i <= 100; i++) records.push(REC(i));
+    await writeCapture(dir, 'capture-20261206-001.zst', records);
+    await archive.openArchive(dir, 'capture-20261206-001.zst', {});   // 缓冲只留最近 64 条
+    const rec = await archive.getArchiveRecord(dir, 'capture-20261206-001.zst', 1);  // 早已被淘汰 → 重扫
+    assert.strictEqual(rec.id, 1);
+    assert.strictEqual(rec.path, '/p1');
+});
+
+test('getArchiveRecord 行号不存在返回 null', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1), REC(2)]);
+    assert.strictEqual(await archive.getArchiveRecord(dir, 'capture-20261206-001.zst', 99), null);
+    assert.strictEqual(await archive.getArchiveRecord(dir, 'capture-20261206-001.zst', 0), null);
+});
+
+test('getArchiveRecord 文件不存在返回 null', async () => {
+    const dir = mkDir();
+    assert.strictEqual(await archive.getArchiveRecord(dir, 'capture-20261206-009.zst', 1), null);
+});
+
+test('getArchiveRecord 非法文件名抛错（杜绝路径穿越）', async () => {
+    const dir = mkDir();
+    fs.writeFileSync(path.join(dir, 'secret.zst'), 'x');
+    await assert.rejects(() => archive.getArchiveRecord(dir, '../secret.zst', 1), /抓包文件名/);
+    await assert.rejects(() => archive.getArchiveRecord(dir, 'secret.zst', 1), /抓包文件名/);
+});
+
+test('文件改写后不得返回旧缓冲里的内容', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1)]);
+    await archive.openArchive(dir, 'capture-20261206-001.zst', {});
+    // 改写文件（内容长度不同 → size 变 → 环形缓冲的键失效）
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1, { path: '/p1-rewritten-longer' })]);
+    const rec = await archive.getArchiveRecord(dir, 'capture-20261206-001.zst', 1);
+    assert.strictEqual(rec.path, '/p1-rewritten-longer', '旧缓冲内容不得返回');
+});
+
+test('重扫只解析目标行：前面的行不 JSON.parse', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1), REC(2), REC(3)]);
+    const origParse = JSON.parse;
+    let wholeLine = 0;
+    JSON.parse = function (text, ...rest) {
+        if (typeof text === 'string' && text.includes(',"requestBody":')) wholeLine += 1;
+        return origParse.call(JSON, text, ...rest);
+    };
+    let rec;
+    try {
+        rec = await archive.getArchiveRecord(dir, 'capture-20261206-001.zst', 3);
+    } finally {
+        JSON.parse = origParse;
+    }
+    assert.strictEqual(rec.id, 3);
+    assert.strictEqual(wholeLine, 1, '重扫只应解析目标行');
+});
+
+test('重扫分片让出事件循环, 不得整体阻塞', async () => {
+    const dir = mkDir();
+    const records = [];
+    for (let i = 1; i <= 1000; i++) records.push(REC_T15(i));
+    await writeCapture(dir, 'capture-20261206-001.zst', records);
+    const origImmediate = globalThis.setImmediate;
+    let yields = 0;
+    globalThis.setImmediate = function (fn, ...args) {
+        yields += 1;
+        return origImmediate(fn, ...args);
+    };
+    let rec;
+    try {
+        rec = await archive.getArchiveRecord(dir, 'capture-20261206-001.zst', 1000);
+    } finally {
+        globalThis.setImmediate = origImmediate;
+    }
+    assert.strictEqual(rec.id, 1000);
+    assert.ok(yields >= 4, `每 200 行让出一次 → 1000 行至少 4 次, 实得 ${yields}`);
+});
+
+test('扫描与重扫的行号口径一致（空行占号 / 末尾无换行残余）', async () => {
+    // 行号是"按行号取记录"的唯一依据：扫描器（建索引）与重扫（取行）必须同口径。
+    // 口径：每个 '\n' 结尾的段占一个号（空行也占），末尾无换行的残余段非空白才占号。
+    const dir = mkDir();
+    const name = 'capture-20261206-001.zst';
+    const raw = `{"id":1}\n\n{"id":2}\n{"id":3}`;   // 空行 + 末尾无换行残余
+    await writeRaw(dir, name, raw);
+    const r = await archive.openArchive(dir, name, {});
+    assert.deepStrictEqual(r.entries.map((e) => e.line), [1, 3, 4]);
+    // 逐行重扫，行号 → id 必须与扫描完全一致
+    const seen = [];
+    for (let ln = 1; ln <= r.total + 1; ln++) {
+        const rec = await archive.getArchiveRecord(dir, name, ln);
+        if (rec) seen.push([ln, rec.id]);
+    }
+    assert.deepStrictEqual(seen, [[1, 1], [3, 2], [4, 3]]);
+});
+
+test('缓冲的文件数上限生效（最久未用的文件缓冲被逐出）', async () => {
+    // 归档文件天天滚动，缓冲不得无限增长：只保留最近 8 个文件的原文。
+    const dir = mkDir();
+    const names = [];
+    for (let i = 1; i <= 10; i++) {
+        const n = `capture-20261206-${String(i).padStart(3, '0')}.zst`;
+        names.push(n);
+        await writeCapture(dir, n, [REC(1)]);
+        await archive.openArchive(dir, n, {});   // 每个文件各填一份缓冲
+    }
+    const first = names[0];
+    const reads = await withReadCount(async () => {
+        const rec = await archive.getArchiveRecord(dir, first, 1);
+        assert.strictEqual(rec.id, 1);
+    });
+    assert.strictEqual(reads, 1, '最早的缓冲已被逐出 → 必须重扫');
+});
+
