@@ -446,10 +446,49 @@ test('缓冲未命中时重扫到该行', async () => {
     const records = [];
     for (let i = 1; i <= 100; i++) records.push(REC(i));
     await writeCapture(dir, 'capture-20261206-001.zst', records);
-    await archive.openArchive(dir, 'capture-20261206-001.zst', {});   // 缓冲只留最近 64 条
+    await archive.openArchive(dir, 'capture-20261206-001.zst', {});   // 缓冲只留最近访问的 64 条
     const rec = await archive.getArchiveRecord(dir, 'capture-20261206-001.zst', 1);  // 早已被淘汰 → 重扫
     assert.strictEqual(rec.id, 1);
     assert.strictEqual(rec.path, '/p1');
+});
+
+test('每文件 64 条上限：第 37 行仍在缓冲，第 36 行已被淘汰', async () => {
+    // 护栏用例：断言**淘汰行为**（读盘次数），不是断言取到的值——
+    // 上限一旦失效（常量被改大），被淘汰的行会变成缓冲命中 → 本用例必须变红。
+    const dir = mkDir();
+    const name = 'capture-20261206-001.zst';
+    const records = [];
+    for (let i = 1; i <= 100; i++) records.push(REC(i));
+    await writeCapture(dir, name, records);
+    await archive.openArchive(dir, name, {});   // 缓冲留最近访问的 64 条 = 第 37..100 行
+    // 先验仍在缓冲的那行（命中不改缓冲，故不影响下一条断言）
+    const kept = await withReadCount(async () => {
+        const rec = await archive.getArchiveRecord(dir, name, 37);
+        assert.strictEqual(rec.id, 37);
+    });
+    assert.strictEqual(kept, 0, '第 37 行仍在缓冲 → 不得读盘');
+    // 再验已淘汰的那行：必须重扫
+    const dropped = await withReadCount(async () => {
+        const rec = await archive.getArchiveRecord(dir, name, 36);
+        assert.strictEqual(rec.id, 36);
+    });
+    assert.strictEqual(dropped, 1, '第 36 行应已被 64 条上限淘汰 → 必须重扫');
+});
+
+test('全局 16MB 明文上限：超出后早期行已被淘汰', async () => {
+    // 护栏用例：把 RING_MAX_BYTES 改大（上限失效）时本用例必须变红。
+    const dir = mkDir();
+    const name = 'capture-20261206-001.zst';
+    const big = 'z'.repeat(1024 * 1024);       // 1MB/条
+    const records = [];
+    for (let i = 1; i <= 20; i++) records.push({ id: i, path: `/p${i}`, responseBody: big });
+    await writeCapture(dir, name, records);    // 明文 20MB > 16MB 上限
+    await archive.openArchive(dir, name, {});
+    const dropped = await withReadCount(async () => {
+        const rec = await archive.getArchiveRecord(dir, name, 1);
+        assert.strictEqual(rec.id, 1);
+    });
+    assert.strictEqual(dropped, 1, '第 1 行应已被 16MB 上限淘汰 → 必须重扫');
 });
 
 test('getArchiveRecord 行号不存在返回 null', async () => {
@@ -555,5 +594,51 @@ test('缓冲的文件数上限生效（最久未用的文件缓冲被逐出）',
         assert.strictEqual(rec.id, 1);
     });
     assert.strictEqual(reads, 1, '最早的缓冲已被逐出 → 必须重扫');
+});
+
+test('扫描器与取记录口径一致：整行残缺的行点开不得 404', async () => {
+    // T15 字段序（字节数在 body 之前）下，快路径会成功——但整行可能已被截断。
+    // 扫描器会把它索引进列表；取行也必须给得出内容，
+    // 否则归档列表里有一行，点开却是 404（列表与详情口径不一致）。
+    const dir = mkDir();
+    const name = 'capture-20261206-001.zst';
+    const good = JSON.stringify(REC_T15(1)) + '\n';
+    const broken = JSON.stringify(REC_T15(2)).slice(0, -30) + '\n';   // 尾部截掉 30 字节
+    await writeRaw(dir, name, good + broken);
+    const r = await archive.openArchive(dir, name, {});
+    assert.strictEqual(r.indexed, 2, '快路径成功 → 该行仍入索引');
+    assert.strictEqual(r.badLines, 0);
+    // 路径一：缓冲命中
+    const hit = await archive.getArchiveRecord(dir, name, 2);
+    assert.ok(hit, '缓冲命中路径：列表里有这行 → 点开必须给得出记录（不得 404）');
+    assert.strictEqual(hit.id, 2);
+    // 路径二：缓冲未命中 → 重扫（同一内容另置一份，该路径缓冲里没有它）
+    const dir2 = mkDir();
+    await writeRaw(dir2, name, good + broken);
+    const rescanned = await archive.getArchiveRecord(dir2, name, 2);
+    assert.ok(rescanned, '重扫路径：同样不得 404');
+    assert.strictEqual(rescanned.id, 2);
+});
+
+test('行号 / 记录 id 只接受有限正整数', async () => {
+    const dir = mkDir();
+    const name = 'capture-20261206-001.zst';
+    await writeCapture(dir, name, [REC(1)]);
+    // true / 数组 / 浮点 / 负数 / 空串 → 一律按"不存在"处理，
+    // 不得像 Number(true) === 1 那样静默选中第 1 行
+    for (const bad of [true, ['3'], 1.5, -1, '', ' ', null, undefined, {}, NaN, Infinity]) {
+        assert.strictEqual(await archive.getArchiveRecord(dir, name, bad), null,
+            `行号入参 ${JSON.stringify(bad)} 应被拒`);
+    }
+    // 数字字符串仍可用（查询串形态）
+    const rec = await archive.getArchiveRecord(dir, name, '1');
+    assert.strictEqual(rec.id, 1);
+    // findLineById 同口径
+    const r = await archive.openArchive(dir, name, {});
+    assert.strictEqual(archive.findLineById(r.entries, '1'), 1);
+    for (const bad of [true, ['1'], 0, -1, '', null, undefined, {}, NaN]) {
+        assert.strictEqual(archive.findLineById(r.entries, bad), null,
+            `id 入参 ${JSON.stringify(bad)} 应被拒`);
+    }
 });
 

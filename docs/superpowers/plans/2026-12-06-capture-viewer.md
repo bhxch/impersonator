@@ -1389,7 +1389,7 @@ LRU 索引缓存。"
 - Produces: `src/capture-archive.js` 新增导出
   - `getArchiveRecord(dir, name, line)` → Promise<记录对象 | null>
   - `findLineById(entries, id)` → `line | null`
-  - 环形缓冲:每个已扫描文件保留最近 64 条原始行文本,总字节上限 16MB。
+  - 环形缓冲:每个已扫描文件保留最近访问的 64 条原始行文本,总字节上限 16MB。
 
 - [ ] **Step 1: 写失败的测试**
 
@@ -1446,7 +1446,7 @@ git add src/capture-archive.js tests/unit/test-capture-archive.js
 git commit -m "feat(archive): 环形缓冲、按 id 定位与取行
 
 why: 点开某条记录要能秒回；但 zstd 单帧流不能随机定位，缓冲未命中时只能重扫。
-what: 每文件保留最近 64 条原始行（16MB 上限）；getArchiveRecord 缓冲命中
+what: 每文件保留最近访问的 64 条原始行（16MB 上限）；getArchiveRecord 缓冲命中
 直取、未命中重扫定位；findLineById 提供 (file,id)→line 映射。"
 ```
 

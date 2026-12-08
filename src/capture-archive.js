@@ -6,7 +6,7 @@
 //   2. 扫描器（openArchive）：异步分片解压，逐行抽出轻量元数据（绝不带 body）；
 //   3. 索引缓存：按「文件路径|字节数|mtimeMs|索引上限」缓存，LRU 上限 8 个文件；
 //      缓存只存文件派生量——state 按每次调用现算（活动文件滚动后不得挂"正在写入"）。
-//   4. 环形缓冲：每个已扫文件留最近 64 条记录原文（明文总量上限 16MB，FIFO 丢最旧）；
+//   4. 环形缓冲：每个文件留**最近访问**的 64 条记录原文（明文总量上限 16MB，FIFO 丢最旧）；
 //      取整行记录（getArchiveRecord）先查缓冲（秒回），未命中才重扫定位到该行。
 //
 // 硬约束（spec §7.2）：
@@ -164,9 +164,31 @@ function buildEntry(rec, line) {
     return entry;
 }
 
-// 一行文本 → 归档条目；两次 parse 都失败返回 null（计坏行）
+/**
+ * 一行记录 → 解析结果（**"这行算不算数"的唯一定义处**）。
+ *
+ *   preferFull=false（扫描器用）：快路径优先——只解析元数据前缀，body 一字节不碰。
+ *   preferFull=true（取行用）：整行优先——要的是完整记录（含 body）；
+ *     整行残缺（被截断）时退回快路径，与列表条目同源：
+ *     宁可少几个字段，也不得"列表里有一行、点开却是 404"。
+ *
+ * 两条路径的**接受口径相同**：fast/full 任一路解析成功即算有效记录。
+ * （T15 字段序下快路径会成功而整行可能残缺——口径不统一就会出现上述 404。）
+ */
+function parseRecord(text, preferFull) {
+    if (preferFull) {
+        const full = fullParse(text);
+        if (full) return full;
+        return fastParse(text);
+    }
+    const fast = fastParse(text);
+    if (fast) return fast;
+    return fullParse(text);
+}
+
+// 一行文本 → 归档条目；两路 parse 都失败返回 null（计坏行）
 function parseLine(text, line) {
-    const rec = fastParse(text) || fullParse(text);
+    const rec = parseRecord(text, false);
     return rec ? buildEntry(rec, line) : null;
 }
 
@@ -320,9 +342,13 @@ async function forEachLine(filePath, stats, onLine, onSlice) {
 // 环形缓冲（记录原文 → 详情秒回）
 // ---------------------------------------------------------------------------
 
-// 每个文件保留的最近记录条数（超出按 FIFO 丢最旧）
+// 每个文件保留**最近访问**的记录条数（超出按 FIFO 丢最旧）。
+// 注意：口径是"最近访问"而非"最近扫到"——重扫写回一条旧行也算一次访问，
+// 会把该行顶到 FIFO 队尾（等于按访问序保留，见 ringPush）。
 const RING_MAX_LINES = 64;
-// 环形缓冲的明文总字节上限（body 明文只在进程内存暂存，超限按 FIFO 丢最旧）
+// 环形缓冲的明文总字节上限（body 明文只在进程内存暂存，超限按 FIFO 丢最旧）。
+// 记账用原始 UTF-8 字节数；V8 里只要字符串含一个非 Latin-1 字符就整串按双字节存，
+// 故实际内存占用最坏约为记账值的 2 倍（16MB 记账 → 有效上限约 32MB）。
 const RING_MAX_BYTES = 16 * 1024 * 1024;
 // 同时保留缓冲的文件数上限（LRU）——归档文件天天滚动，缓冲不得无限增长
 const RING_MAX_FILES = 8;
@@ -344,6 +370,25 @@ function versionOf(st) {
     return `${st.size}|${st.mtimeMs}`;
 }
 
+/**
+ * 行号/记录 id 归一：只接受**有限正整数**。
+ * 数字字符串（查询串形态 '3'）先归一为数字；true、数组、对象等一律拒绝——
+ * 否则 Number(true) === 1 会静默选中第 1 行。
+ * 不合法 → null（调用方按"不存在"处理）。
+ */
+function toPositiveInt(v) {
+    if (typeof v === 'number') {
+        return Number.isSafeInteger(v) && v > 0 ? v : null;
+    }
+    if (typeof v === 'string') {
+        const t = v.trim();
+        if (!/^\d+$/.test(t)) return null;
+        const n = Number(t);
+        return Number.isSafeInteger(n) && n > 0 ? n : null;
+    }
+    return null;
+}
+
 // 取某行的原文（版本不符视为未命中——文件已改写）
 function ringLookup(filePath, version, line) {
     const buf = ringBuffers.get(filePath);
@@ -362,7 +407,8 @@ function oldestRingKey() {
     return bestKey;
 }
 
-// 写入一条记录原文（同一行号只留一份；超条数/字节上限按 FIFO 丢最旧）
+// 写入一条记录原文（同一行号只留一份；超条数/字节上限按 FIFO 丢最旧）。
+// 写入即算一次**访问**：该行被顶到 FIFO 队尾——缓冲实质是"最近访问的 N 条"。
 function ringPush(filePath, version, line, text, bytes) {
     let buf = ringBuffers.get(filePath);
     if (!buf || buf.version !== version) {
@@ -564,9 +610,12 @@ async function rescanRawLine(filePath, target) {
 
 /**
  * 取归档里某行的**完整记录**（含 body）。
- *   缓冲命中 → 直接 JSON.parse 该行原文（秒回，不再读盘）；
+ *   缓冲命中 → 直接解析该行原文（秒回，不再读盘）；
  *   缓冲未命中 → 重扫到该行（前面的行只做字节跳过），结果写回缓冲。
  * 行号不存在 / 文件不存在 → null；文件名非法 → 抛错（杜绝路径穿越）。
+ *
+ * 解析口径与扫描器一致（见 parseRecord）：整行残缺时退回快路径，
+ * 保证"列表里有的行，点开就有内容"，不会 404。
  */
 async function getArchiveRecord(dir, name, line) {
     if (typeof dir !== 'string' || !dir) {
@@ -575,8 +624,8 @@ async function getArchiveRecord(dir, name, line) {
     if (typeof name !== 'string' || !CAPTURE_NAME_RE.test(name)) {
         throw new Error(`非法抓包文件名: ${String(name)}`);
     }
-    const target = typeof line === 'number' ? line : Number(line);
-    if (!Number.isInteger(target) || target < 1) return null;
+    const target = toPositiveInt(line);
+    if (target === null) return null;
     const filePath = path.join(dir, name);
     let st;
     try {
@@ -589,12 +638,12 @@ async function getArchiveRecord(dir, name, line) {
     // 缓冲命中：秒回（不读盘）
     const cached = ringLookup(filePath, version, target);
     if (cached !== null) {
-        return fullParse(cached);
+        return parseRecord(cached, true);
     }
     // 未命中：重扫定位到该行
     const raw = await rescanRawLine(filePath, target);
     if (!raw) return null;
-    const rec = fullParse(raw.text);
+    const rec = parseRecord(raw.text, true);
     if (!rec) return null;
     ringPush(filePath, version, target, raw.text, raw.bytes);   // 写回缓冲（下次秒回）
     return rec;
@@ -606,8 +655,8 @@ async function getArchiveRecord(dir, name, line) {
  */
 function findLineById(entries, id) {
     if (!Array.isArray(entries)) return null;
-    const target = typeof id === 'number' ? id : Number(id);
-    if (!Number.isFinite(target)) return null;
+    const target = toPositiveInt(id);
+    if (target === null) return null;
     for (const e of entries) {
         if (!e || e.id === null || e.id === undefined) continue;
         if (Number(e.id) === target) return e.line;
