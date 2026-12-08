@@ -642,3 +642,277 @@ test('行号 / 记录 id 只接受有限正整数', async () => {
     }
 });
 
+// ---------------------------------------------------------------------------
+// T12：正文关键词搜索
+// ---------------------------------------------------------------------------
+
+test('搜索命中行号与片段,大小写不敏感', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [
+        REC(1, { requestBody: '{"q":"Hello World"}' }),
+        REC(2, { requestBody: '{"q":"无关"}' }),
+    ]);
+    const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'hello', { side: 'both' });
+    assert.strictEqual(r.hits.length, 1);
+    assert.strictEqual(r.hits[0].line, 1);
+    assert.ok(r.hits[0].snippet.includes('Hello World'));
+});
+
+test('搜索可限定侧', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [
+        REC(1, { requestBody: 'needle', responseBody: 'haystack' }),
+    ]);
+    const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'needle', { side: 'request' });
+    assert.strictEqual(r.hits.length, 1);
+    assert.strictEqual(r.hits[0].side, 'request');
+    const r2 = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'needle', { side: 'response' });
+    assert.strictEqual(r2.hits.length, 0);
+});
+
+test('搜索命中片段取前后各 120 字符', async () => {
+    const dir = mkDir();
+    const body = 'x'.repeat(200) + 'NEEDLE' + 'y'.repeat(200);
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1, { requestBody: body })]);
+    const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'needle', { side: 'request' });
+    assert.strictEqual(r.hits.length, 1);
+    const s = r.hits[0].snippet;
+    assert.strictEqual(s.length, 120 + 6 + 120);
+    assert.ok(s.startsWith('x'.repeat(120)));
+    assert.ok(s.endsWith('y'.repeat(120)));
+});
+
+test('同一行多处命中只取前 3 处', async () => {
+    const dir = mkDir();
+    const body = 'needle needle needle needle needle';
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1, { requestBody: body })]);
+    const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'needle', { side: 'request' });
+    assert.strictEqual(r.hits.length, 3, '同一行至多 3 处命中');
+    assert.ok(r.hits.every((h) => h.line === 1 && h.side === 'request'));
+});
+
+test('四侧各自可搜,缺失的侧不影响其他侧', async () => {
+    const dir = mkDir();
+    const name = 'capture-20261206-001.zst';
+    await writeCapture(dir, name, [
+        REC(1, {
+            requestBody: 'rq-NEEDLE', upstreamRequestBody: 'uq-NEEDLE',
+            responseBody: 'rs-NEEDLE', clientResponseBody: 'cr-NEEDLE',
+        }),
+    ]);
+    for (const [side, mark] of [['request', 'rq-'], ['upstreamRequest', 'uq-'],
+        ['response', 'rs-'], ['clientResponse', 'cr-']]) {
+        const r = await archive.searchArchive(dir, name, 'needle', { side });
+        assert.strictEqual(r.hits.length, 1, `${side} 侧应命中`);
+        assert.strictEqual(r.hits[0].side, side);
+        assert.ok(r.hits[0].snippet.includes(mark));
+    }
+    // 记录里没有 clientResponseBody（T15 未落地）→ 该侧无命中,其它侧照常
+    await writeCapture(dir, name, [REC(1, { requestBody: 'rq-NEEDLE' })]);
+    const r2 = await archive.searchArchive(dir, name, 'needle', { side: 'both' });
+    assert.strictEqual(r2.hits.length, 1);
+    assert.strictEqual(r2.hits[0].side, 'request');
+});
+
+test('命中条目上限 200,超出置 truncated', async () => {
+    const dir = mkDir();
+    const records = [];
+    for (let i = 1; i <= 250; i++) records.push(REC(i, { requestBody: 'needle' }));
+    await writeCapture(dir, 'capture-20261206-001.zst', records);
+    const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'needle', { side: 'request' });
+    assert.strictEqual(r.hits.length, 200);
+    assert.strictEqual(r.truncated, true);
+    assert.strictEqual(r.total, 250, 'total 记全文件命中数');
+});
+
+test('命中数未超上限时不置 truncated', async () => {
+    const dir = mkDir();
+    const records = [];
+    for (let i = 1; i <= 3; i++) records.push(REC(i, { requestBody: 'needle' }));
+    await writeCapture(dir, 'capture-20261206-001.zst', records);
+    const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'needle', { side: 'request' });
+    assert.strictEqual(r.hits.length, 3);
+    assert.strictEqual(r.truncated, false);
+    assert.strictEqual(r.total, 3);
+});
+
+test('limit 可调小返回条数,但不得越过硬上限 200', async () => {
+    const dir = mkDir();
+    const records = [];
+    for (let i = 1; i <= 250; i++) records.push(REC(i, { requestBody: 'needle' }));
+    await writeCapture(dir, 'capture-20261206-001.zst', records);
+    const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'needle',
+        { side: 'request', limit: 10 });
+    assert.strictEqual(r.hits.length, 10);
+    assert.strictEqual(r.truncated, true);
+    const r2 = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'needle',
+        { side: 'request', limit: 9999 });
+    assert.strictEqual(r2.hits.length, 200, '硬上限 200 不得被 limit 越过');
+});
+
+test('side 缺省/非法值均回落 both', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [
+        REC(1, { requestBody: 'rq-NEEDLE', responseBody: 'rs-NEEDLE' }),
+    ]);
+    const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'needle', {});
+    assert.strictEqual(r.hits.length, 2);
+    const r2 = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'needle', { side: '乱填' });
+    assert.strictEqual(r2.hits.length, 2);
+});
+
+test('空关键词不命中任何记录', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1, { requestBody: 'needle' })]);
+    const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', '', { side: 'both' });
+    assert.deepStrictEqual(r, { hits: [], total: 0, truncated: false });
+});
+
+test('搜索不做整行 JSON.parse:只单独取 body 字段', async () => {
+    const dir = mkDir();
+    const records = [];
+    for (let i = 1; i <= 20; i++) records.push(REC(i, { requestBody: 'x'.repeat(100) }));
+    await writeCapture(dir, 'capture-20261206-001.zst', records);
+    const origParse = JSON.parse;
+    let wholeLine = 0;
+    JSON.parse = function (text, ...rest) {
+        // 整行 parse 的文本里含 body 键;只取 body 字面量时不含
+        if (typeof text === 'string' && text.includes(',"requestBody":')) wholeLine += 1;
+        return origParse.call(JSON, text, ...rest);
+    };
+    let r;
+    try {
+        r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'zzz', { side: 'both' });
+    } finally {
+        JSON.parse = origParse;
+    }
+    assert.strictEqual(r.hits.length, 0);
+    assert.strictEqual(wholeLine, 0, '搜索不得整行 JSON.parse');
+});
+
+test('搜索分片让出事件循环, 不得整体阻塞', async () => {
+    const dir = mkDir();
+    const records = [];
+    for (let i = 1; i <= 1000; i++) records.push(REC(i, { requestBody: 'x'.repeat(50) }));
+    await writeCapture(dir, 'capture-20261206-001.zst', records);
+    const origImmediate = globalThis.setImmediate;
+    let yields = 0;
+    globalThis.setImmediate = function (fn, ...args) {
+        yields += 1;
+        return origImmediate(fn, ...args);
+    };
+    let r;
+    try {
+        r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'needle', { side: 'both' });
+    } finally {
+        globalThis.setImmediate = origImmediate;
+    }
+    assert.strictEqual(r.hits.length, 0);
+    assert.ok(yields >= 4, `每 200 行让出一次 → 1000 行至少 4 次, 实得 ${yields}`);
+});
+
+test('搜索不缓存结果: 每次都重新扫盘', async () => {
+    const dir = mkDir();
+    const name = 'capture-20261206-001.zst';
+    await writeCapture(dir, name, [REC(1, { requestBody: 'needle' })]);
+    const reads = await withReadCount(async () => {
+        const a = await archive.searchArchive(dir, name, 'needle', { side: 'both' });
+        const b = await archive.searchArchive(dir, name, 'needle', { side: 'both' });
+        assert.strictEqual(a.hits.length, 1);
+        assert.strictEqual(b.hits.length, 1);
+    });
+    assert.strictEqual(reads, 2, '两次搜索应各自读盘一次（不得缓存搜索结果）');
+});
+
+test('搜索行号口径与归档索引一致（空行占号）', async () => {
+    const dir = mkDir();
+    const name = 'capture-20261206-001.zst';
+    await writeRaw(dir, name,
+        JSON.stringify(REC(1)) + '\n\n' + JSON.stringify(REC(2, { requestBody: 'needle' })) + '\n');
+    const r = await archive.searchArchive(dir, name, 'needle', { side: 'both' });
+    assert.deepStrictEqual(r.hits.map((h) => h.line), [3]);
+    const idx = await archive.openArchive(dir, name, {});
+    assert.deepStrictEqual(idx.entries.map((e) => e.line), [1, 3]);
+});
+
+test('搜索非法文件名抛错, 文件不存在抛错', async () => {
+    const dir = mkDir();
+    fs.writeFileSync(path.join(dir, 'secret.zst'), 'x');
+    await assert.rejects(() => archive.searchArchive(dir, '../secret.zst', 'x', {}), /抓包文件名/);
+    await assert.rejects(() => archive.searchArchive(dir, 'secret.zst', 'x', {}), /抓包文件名/);
+    await assert.rejects(() => archive.searchArchive(dir, 'capture-20261206-009.zst', 'x', {}), /ENOENT/);
+});
+
+test('搜索目录不存在时抛错且不建目录（只读侧）', async () => {
+    const dir = path.join(mkDir(), 'never-created');
+    await assert.rejects(() => archive.searchArchive(dir, 'capture-20261206-001.zst', 'x', {}));
+    assert.strictEqual(fs.existsSync(dir), false, '只读侧绝不 mkdir');
+});
+
+test('搜索损坏的抓包文件抛错（不得静默返回空结果）', async () => {
+    const dir = mkDir();
+    const name = 'capture-20261206-001.zst';
+    await writeCapture(dir, name, [REC(1, { requestBody: 'needle' })]);
+    const full = fs.readFileSync(path.join(dir, name));
+    fs.writeFileSync(path.join(dir, name), full.subarray(0, full.length - 4));
+    await assert.rejects(() => archive.searchArchive(dir, name, 'needle', { side: 'both' }), /不可读/);
+});
+
+test('搜索未收尾的抓包文件（0 字节）抛错', async () => {
+    // 压缩器从不 flush → 未收尾文件在盘上是 0 字节（spec §7.2）
+    const dir = mkDir();
+    const name = 'capture-20261206-001.zst';
+    fs.writeFileSync(path.join(dir, name), '');
+    await assert.rejects(() => archive.searchArchive(dir, name, 'needle', { side: 'both' }), /不可读/);
+});
+
+test('搜索按解码后的正文匹配（含转义与引号的 body）', async () => {
+    const dir = mkDir();
+    // 落盘后 body 是 JSON 字符串：引号被转义、反斜杠被转义
+    await writeCapture(dir, 'capture-20261206-001.zst', [
+        REC(1, { requestBody: 'say "hi"\nbye\\end' }),
+    ]);
+    const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'say "hi"', { side: 'request' });
+    assert.strictEqual(r.hits.length, 1, '关键词含引号时按解码后的正文匹配');
+    assert.ok(r.hits[0].snippet.includes('say "hi"'));
+    const r2 = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'hi', { side: 'request' });
+    assert.strictEqual(r2.hits.length, 1);
+    const r3 = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'bye\\end', { side: 'request' });
+    assert.strictEqual(r3.hits.length, 1, '关键词含反斜杠时按解码后的正文匹配');
+});
+
+test('body 内含形似字段名的内容不得干扰取字段', async () => {
+    const dir = mkDir();
+    // requestBody 的内容里带一个形似键名的片段：不得被当成真的字段边界
+    await writeCapture(dir, 'capture-20261206-001.zst', [
+        REC(1, { requestBody: '{"a":"x","requestBody":"decoy"}', responseBody: 'real-NEEDLE' }),
+    ]);
+    const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'needle', { side: 'both' });
+    assert.strictEqual(r.hits.length, 1);
+    assert.strictEqual(r.hits[0].side, 'response');
+    const r2 = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'decoy', { side: 'request' });
+    assert.strictEqual(r2.hits.length, 1, '正文里的 decoy 仍能搜到');
+});
+
+test('关键词按字面量匹配（正则元字符不得当模式）', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [
+        REC(1, { requestBody: 'a.b and axb' }),
+    ]);
+    const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'a.b', { side: 'request' });
+    assert.strictEqual(r.hits.length, 1, 'a.b 不得匹配 axb');
+    assert.ok(r.hits[0].snippet.includes('a.b'));
+    const r2 = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'a(b', { side: 'request' });
+    assert.strictEqual(r2.hits.length, 0);
+});
+
+test('T15 字段序（字节数在 body 之前）下搜索同样可用', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [
+        REC_T15(1, { requestBody: 'rq-NEEDLE', responseBody: 'rs-NEEDLE' }),
+    ]);
+    const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'needle', { side: 'both' });
+    assert.strictEqual(r.hits.length, 2);
+    assert.deepStrictEqual(r.hits.map((h) => h.side).sort(), ['request', 'response']);
+});
+

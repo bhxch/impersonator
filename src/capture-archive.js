@@ -8,6 +8,8 @@
 //      缓存只存文件派生量——state 按每次调用现算（活动文件滚动后不得挂"正在写入"）。
 //   4. 环形缓冲：每个文件留**最近访问**的 64 条记录原文（明文总量上限 16MB，FIFO 丢最旧）；
 //      取整行记录（getArchiveRecord）先查缓冲（秒回），未命中才重扫定位到该行。
+//   5. 关键词搜索（searchArchive）：全量异步分片扫盘，按侧别在 body 里做大小写不敏感的
+//      子串匹配，命中条目带行号与上下文片段。
 //
 // 硬约束（spec §7.2）：
 //   - 只读消费者：路径解析用 capture.resolveCaptureDirPath（纯路径版，绝不 mkdir）；
@@ -664,6 +666,207 @@ function findLineById(entries, id) {
     return null;
 }
 
+// ---------------------------------------------------------------------------
+// 正文关键词搜索
+// ---------------------------------------------------------------------------
+
+// 侧别 → 记录里的 body 字段名（四侧口径统一，spec §7.3）
+const SIDE_BODY_KEY = {
+    request: 'requestBody',
+    upstreamRequest: 'upstreamRequestBody',
+    response: 'responseBody',
+    clientResponse: 'clientResponseBody',
+};
+
+// side='both' 时的搜索侧别与遍历顺序（顺序固定 → 命中条目顺序可预期）
+const ALL_SIDES = ['request', 'upstreamRequest', 'response', 'clientResponse'];
+
+// 命中条目上限（hits 最多 200 条）
+const MAX_SEARCH_HITS = 200;
+// 同一行最多取前 3 处命中（防止一条记录刷屏）
+const MAX_HITS_PER_LINE = 3;
+// 片段上下文长度：命中位置前后各 120 字符（不足则取到边界）
+const SNIPPET_CONTEXT = 120;
+
+// JSON 字符串字面量（sticky）：从 lastIndex 处起匹配一个完整的带引号字符串。
+// body 内部的引号被转义成 \"，不会提前收尾；行被截断（字面量未闭合）则匹配不上。
+// 注：带 lastIndex 的正则有共享状态 → 每次搜索各建一个（见 searchArchive）。
+function makeStringLiteralRe() {
+    return /"(?:[^"\\]|\\.)*"/y;
+}
+
+// 正则元字符转义（关键词当字面量匹配，不当模式）
+function escapeRegExp(s) {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * 关键词是否"原样可搜"：不含 JSON 会转义的字符（" \ 控制字符）与落单代理项。
+ *
+ * 这类关键词在**原始行文本**里必然原样出现（body 只是 JSON 转义，不改字母本身），
+ * 于是可以先在原文上粗筛——整行搜不到就不必去解 body（body 可达 MB 级）。
+ * 含转义字符的关键词不能这样粗筛（原文里是 \" 而非 "），只能逐侧解码后精确匹配。
+ */
+function isPlainTerm(q) {
+    for (let i = 0; i < q.length; i++) {
+        const c = q.charCodeAt(i);
+        if (c === 0x22 || c === 0x5c || c < 0x20) return false;   // " \ 与控制字符
+        if (c >= 0xd800 && c <= 0xdbff) {                            // 高代理项：必须成对
+            const n = q.charCodeAt(i + 1);
+            if (!(n >= 0xdc00 && n <= 0xdfff)) return false;
+            i++;
+        } else if (c >= 0xdc00 && c <= 0xdfff) {
+            return false;                                              // 落单低代理项
+        }
+    }
+    return true;
+}
+
+/**
+ * 在一行原始 JSON 文本里定位某个 body 字段的字符串字面量区间。
+ *
+ * 返回 { start, end }（text 下标，指向**含首尾引号**的字面量）→ 正文为
+ * text.slice(start + 1, end - 1)。字段缺失 / 值不是字符串 / 行被截断 → null。
+ *
+ * 只认**键位置**：字面量前必须是 { 或 ,。body 内容里的形似片段（`\"requestBody\":`）
+ * 前面是反斜杠，不会被误当成键。
+ *
+ * **不做整行 JSON.parse**：只定位需要的那个 body 字段——省掉元数据与其它侧的解码。
+ */
+function findBodyLiteral(text, key, literalRe) {
+    const needle = `"${key}":`;
+    let from = 0;
+    for (;;) {
+        const at = text.indexOf(needle, from);
+        if (at < 0) return null;
+        from = at + needle.length;
+        // 键位置校验：跳过空白后必须是 { 或 ,
+        let p = at - 1;
+        while (p >= 0 && (text[p] === ' ' || text[p] === '\t')) p--;
+        if (p < 0 || (text[p] !== '{' && text[p] !== ',')) continue;
+        const start = at + needle.length;         // 值的起始引号
+        if (text[start] !== '"') continue;         // 值不是字符串（正常不会发生）
+        literalRe.lastIndex = start;
+        const m = literalRe.exec(text);
+        if (!m) return null;                       // 字面量未闭合（行被截断）
+        return { start, end: start + m[0].length };
+    }
+}
+
+/**
+ * 侧别归一：非法/缺省值回落 'both'（四侧都搜）。
+ * 返回要搜的侧别数组（顺序固定）。
+ */
+function searchSides(side) {
+    if (typeof side !== 'string' || side === '' || side === 'both') return ALL_SIDES;
+    if (!Object.prototype.hasOwnProperty.call(SIDE_BODY_KEY, side)) return ALL_SIDES;
+    return [side];
+}
+
+/**
+ * 生效的命中条数上限：非法值回落默认；硬上限 200（brief 定的上限，limit 不得越过）。
+ */
+function effectiveSearchLimit(limit) {
+    const n = Number(limit);
+    if (!Number.isInteger(n) || n <= 0) return MAX_SEARCH_HITS;
+    return Math.min(n, MAX_SEARCH_HITS);
+}
+
+/**
+ * 在归档文件里按关键词搜正文。
+ *
+ * opts = { side = 'both', limit = 200 }：
+ *   side  —— 搜哪一侧的正文：both|request|upstreamRequest|response|clientResponse
+ *            （非法值回落 both）；
+ *   limit —— 返回的命中条数上限（默认与硬上限均为 200）。
+ *
+ * 返回 { hits, total, truncated }：
+ *   hits      —— 命中条目 [{ line, side, snippet }]，按行号升序、同行按侧别与出现位置排；
+ *                snippet = 命中位置前后各 120 字符的正文片段；
+ *   total     —— 全文件命中条目总数（同一行至多 3 处）；
+ *   truncated —— 命中条目超过返回上限（hits 被截断，total 仍是真实总数）。
+ *
+ * 口径：
+ *   - 行号与归档索引**同一口径**（共用 forEachLine 的切行实现）→ hits[].line 可直接
+ *     拿去取记录；
+ *   - 大小写不敏感；关键词按字面量匹配（正则元字符被转义）；
+ *   - 同一行多处命中只取前 3 处；
+ *   - **不缓存搜索结果**（每次调用独立扫盘）。
+ *
+ * 扫描为全量流式（异步分片让出事件循环，不阻塞代理主链路）。性能上分两级：
+ *   1) 关键词"原样可搜"时先在**原始行文本**上粗筛（整行搜不到 → 该行必无命中，
+ *      连 body 都不解）；body 可达 MB 级，这是主要的省时点；
+ *   2) 逐侧只 JSON.parse 命中的那个 body 字面量（不做整行 JSON.parse）。
+ */
+async function searchArchive(dir, name, q, opts = {}) {
+    const o = opts || {};
+    if (typeof dir !== 'string' || !dir) {
+        throw new Error(`非法抓包目录: ${String(dir)}`);
+    }
+    if (typeof name !== 'string' || !CAPTURE_NAME_RE.test(name)) {
+        throw new Error(`非法抓包文件名: ${String(name)}`);
+    }
+    if (typeof q !== 'string') {
+        throw new Error(`非法搜索关键词: ${String(q)}`);
+    }
+    const query = q.trim();
+    const sides = searchSides(o.side);
+    const limit = effectiveSearchLimit(o.limit);
+    if (!query) return { hits: [], total: 0, truncated: false };
+    const filePath = path.join(dir, name);
+    const st = await fsp.stat(filePath);   // 文件不存在 → 抛错（不吞，与 openArchive 同口径）
+    if (st.size === 0) {
+        // 未收尾的抓包文件在盘上是 0 字节（压缩器从不 flush）→ 搜不出内容
+        throw new Error('抓包文件不可读: 文件为空（抓包尚未收尾）');
+    }
+    const escaped = escapeRegExp(query);
+    const plain = isPlainTerm(query);
+    const reLine = new RegExp(escaped, 'i');       // 行级粗筛（无 g：不留 lastIndex）
+    const reSide = new RegExp(escaped, 'gi');      // 侧级粗筛（g：用 lastIndex 限定区间）
+    const reHit = new RegExp(escaped, 'gi');       // 命中定位（g：逐处取位置）
+    const literalRe = makeStringLiteralRe();      // 字符串字面量定位（sticky：按 lastIndex 定位）
+    const hits = [];
+    let total = 0;
+    const stats = { produced: 0, error: null };
+    await forEachLine(filePath, stats, (no, buf) => {
+        const text = buf.toString('utf8');
+        if (!text.trim()) return undefined;      // 空行无正文
+        if (plain && !reLine.test(text)) return undefined;   // 整行都搜不到 → 无需解 body
+        let inLine = 0;                          // 本行已计入的命中处数（上限 3）
+        for (const side of sides) {
+            if (inLine >= MAX_HITS_PER_LINE) break;
+            const lit = findBodyLiteral(text, SIDE_BODY_KEY[side], literalRe);
+            if (!lit) continue;
+            if (plain) {
+                // 侧级粗筛：原文里该 body 区间内搜不到 → 该侧必无命中（不必解码）
+                reSide.lastIndex = lit.start + 1;
+                const pm = reSide.exec(text);
+                if (!pm || pm.index + pm[0].length > lit.end - 1) continue;
+            }
+            let body;
+            try { body = JSON.parse(text.slice(lit.start, lit.end)); }
+            catch { continue; }                   // 字面量非法（坏行）
+            reHit.lastIndex = 0;
+            let m;
+            while (inLine < MAX_HITS_PER_LINE && (m = reHit.exec(body)) !== null) {
+                total += 1;
+                if (hits.length < limit) {
+                    const s = Math.max(0, m.index - SNIPPET_CONTEXT);
+                    const e = Math.min(body.length, m.index + m[0].length + SNIPPET_CONTEXT);
+                    hits.push({ line: no, side, snippet: body.slice(s, e) });
+                }
+                inLine += 1;
+            }
+        }
+        return undefined;
+    });
+    if (stats.error) {
+        // 解压/读盘失败 → 抛错（不得静默返回空结果：会被误读成"没有命中"）
+        throw new Error(`抓包文件不可读: ${stats.error.message}`);
+    }
+    return { hits, total, truncated: total > hits.length };
+}
+
 module.exports = {
     // 纯路径解析（转出 capture.js 的只读版：只解析路径，绝不 mkdir）
     resolveCaptureDirPath,
@@ -673,4 +876,6 @@ module.exports = {
     listCaptureFiles, openArchive,
     // 取整行记录（缓冲命中/重扫）+ 按 id 定位行号
     getArchiveRecord, findLineById,
+    // 正文关键词搜索（全量流式扫盘，结果不缓存）
+    searchArchive,
 };
