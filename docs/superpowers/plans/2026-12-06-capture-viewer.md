@@ -1587,6 +1587,8 @@ Expected: FAIL —— 路由未实现(404)。
 
 - 三者都要 sudo 校验(照抄既有 `/api/capture/detail` 的 `SUDO_COOKIE` + `admin.verifySudo` 段落)。
 - `/archive/record`:`await archive.getArchiveRecord(dir, file, line)`;`null` → 404。
+  - **`/body` 的 (file,id) → line 路径必须先 `openArchive` 拿 entries 再 `findLineById(entries, id)`**
+    （`findLineById` 的签名是"在已建好的索引里查"，不是"按 file 自行建索引"）。
 - `/archive/search`:`await archive.searchArchive(dir, file, q, { side, limit })`。
 - `/body`:
   - `id` 必填(非整数 → 400)。
