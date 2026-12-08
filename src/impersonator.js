@@ -502,16 +502,28 @@ function parseArchivePage(params) {
     return { ok: true, offset, limit };
 }
 
-// 归档读盘失败 → 明确的中文原因。状态码口径与 /files 一致：
+// 从错误消息里取 errno 码（Node 的 fs 错误形如 "EACCES: permission denied, open '/abs/path'"）；
+// 取不到 → null。**完整消息不进响应**（含服务端绝对路径与英文细节）——只进服务端日志。
+function errnoOf(message) {
+    const m = /^(E[A-Z]{2,})[:：]/.exec(String(message || ''));
+    return m ? m[1] : null;
+}
+
+// 归档读盘失败 → 固定中文原因 + errno 码。状态码口径与 /files 一致：
 // 文件不存在 → 404；其余（权限、帧损坏等）→ 500（服务端数据/环境问题，不是"没有这条记录"）。
-// 模块自报的错误已是中文句子（原样透出）；系统 errno 的英文消息不直接抛给用户，另放 detail。
+// 服务端绝对路径只记日志，不进用户可见响应（门禁最低只到登录会话）。
 function archiveFail(res, e) {
-    const code = e && e.code;
-    if (code === 'ENOENT') return adminJson(res, 404, { error: '抓包文件不存在' });
+    const code = e && typeof e.code === 'string' ? e.code : '';
     const msg = e && typeof e.message === 'string' ? e.message : '';
-    if (/^抓包/.test(msg)) return adminJson(res, 500, { error: msg });
-    if (code === 'EACCES' || code === 'EPERM') return adminJson(res, 500, { error: '抓包目录或文件无访问权限' });
-    return adminJson(res, 500, { error: '抓包文件不可读', detail: msg || undefined });
+    if (code === 'ENOENT') return adminJson(res, 404, { error: '抓包文件不存在' });
+    console.error(`[${new Date().toISOString()}] 归档读盘失败(${code || '无 errno'}): ${msg}`);
+    if (code === 'EACCES' || code === 'EPERM') {
+        return adminJson(res, 500, { error: '抓包目录或文件无访问权限', detail: code });
+    }
+    if (/文件为空/.test(msg)) {
+        return adminJson(res, 500, { error: '抓包文件未收尾（0 字节，暂不可读）', detail: errnoOf(msg) || undefined });
+    }
+    return adminJson(res, 500, { error: '抓包文件不可读（可能已损坏）', detail: code || errnoOf(msg) || undefined });
 }
 
 async function handleAdminRequest(req, res, pathname, cfg) {
@@ -821,7 +833,10 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             try {
                 files = await archive.listCaptureFiles(dir, { isActiveFile: (n) => n === active });
             } catch (e) {
-                return adminJson(res, 500, { error: `抓包目录读取失败：${e.message}` });
+                // 目录读不出来：中文原因 + errno 码；服务端绝对路径只进日志
+                const code = e && typeof e.code === 'string' ? e.code : '';
+                console.error(`[${new Date().toISOString()}] 抓包目录读取失败: ${e.message}`);
+                return adminJson(res, 500, { error: '抓包目录读取失败', detail: code || undefined });
             }
             // 不回抓包目录路径：这是唯一泄漏服务端文件系统路径的接口，门禁却只到登录会话
             return adminJson(res, 200, { available: true, files });
@@ -846,6 +861,10 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             }
             const filtered = filterArchiveEntries(scan.entries, parsed.filter);
             const { offset, limit } = page;
+            // 文件级错误的完整消息（含服务端路径）只进日志：响应里只给中文原因 + errno 码
+            if (scan.error) {
+                console.error(`[${new Date().toISOString()}] 归档文件不可读(${file}): ${scan.error}`);
+            }
             return adminJson(res, 200, {
                 file,
                 total: filtered.length,     // 过滤后的条数
@@ -856,11 +875,12 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                 state: scan.state,          // ok / active / unreadable（每次调用现算，不入缓存）
                 badLines: scan.badLines,
                 truncated: scan.truncated,
-                // 文件级错误：仅 unreadable 时给原因，且必须是中文（英文原始细节另放 detail）
+                // 文件级错误：仅 unreadable 时给原因，且必须是中文；
+                // detail 只留 errno 码（完整消息含服务端路径，只进服务端日志）
                 error: scan.state === 'unreadable'
                     ? (scan.error ? '归档文件不可读（可能已损坏）' : '抓包文件未收尾（0 字节，暂不可读）')
                     : undefined,
-                detail: scan.error || undefined,
+                detail: scan.error ? errnoOf(scan.error) || undefined : undefined,
             });
         }
         // 归档记录详情：sudo（headers/body 内容与开启抓包同一把钥匙，不低于落盘 0700 的暴露面）
@@ -875,7 +895,9 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             if (line === null) return adminJson(res, 400, { error: 'line 须为正整数' });
             if (params.get('download') === '1') {
                 // 导出：回**盘上原样的行文本**（键序、\uXXXX 转义都与落盘一致），
-                // 不做 JSON.parse/再序列化——重新序列化会规范化掉原始写法
+                // 不做 JSON.parse/再序列化——重新序列化会规范化掉原始写法。
+                // 取舍：导出是**原文导出**，坏行也照样导出原文（内容即盘上原样），
+                // 与非下载路径"这一行算不算一条记录"（坏行 → 404）的口径刻意不同。
                 let raw;
                 try {
                     raw = await archive.getArchiveRecordRaw(dir, file, line);
@@ -962,19 +984,25 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                 // (file, id) → 行号：必须在已建好的索引里查（findLineById 不自建索引）
                 const line = archive.findLineById(scan.entries, id);
                 if (line === null) {
-                    // 归档文件坏了：报真实原因（不得说成"记录未落盘"，运维会被带偏）
-                    if (scan.error) {
-                        return adminJson(res, 500, {
-                            error: '归档文件不可读（可能已损坏）',
-                            detail: scan.error,
-                        });
-                    }
-                    // 三种 404 语义可区分（页面据此给不同文案）：
-                    // 活动/未收尾文件 → 记录还没落盘；文件可读但无此 id → 该记录未落盘
-                    if (scan.state === 'active' || scan.state === 'unreadable') {
+                    // 判定顺序：**先看 state**（state 由文件名反推，不依赖解压）——
+                    //   active   → 正在写的文件（压缩帧未收尾）→ 404「未收尾」
+                    //   unreadable + error → 文件真坏了 → 500「损坏」
+                    //   unreadable（0 字节）→ 同样没落盘 → 404「未收尾」
+                    //   可读但索引里没这个 id → 404「未落盘」
+                    // 注意顺序不可换：Node 的 zstd 对未收尾帧抛 Z_BUF_ERROR（scan.error 有值），
+                    // 先看 error 会把"抓包进行中"误判成"归档文件损坏"（Node 部署尤其明显）。
+                    if (scan.state === 'active' || (scan.state === 'unreadable' && !scan.error)) {
                         return adminJson(res, 404, {
                             error: 'record not in memory and file not finalized',
                             message: '该记录所在的抓包文件尚未收尾，暂不可读',
+                        });
+                    }
+                    if (scan.error) {
+                        // 文件真坏了：报真实原因（不得说成"记录未落盘"，运维会被带偏）
+                        console.error(`[${new Date().toISOString()}] 归档文件不可读(${file}): ${scan.error}`);
+                        return adminJson(res, 500, {
+                            error: '归档文件不可读（可能已损坏）',
+                            detail: errnoOf(scan.error) || undefined,
                         });
                     }
                     return adminJson(res, 404, { error: 'record not written', message: '该记录未落盘' });

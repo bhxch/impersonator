@@ -447,6 +447,15 @@ test('getArchiveRecordRaw：行号不存在 / 文件不存在返回 null，非�
     await assert.rejects(() => archive.getArchiveRecordRaw(dir, '../secret.zst', 1), /抓包文件名/);
 });
 
+test('getArchiveRecordRaw 对空物理行返回 null（空行不是记录）', async () => {
+    const dir = mkDir();
+    await writeRaw(dir, 'capture-20261206-001.zst', '\n' + JSON.stringify(REC(1)) + '\n');
+    assert.strictEqual(await archive.getArchiveRecordRaw(dir, 'capture-20261206-001.zst', 1), null,
+        '空物理行应返回 null（导出它只会得到空响应体）');
+    const rec = await archive.getArchiveRecordRaw(dir, 'capture-20261206-001.zst', 2);
+    assert.strictEqual(JSON.parse(rec).id, 1, '第 2 行仍是正常记录');
+});
+
 test('findLineById 命中正确行', async () => {
     const dir = mkDir();
     await writeCapture(dir, 'capture-20261206-001.zst', [REC(1), REC(2), REC(3)]);

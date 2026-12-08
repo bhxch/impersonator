@@ -618,6 +618,9 @@ async function rescanRawLine(filePath, target) {
  *
  * 供"导出原始行"用：拿到的文本与盘上那一行**逐字节一致**（键序、\uXXXX 转义、
  * 空白都不变），不经过 JSON.parse/再序列化的规范化。
+ *
+ * 空物理行 → null（与 getArchiveRecord 一致）：空行不是记录，
+ * 导出它只会得到一个 Content-Length: 0 的空响应体。
  */
 async function getArchiveRecordRaw(dir, name, line) {
     if (typeof dir !== 'string' || !dir) {
@@ -639,12 +642,12 @@ async function getArchiveRecordRaw(dir, name, line) {
     const version = versionOf(st);
     // 缓冲命中：秒回（不读盘）
     const cached = ringLookup(filePath, version, target);
-    if (cached !== null) return cached;
+    if (cached !== null) return cached === '' ? null : cached;
     // 未命中：重扫定位到该行
     const raw = await rescanRawLine(filePath, target);
     if (!raw) return null;
     ringPush(filePath, version, target, raw.text, raw.bytes);   // 写回缓冲（下次秒回）
-    return raw.text;
+    return raw.text === '' ? null : raw.text;
 }
 
 /**

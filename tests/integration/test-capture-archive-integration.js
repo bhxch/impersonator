@@ -126,11 +126,11 @@ const echoServer = http.createServer((req, res) => {
 
 let echoPort = 0;
 
-// 起一个服务实例（env 覆盖项由用例给出）
-async function startService(extraEnv) {
+// 起一个服务实例（env 覆盖项由用例给出；runtime 默认 bun，可指定 node 跑 Node 运行时行为）
+async function startService(extraEnv, runtime) {
     const port = await findFreePort(24999);
     const url = `http://127.0.0.1:${port}`;
-    const child = spawn('bun', [APP_ENTRY], {
+    const child = spawn(runtime || 'bun', [APP_ENTRY], {
         env: {
             ...process.env,
             LISTEN_HOST: '127.0.0.1',
@@ -152,6 +152,19 @@ async function startService(extraEnv) {
     return { child, url };
 }
 
+// 未收尾的 zstd 帧：截掉完整帧的尾部 → Node 解压必报 "unexpected end of file"
+// （Bun 静默 end 不报错——Node/Bun 的这个分歧正是"活动文件优先于损坏判定"要覆盖的）
+async function truncatedZstdFrame(text) {
+    const zstd = zlib.createZstdCompress();
+    const chunks = [];
+    zstd.on('data', c => chunks.push(c));
+    const done = new Promise(res => zstd.on('end', res));
+    zstd.end(Buffer.from(text, 'utf8'));
+    await done;
+    const buf = Buffer.concat(chunks);
+    return buf.subarray(0, buf.length - 5);   // 截掉帧尾
+}
+
 async function killService(child) {
     if (!child) return;
     child.kill('SIGTERM');
@@ -171,6 +184,12 @@ describe('归档 API（/files、/archive、/archive/record、/archive/search、/
     let adminCookie = '';
     let sudoCookie = '';
     let memProbeId = 0;   // 内存探针用例产生的记录 id（后续用例验证白名单先于内存命中）
+    // Node 运行时实例（独立抓包目录）：Node/Bun 在未收尾 zstd 帧上的行为不同
+    const nodeCaptureDir = path.join(tmp, 'node-impersonator');
+    let nodeChild = null;
+    let nodeUrl = '';
+    let nodeAdmin = '';
+    let nodeSudo = '';
 
     const q = (pathname, params, cookie) => {
         const u = new URL(`${baseUrl}/_admin/api/capture/${pathname}`);
@@ -223,6 +242,17 @@ describe('归档 API（/files、/archive、/archive/record、/archive/search、/
         child = s.child;
         baseUrl = s.url;
 
+        // Node 运行时实例：Node 的 zstd 对未收尾帧抛 Z_BUF_ERROR（Bun 静默 end），
+        // "活动文件 vs 损坏"的判定顺序只有在 Node 下才暴露差异
+        const ns = await startService({
+            SUDO_PASSWORD: SUDO_PASS,
+            CAPTURE_DIR: nodeCaptureDir,
+            BACKENDS: JSON.stringify({ up: { target: `http://127.0.0.1:${echoPort}`, protocol: 'openai' } }),
+            ENDPOINTS: JSON.stringify([{ path: '/plain', default_backend: 'up', protocol: 'openai' }]),
+        }, 'node');
+        nodeChild = ns.child;
+        nodeUrl = ns.url;
+
         const lr = await fetch(`${baseUrl}/_admin/api/login`, {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ password: PASSWORD }),
@@ -235,10 +265,25 @@ describe('归档 API（/files、/archive、/archive/record、/archive/search、/
         });
         assert.equal(sr.status, 200, 'sudo 提权应成功');
         sudoCookie = cookieOf(sr);
+
+        // Node 实例的会话
+        const nlr = await fetch(`${nodeUrl}/_admin/api/login`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: PASSWORD }),
+        });
+        assert.equal(nlr.status, 200, 'node 实例 login 应成功');
+        nodeAdmin = cookieOf(nlr);
+        const nsr = await fetch(`${nodeUrl}/_admin/api/sudo`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: SUDO_PASS }),
+        });
+        assert.equal(nsr.status, 200, 'node 实例 sudo 应成功');
+        nodeSudo = cookieOf(nsr);
     });
 
     after(async () => {
         await killService(child);
+        await killService(nodeChild);
         if (typeof echoServer.closeIdleConnections === 'function') echoServer.closeIdleConnections();
         await new Promise(resolve => echoServer.close(resolve));
         fs.rmSync(tmp, { recursive: true, force: true });
@@ -381,7 +426,8 @@ describe('归档 API（/files、/archive、/archive/record、/archive/search、/
         const out = await r.json();
         assert.equal(out.state, 'unreadable', '损坏文件应是 unreadable');
         assert.match(out.error || '', /抓包|归档/, '应给出中文错误原因');
-        assert.ok(out.detail, '应保留原始错误细节');
+        assert.ok(!/[A-Za-z]{4,}/.test(out.error || ''), `错误文案不应夹带英文原文（实得 ${out.error}）`);
+        assert.ok(!out.detail || /^[A-Z]+$/.test(out.detail), 'detail 只应是 errno 码（完整消息只进服务端日志）');
         assert.equal(out.entries.length, 0, '损坏文件没有可读条目');
 
         // 搜索走 searchArchive：解压报错 → 统一的中文 500（不得回英文原始消息）
@@ -389,7 +435,7 @@ describe('归档 API（/files、/archive、/archive/record、/archive/search、/
         assert.equal(s.status, 500, '归档读盘失败应是 500（服务端数据问题，不是 404）');
         const body = await s.json();
         assert.match(body.error, /抓包/, `错误原因应为中文（实得 ${body.error}）`);
-        assert.ok(!/EACCES|ENOENT|ZstdDecompress/.test(body.error), '不得把英文原始消息直接抛给用户');
+        assert.ok(!/[A-Za-z]{4,}/.test(body.error), `不得把英文原始消息直接抛给用户（实得 ${body.error}）`);
 
         // /body：损坏文件不得报成"记录未落盘"（运维会被带偏）
         const b = await q('body', { id: '999', file: GARBAGE_NAME }, `${adminCookie}; ${sudoCookie}`);
@@ -539,6 +585,73 @@ describe('归档 API（/files、/archive、/archive/record、/archive/search、/
             body: JSON.stringify({ enabled: false }),
         });
         assert.equal(off.status, 200, '停窗应 200');
+    });
+
+    it('Node 运行时：进行中的抓包文件判"未收尾"而非"损坏"（active 优先于 error）', async () => {
+        // Node 的 zstd 对未收尾帧抛 Z_BUF_ERROR（scan.error 有值），
+        // 但活动文件（state=active，由文件名反推）必须判"未收尾"，不是"损坏"。
+        const nodeQ = async (pathname, params, cookie) => {
+            const u = new URL(`${nodeUrl}/_admin/api/capture/${pathname}`);
+            for (const [k, v] of Object.entries(params || {})) u.searchParams.set(k, v);
+            return fetch(u, { headers: { Cookie: cookie } });
+        };
+        const on = await fetch(`${nodeUrl}/_admin/api/capture`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: `${nodeAdmin}; ${nodeSudo}` },
+            body: JSON.stringify({ durationMin: 1 }),
+        });
+        assert.equal(on.status, 200, 'node 实例开窗应 200');
+        await (await fetch(`${nodeUrl}/_admin/api/capture/stream?since=0`, { headers: { Cookie: nodeAdmin } })).json();
+
+        // 打一次代理请求 → 落盘并开出活动文件
+        const pr = await fetch(`${nodeUrl}/plain/v1/chat/completions`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model: 'node-probe', messages: [] }),
+        });
+        assert.notEqual(pr.status, 404, 'node 实例代理请求应被转发');
+        await pr.text();
+
+        const files = await (await nodeQ('files', {}, nodeAdmin)).json();
+        const activeFile = files.files.find(f => f.active === true);
+        assert.ok(activeFile, '应有活动文件（active 标记）');
+
+        // 把活动文件换成"未收尾的 zstd 帧"：Node 解压必报 unexpected end of file
+        const truncated = await truncatedZstdFrame('x'.repeat(200));
+        fs.writeFileSync(path.join(nodeCaptureDir, activeFile.name), truncated);
+
+        const b = await nodeQ('body', { id: '999', file: activeFile.name }, `${nodeAdmin}; ${nodeSudo}`);
+        assert.equal(b.status, 404, '进行中的抓包文件应判"未收尾"(404)，不是"损坏"(500)');
+        assert.equal((await b.json()).error, 'record not in memory and file not finalized',
+            '活动文件应报未收尾');
+
+        // /archive 侧：活动文件的 state 是 active（不是 unreadable）
+        const arch = await (await nodeQ('archive', { file: activeFile.name }, nodeAdmin)).json();
+        assert.equal(arch.state, 'active', '活动文件应是 active');
+        assert.equal(arch.error, undefined, 'active 不是错误态，不该带 error');
+
+        // 收尾（不遗留运行时窗口）
+        await fetch(`${nodeUrl}/_admin/api/capture`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: `${nodeAdmin}; ${nodeSudo}` },
+            body: JSON.stringify({ enabled: false }),
+        });
+    });
+
+    it('归档路由的响应体不含服务端目录路径', async () => {
+        for (const [route, extra] of [
+            ['files', {}],
+            ['archive', { file: FIXTURE_NAME }],
+            ['archive', { file: GARBAGE_NAME }],
+            ['archive/record', { file: GARBAGE_NAME, line: '1' }],
+            ['archive/search', { file: GARBAGE_NAME, q: 'x' }],
+            ['body', { id: '999', file: GARBAGE_NAME }],
+        ]) {
+            const r = await q(route, extra, `${adminCookie}; ${sudoCookie}`);
+            const text = await r.text();
+            assert.ok(!text.includes(captureDir), `${route} 响应含服务端抓包目录路径`);
+            assert.ok(!text.includes(tmp), `${route} 响应含服务端临时目录路径`);
+            assert.ok(!/\/(tmp|var|home)\//.test(text), `${route} 响应含疑似服务端绝对路径`);
+        }
     });
 
     it('路径穿越：各种形状一律被路由层白名单拒绝，且不泄漏内容', async () => {
@@ -706,5 +819,51 @@ describe('归档 API：未配 CAPTURE_DIR', () => {
         });
         assert.equal(r.status, 404, '未配置时 archive 应 404');
         assert.match((await r.json()).error, /CAPTURE_DIR/, '错误原因应说明未配置 CAPTURE_DIR');
+    });
+});
+
+// ---------- 抓包目录不可读（EACCES）：错误口径与路径不外泄 ----------
+describe('归档 API：抓包目录不可读（EACCES）', () => {
+    const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'imp-arch-eacces-'));
+    const blocked = path.join(tmp, 'blocked', 'impersonator'); // 末段 impersonator → 专属目录
+    let child = null;
+    let baseUrl = '';
+    let adminCookie = '';
+
+    before(async () => {
+        fs.mkdirSync(blocked, { recursive: true });
+        fs.chmodSync(blocked, 0o000);   // readdir → EACCES（root 下不生效，用例跳过）
+        const s = await startService({
+            SUDO_PASSWORD: SUDO_PASS,
+            CAPTURE_DIR: path.join(tmp, 'blocked'),
+            BACKENDS: '{}',
+            ENDPOINTS: '[]',
+        });
+        child = s.child;
+        baseUrl = s.url;
+        const lr = await fetch(`${baseUrl}/_admin/api/login`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: PASSWORD }),
+        });
+        assert.equal(lr.status, 200, 'login 应成功');
+        adminCookie = cookieOf(lr);
+    });
+
+    after(async () => {
+        await killService(child);
+        try { fs.chmodSync(blocked, 0o755); } catch { /* 已删 */ }
+        fs.rmSync(tmp, { recursive: true, force: true });
+    });
+
+    it('/files → 500 + 中文原因 + errno 码，响应不含服务端路径', { skip: isRoot }, async () => {
+        const r = await fetch(`${baseUrl}/_admin/api/capture/files`, { headers: { Cookie: adminCookie } });
+        assert.equal(r.status, 500, '目录不可读应 500');
+        const text = await r.text();
+        assert.ok(!text.includes(tmp), '响应不得含服务端目录路径');
+        assert.ok(!/\/(tmp|var|home)\//.test(text), '响应不得含疑似服务端绝对路径');
+        const body = JSON.parse(text);
+        assert.match(body.error, /抓包目录读取失败/, `应是中文原因（实得 ${body.error}）`);
+        assert.equal(body.detail, 'EACCES', 'detail 只应是 errno 码');
     });
 });
