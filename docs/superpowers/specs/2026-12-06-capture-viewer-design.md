@@ -188,7 +188,9 @@
 **`GET /files`** → `{ available, dir, files: [{name, bytes, mtimeMs, day, seq}] }`
 - `available=false` 表示未配置 `CAPTURE_DIR`(页面显示空态引导,与抓包页空态两支同风格)。
 
-**`GET /archive`** → `{ file, total, totalAll, offset, entries, scanMs, partial, writing, badLines, truncated }`
+**`GET /archive`** → `{ file, total, totalAll, offset, entries, scanMs, state, badLines, truncated, error }`
+- `state` ∈ `ok` / `active`（当前正在写）/ `unreadable`（未收尾或损坏）;`error` 仅在 unreadable 时给出原因。
+- **不返回抓包目录的绝对路径**（管理台唯一泄漏服务端文件系统路径的接口，且门禁只到登录会话）。
 - `file` 必填,必须匹配 `capture-*.zst` 且在目录内(**路径穿越防护:文件名只允许 `^[A-Za-z0-9._-]+$` 且不含 `/`**)。
 - 首次调用该文件时**异步扫描建索引**(大文件数秒,期间让出事件循环,不阻塞代理主链路),响应带 `scanMs`,页面显示加载态。同一文件的并发请求共享同一次扫描。
 - `limit` 默认 200、上限 1000;`offset` 默认 0。
@@ -211,10 +213,12 @@
   - `X-Capture-Bytes: <字节数>`
   - `X-Capture-Side: response|request|upstreamRequest`
 - body 缺失或为空 → 404 + `{ error: 'body unavailable' }`。
-- **404 的三种语义**(页面文案要分开,见 §7.8):
+- **404 的四种语义**(页面文案要分开,见 §7.8):
   1. `record not in memory and file not finalized` —— 记录在**未收尾的活动文件**里(压缩帧未落盘,§7.2)→ "该记录所在的抓包文件尚未收尾,暂不可读";
-  2. `record not written` —— 写队列满时丢弃(内存有、磁盘无)→ "该记录未落盘";
-  3. `captureFile missing` —— 旧格式记录 → "该记录为旧格式,无法定位落盘位置"。
+  2. `record not written` —— **内存无、磁盘无**(该记录已被缓冲淘汰、且不在已收尾文件里)→ "该记录未落盘";
+  3. `captureFile missing` —— 旧格式记录(无 `captureFile` 字段)→ "该记录为旧格式,无法定位落盘位置";
+  4. `body unavailable` —— 该侧正文不可用(**残缺行只回元数据、无正文**,§7.2)→ "该侧正文不可用"。
+- 错误响应同时带 `error`(英文 token,前端契约)与 `message`(中文文案)。
 - 二进制 body(非法 UTF-8)按现状口径:落盘时已是字符串,直接原样输出。
 
 ### 7.4 前端:通用虚拟滚动文本视图
