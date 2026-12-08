@@ -404,16 +404,16 @@ function captureArchiveDir(cfg) {
     return archive.resolveCaptureDirPath(cfg.capture.dir);
 }
 
-// sudo 门禁（归档的记录/搜索/body 三路由共用）：与既有 /api/capture/detail 同构——
-// 同一把钥匙；未启用 / 未提权 / 已过期分别给出可区分的中文原因
-function requireSudo(req, res, cfg) {
+// sudo 门禁（所有需要提权的路由共用）：未启用 / 未提权 / 已过期分别给出可区分的中文原因。
+// needHint：未提权时的补充文案（如「再保存」），缺省用通用文案。
+function requireSudo(req, res, cfg, needHint) {
     if (!cfg.admin.sudoPassword) {
         adminJson(res, 403, { error: 'sudo 模式未启用' });
         return false;
     }
     const sudoToken = parseCookies(req)[SUDO_COOKIE];
     if (!sudoToken) {
-        adminJson(res, 403, { error: '需要 sudo 提权，请先完成提权' });
+        adminJson(res, 403, { error: needHint || '需要 sudo 提权，请先完成提权' });
         return false;
     }
     if (!admin.verifySudo(sudoToken, cfg.admin.sudoPassword)) {
@@ -482,20 +482,36 @@ function filterArchiveEntries(entries, filter) {
     });
 }
 
-// 分页参数：offset 默认 0；limit 默认 200、上限 1000（非法值回落默认，不报错）
+// 分页参数：offset 默认 0；limit 默认 200、上限 1000。
+// 非法值一律 400（与筛选参数同策略：不做静默兜底——静默改写会让分页结果与请求对不上）
 function parseArchivePage(params) {
-    const offsetRaw = queryInt(params.get('offset'));
-    const offset = offsetRaw !== null && offsetRaw > 0 ? offsetRaw : 0;
-    const limitRaw = queryInt(params.get('limit'));
-    const limit = limitRaw !== null && limitRaw > 0 ? Math.min(limitRaw, 1000) : 200;
-    return { offset, limit };
+    const offsetRaw = params.get('offset');
+    let offset = 0;
+    if (offsetRaw !== null && offsetRaw.trim() !== '') {
+        const n = queryInt(offsetRaw);
+        if (n === null || n < 0) return { ok: false, error: 'offset 须为非负整数' };
+        offset = n;
+    }
+    const limitRaw = params.get('limit');
+    let limit = 200;
+    if (limitRaw !== null && limitRaw.trim() !== '') {
+        const n = queryInt(limitRaw);
+        if (n === null || n <= 0) return { ok: false, error: 'limit 须为正整数' };
+        limit = Math.min(n, 1000);   // 超上限按 1000 钳制（设计文档定的上限，不是错误）
+    }
+    return { ok: true, offset, limit };
 }
 
-// 归档读盘失败 → 404 + 明确中文原因（模块自报的错误已是中文；stat 失败补一条文案）
+// 归档读盘失败 → 明确的中文原因。状态码口径与 /files 一致：
+// 文件不存在 → 404；其余（权限、帧损坏等）→ 500（服务端数据/环境问题，不是"没有这条记录"）。
+// 模块自报的错误已是中文句子（原样透出）；系统 errno 的英文消息不直接抛给用户，另放 detail。
 function archiveFail(res, e) {
-    if (e && e.code === 'ENOENT') return adminJson(res, 404, { error: '抓包文件不存在' });
-    const msg = e && typeof e.message === 'string' && e.message ? e.message : '未知错误';
-    return adminJson(res, 404, { error: msg });
+    const code = e && e.code;
+    if (code === 'ENOENT') return adminJson(res, 404, { error: '抓包文件不存在' });
+    const msg = e && typeof e.message === 'string' ? e.message : '';
+    if (/^抓包/.test(msg)) return adminJson(res, 500, { error: msg });
+    if (code === 'EACCES' || code === 'EPERM') return adminJson(res, 500, { error: '抓包目录或文件无访问权限' });
+    return adminJson(res, 500, { error: '抓包文件不可读', detail: msg || undefined });
 }
 
 async function handleAdminRequest(req, res, pathname, cfg) {
@@ -615,12 +631,7 @@ async function handleAdminRequest(req, res, pathname, cfg) {
         //   → buildConfig 校验副本 → 对象形态 0600 原子写 → reload → 审计日志]
         if (pathname === '/_admin/api/endpoints' && req.method === 'PUT') {
             // 鉴权链第二环:sudo。open 模式(无 ADMIN_PASSWORD)下写接口也被 sudo 口令挡住
-            if (!cfg.admin.sudoPassword) return adminJson(res, 403, { error: 'sudo 模式未启用' });
-            const sudoToken = parseCookies(req)[SUDO_COOKIE];
-            if (!sudoToken) return adminJson(res, 403, { error: '需要 sudo 提权，请先完成提权再保存' });
-            if (!admin.verifySudo(sudoToken, cfg.admin.sudoPassword)) {
-                return adminJson(res, 403, { error: 'sudo 会话已过期或无效，请重新提权' });
-            }
+            if (!requireSudo(req, res, cfg, '需要 sudo 提权，请先完成提权再保存')) return;
             // ENDPOINTS_FILE 未配置:直接 403,绝不自动选路径写盘
             if (!endpointsFileAvailable) return adminJson(res, 403, { error: '需先在 env 配置 ENDPOINTS_FILE' });
 
@@ -724,12 +735,7 @@ async function handleAdminRequest(req, res, pathname, cfg) {
         // 抓包开关：admin 会话 + sudo。运行时内存态即时生效，不进配置快照不等 reload；
         // {enabled:false} 停止（与 CAPTURE_DIR 是否配置无关）；{durationMin} 开启/续期（需先配 CAPTURE_DIR）
         if (pathname === '/_admin/api/capture' && req.method === 'POST') {
-            if (!cfg.admin.sudoPassword) return adminJson(res, 403, { error: 'sudo 模式未启用' });
-            const sudoToken = parseCookies(req)[SUDO_COOKIE];
-            if (!sudoToken) return adminJson(res, 403, { error: '需要 sudo 提权，请先完成提权' });
-            if (!admin.verifySudo(sudoToken, cfg.admin.sudoPassword)) {
-                return adminJson(res, 403, { error: 'sudo 会话已过期或无效，请重新提权' });
-            }
+            if (!requireSudo(req, res, cfg)) return;
             const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
             if (body.enabled === false) {
                 capture.disable(capState);
@@ -751,12 +757,7 @@ async function handleAdminRequest(req, res, pathname, cfg) {
         // 计费上游，暴露面对齐抓包）。once 按绑定 peak 算窗次截止；until 只验数值与未来性，
         // 不查绑定（用户可预授任意未来时点）。两模式均写内存 peakExempts（重启即清零）。
         if (pathname === '/_admin/api/peak/exempt' && req.method === 'POST') {
-            if (!cfg.admin.sudoPassword) return adminJson(res, 403, { error: 'sudo 模式未启用' });
-            const sudoToken = parseCookies(req)[SUDO_COOKIE];
-            if (!sudoToken) return adminJson(res, 403, { error: '需要 sudo 提权，请先完成提权' });
-            if (!admin.verifySudo(sudoToken, cfg.admin.sudoPassword)) {
-                return adminJson(res, 403, { error: 'sudo 会话已过期或无效，请重新提权' });
-            }
+            if (!requireSudo(req, res, cfg)) return;
             const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
             if ((body.level !== 'backend' && body.level !== 'endpoint' && body.level !== 'mapping')
                 || typeof body.key !== 'string' || body.key === '') {
@@ -782,12 +783,7 @@ async function handleAdminRequest(req, res, pathname, cfg) {
         }
         // 高峰撤销：同守卫；幂等删除（无赦免的键同样 200）。返回前取旧值仅供审计回显被撤销的截止时刻。
         if (pathname === '/_admin/api/peak/revoke' && req.method === 'POST') {
-            if (!cfg.admin.sudoPassword) return adminJson(res, 403, { error: 'sudo 模式未启用' });
-            const sudoToken = parseCookies(req)[SUDO_COOKIE];
-            if (!sudoToken) return adminJson(res, 403, { error: '需要 sudo 提权，请先完成提权' });
-            if (!admin.verifySudo(sudoToken, cfg.admin.sudoPassword)) {
-                return adminJson(res, 403, { error: 'sudo 会话已过期或无效，请重新提权' });
-            }
+            if (!requireSudo(req, res, cfg)) return;
             const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
             if ((body.level !== 'backend' && body.level !== 'endpoint' && body.level !== 'mapping')
                 || typeof body.key !== 'string' || body.key === '') {
@@ -819,7 +815,7 @@ async function handleAdminRequest(req, res, pathname, cfg) {
         // 未配 CAPTURE_DIR → available false（页面据此给空态引导）
         if (pathname === '/_admin/api/capture/files' && req.method === 'GET') {
             const dir = captureArchiveDir(cfg);
-            if (!dir) return adminJson(res, 200, { available: false, dir: '', files: [] });
+            if (!dir) return adminJson(res, 200, { available: false, files: [] });
             const active = activeCaptureFileName();
             let files;
             try {
@@ -827,7 +823,8 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             } catch (e) {
                 return adminJson(res, 500, { error: `抓包目录读取失败：${e.message}` });
             }
-            return adminJson(res, 200, { available: true, dir, files });
+            // 不回抓包目录路径：这是唯一泄漏服务端文件系统路径的接口，门禁却只到登录会话
+            return adminJson(res, 200, { available: true, files });
         }
         // 归档元数据：登录会话即可（条目是轻量元数据，绝不带 headers/body）；
         // 筛选在已建好的索引上做（不重扫文件），offset/limit 只切已过滤的结果
@@ -839,6 +836,8 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             if (!dir) return adminJson(res, 404, { error: '服务端未配置 CAPTURE_DIR，无归档可查' });
             const parsed = parseArchiveFilter(params);
             if (!parsed.ok) return adminJson(res, 400, { error: parsed.error });
+            const page = parseArchivePage(params);
+            if (!page.ok) return adminJson(res, 400, { error: page.error });
             let scan;
             try {
                 scan = await archive.openArchive(dir, file, { isActiveFile: (n) => n === activeCaptureFileName() });
@@ -846,7 +845,7 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                 return archiveFail(res, e);
             }
             const filtered = filterArchiveEntries(scan.entries, parsed.filter);
-            const { offset, limit } = parseArchivePage(params);
+            const { offset, limit } = page;
             return adminJson(res, 200, {
                 file,
                 total: filtered.length,     // 过滤后的条数
@@ -857,7 +856,11 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                 state: scan.state,          // ok / active / unreadable（每次调用现算，不入缓存）
                 badLines: scan.badLines,
                 truncated: scan.truncated,
-                error: scan.error,
+                // 文件级错误：仅 unreadable 时给原因，且必须是中文（英文原始细节另放 detail）
+                error: scan.state === 'unreadable'
+                    ? (scan.error ? '归档文件不可读（可能已损坏）' : '抓包文件未收尾（0 字节，暂不可读）')
+                    : undefined,
+                detail: scan.error || undefined,
             });
         }
         // 归档记录详情：sudo（headers/body 内容与开启抓包同一把钥匙，不低于落盘 0700 的暴露面）
@@ -870,6 +873,25 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             if (!dir) return adminJson(res, 404, { error: '服务端未配置 CAPTURE_DIR，无归档可查' });
             const line = queryPositiveInt(params.get('line'));
             if (line === null) return adminJson(res, 400, { error: 'line 须为正整数' });
+            if (params.get('download') === '1') {
+                // 导出：回**盘上原样的行文本**（键序、\uXXXX 转义都与落盘一致），
+                // 不做 JSON.parse/再序列化——重新序列化会规范化掉原始写法
+                let raw;
+                try {
+                    raw = await archive.getArchiveRecordRaw(dir, file, line);
+                } catch (e) {
+                    return archiveFail(res, e);
+                }
+                if (raw === null) return adminJson(res, 404, { error: '归档记录不存在' });
+                res.writeHead(200, {
+                    'Content-Type': 'application/json',
+                    'Content-Disposition': `attachment; filename="capture-${file}-line-${line}.json"`,
+                    'Content-Length': String(Buffer.byteLength(raw, 'utf8')),
+                    'Cache-Control': 'no-store',
+                    'X-Content-Type-Options': 'nosniff',
+                });
+                return res.end(raw);
+            }
             let rec;
             try {
                 rec = await archive.getArchiveRecord(dir, file, line);
@@ -877,17 +899,6 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                 return archiveFail(res, e);
             }
             if (!rec) return adminJson(res, 404, { error: '归档记录不存在' });
-            if (params.get('download') === '1') {
-                const text = JSON.stringify(rec);
-                res.writeHead(200, {
-                    'Content-Type': 'application/json',
-                    'Content-Disposition': `attachment; filename="capture-${file}-line-${line}.json"`,
-                    'Content-Length': String(Buffer.byteLength(text, 'utf8')),
-                    'Cache-Control': 'no-store',
-                    'X-Content-Type-Options': 'nosniff',
-                });
-                return res.end(text);
-            }
             return adminJson(res, 200, rec);
         }
         // 归档正文搜索：sudo（命中片段含报文正文，与详情同级暴露面）
@@ -933,9 +944,13 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             const field = Object.hasOwn(BODY_SIDE_FIELDS, side) ? BODY_SIDE_FIELDS[side] : null;
             if (!field) return adminJson(res, 400, { error: `side 须为 ${BODY_SIDES.join('|')}` });
             const file = params.get('file');
+            // 文件名白名单**无条件**校验：放在内存查询之前——否则内存命中会让非法文件名
+            // 被忽略（且该行为会随"内存里有没有这条记录"漂移）
+            if (file !== null && !isCaptureFileName(file)) {
+                return adminJson(res, 404, { error: '抓包文件名不合法' });
+            }
             let rec = capture.getDetail(capState, id);   // 1) 内存缓冲优先
             if (!rec && file) {
-                if (!isCaptureFileName(file)) return adminJson(res, 404, { error: '抓包文件名不合法' });
                 const dir = captureArchiveDir(cfg);
                 if (!dir) return adminJson(res, 404, { error: '服务端未配置 CAPTURE_DIR，无归档可查' });
                 let scan;
@@ -947,9 +962,16 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                 // (file, id) → 行号：必须在已建好的索引里查（findLineById 不自建索引）
                 const line = archive.findLineById(scan.entries, id);
                 if (line === null) {
+                    // 归档文件坏了：报真实原因（不得说成"记录未落盘"，运维会被带偏）
+                    if (scan.error) {
+                        return adminJson(res, 500, {
+                            error: '归档文件不可读（可能已损坏）',
+                            detail: scan.error,
+                        });
+                    }
                     // 三种 404 语义可区分（页面据此给不同文案）：
                     // 活动/未收尾文件 → 记录还没落盘；文件可读但无此 id → 该记录未落盘
-                    if (scan.state === 'active' || (scan.state === 'unreadable' && !scan.error)) {
+                    if (scan.state === 'active' || scan.state === 'unreadable') {
                         return adminJson(res, 404, {
                             error: 'record not in memory and file not finalized',
                             message: '该记录所在的抓包文件尚未收尾，暂不可读',
@@ -990,12 +1012,7 @@ async function handleAdminRequest(req, res, pathname, cfg) {
         // 抓包详情：admin 会话 + sudo（headers/body 内容与开启抓包同一把钥匙，
         // 不低于落盘 0700 的暴露面）
         if (pathname === '/_admin/api/capture/detail' && req.method === 'GET') {
-            if (!cfg.admin.sudoPassword) return adminJson(res, 403, { error: 'sudo 模式未启用' });
-            const sudoToken = parseCookies(req)[SUDO_COOKIE];
-            if (!sudoToken) return adminJson(res, 403, { error: '需要 sudo 提权，请先完成提权' });
-            if (!admin.verifySudo(sudoToken, cfg.admin.sudoPassword)) {
-                return adminJson(res, 403, { error: 'sudo 会话已过期或无效，请重新提权' });
-            }
+            if (!requireSudo(req, res, cfg)) return;
             const id = parseInt(new URL(req.url, 'http://localhost').searchParams.get('id'), 10);
             const rec = Number.isInteger(id) ? capture.getDetail(capState, id) : null;
             if (!rec) return adminJson(res, 404, { error: 'Not found' });

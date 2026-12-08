@@ -409,6 +409,44 @@ test('getArchiveRecord 返回指定行的完整记录', async () => {
     assert.strictEqual(rec.responseBody, 'cde');
 });
 
+test('getArchiveRecordRaw 返回盘上原样的行文本（保留转义与键序）', async () => {
+    const dir = mkDir();
+    // 手写原始行：body 里的 \uXXXX 转义在 JSON.parse 后会被还原，
+    // 重新序列化就变了——原始行文本必须原样返回（导出用的就是它）
+    const raw = '{"v":1,"t":"2026-12-06T00:00:20.000Z","id":20,"method":"POST","path":"/p20",'
+        + '"endpoint":"/e","backend":"b","modelRequested":"m1","modelFinal":"m2","status":200,'
+        + '"protocolConverted":false,"stream":false,"durationMs":10,'
+        + '"requestBodyTruncated":false,"responseBodyTruncated":false,'
+        + '"requestBodyBytes":0,"responseBodyBytes":2,"upstreamRequestBodyBytes":0,'
+        + '"requestHeaders":[],"upstreamRequestHeaders":[],"responseHeaders":[],'
+        + '"requestBody":"{\\"\\u4e2d\\u6587\\":1}","responseBody":"ok"}';
+    await writeRaw(dir, 'capture-20261206-001.zst', raw + '\n');
+    const text = await archive.getArchiveRecordRaw(dir, 'capture-20261206-001.zst', 1);
+    assert.strictEqual(text, raw, '应返回盘上原样的行文本');
+    assert.ok(text.includes('\\u4e2d\\u6587'), '不得把 \\uXXXX 转义还原');
+});
+
+test('getArchiveRecordRaw：缓冲命中与重扫两条路径给出同一份原文', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1), REC(2), REC(3)]);
+    await archive.openArchive(dir, 'capture-20261206-001.zst', {});   // 建索引并填缓冲
+    const hit = await archive.getArchiveRecordRaw(dir, 'capture-20261206-001.zst', 3);  // 缓冲命中
+    const dir2 = mkDir();
+    await writeCapture(dir2, 'capture-20261206-001.zst', [REC(1), REC(2), REC(3)]);
+    const rescanned = await archive.getArchiveRecordRaw(dir2, 'capture-20261206-001.zst', 3); // 重扫
+    assert.strictEqual(hit, rescanned, '两条路径必须给出同一份原文');
+    assert.strictEqual(JSON.parse(hit).id, 3);
+});
+
+test('getArchiveRecordRaw：行号不存在 / 文件不存在返回 null，非法文件名抛错', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1)]);
+    assert.strictEqual(await archive.getArchiveRecordRaw(dir, 'capture-20261206-001.zst', 99), null);
+    assert.strictEqual(await archive.getArchiveRecordRaw(dir, 'capture-20261206-001.zst', 0), null);
+    assert.strictEqual(await archive.getArchiveRecordRaw(dir, 'capture-20261206-009.zst', 1), null);
+    await assert.rejects(() => archive.getArchiveRecordRaw(dir, '../secret.zst', 1), /抓包文件名/);
+});
+
 test('findLineById 命中正确行', async () => {
     const dir = mkDir();
     await writeCapture(dir, 'capture-20261206-001.zst', [REC(1), REC(2), REC(3)]);

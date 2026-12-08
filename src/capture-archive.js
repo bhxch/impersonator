@@ -611,15 +611,15 @@ async function rescanRawLine(filePath, target) {
 }
 
 /**
- * 取归档里某行的**完整记录**（含 body）。
- *   缓冲命中 → 直接解析该行原文（秒回，不再读盘）；
- *   缓冲未命中 → 重扫到该行（前面的行只做字节跳过），结果写回缓冲。
+ * 取归档里某行的**原始行文本**（落盘那一行的原样内容，解码为 UTF-8 字符串）。
+ *   缓冲命中 → 直接取该行原文（环形缓冲里存的就是原始行文本，秒回不读盘）；
+ *   缓冲未命中 → 重扫到该行（前面的行只做字节跳过），原文写回缓冲。
  * 行号不存在 / 文件不存在 → null；文件名非法 → 抛错（杜绝路径穿越）。
  *
- * 解析口径与扫描器一致（见 parseRecord）：整行残缺时退回快路径，
- * 保证"列表里有的行，点开就有内容"，不会 404。
+ * 供"导出原始行"用：拿到的文本与盘上那一行**逐字节一致**（键序、\uXXXX 转义、
+ * 空白都不变），不经过 JSON.parse/再序列化的规范化。
  */
-async function getArchiveRecord(dir, name, line) {
+async function getArchiveRecordRaw(dir, name, line) {
     if (typeof dir !== 'string' || !dir) {
         throw new Error(`非法抓包目录: ${String(dir)}`);
     }
@@ -639,16 +639,26 @@ async function getArchiveRecord(dir, name, line) {
     const version = versionOf(st);
     // 缓冲命中：秒回（不读盘）
     const cached = ringLookup(filePath, version, target);
-    if (cached !== null) {
-        return parseRecord(cached, true);
-    }
+    if (cached !== null) return cached;
     // 未命中：重扫定位到该行
     const raw = await rescanRawLine(filePath, target);
     if (!raw) return null;
-    const rec = parseRecord(raw.text, true);
-    if (!rec) return null;
     ringPush(filePath, version, target, raw.text, raw.bytes);   // 写回缓冲（下次秒回）
-    return rec;
+    return raw.text;
+}
+
+/**
+ * 取归档里某行的**完整记录**（含 body）。
+ *   取行原文（缓冲命中 / 重扫）后按扫描器同源口径解析。
+ * 行号不存在 / 文件不存在 → null；文件名非法 → 抛错（杜绝路径穿越）。
+ *
+ * 解析口径与扫描器一致（见 parseRecord）：整行残缺时退回快路径，
+ * 保证"列表里有的行，点开就有内容"，不会 404。
+ */
+async function getArchiveRecord(dir, name, line) {
+    const text = await getArchiveRecordRaw(dir, name, line);
+    if (text === null) return null;
+    return parseRecord(text, true);
 }
 
 /**
@@ -1124,8 +1134,8 @@ module.exports = {
     makeName,
     // 文件枚举 + 元数据索引扫描
     listCaptureFiles, openArchive,
-    // 取整行记录（缓冲命中/重扫）+ 按 id 定位行号
-    getArchiveRecord, findLineById,
+    // 取整行记录（缓冲命中/重扫）+ 原始行文本（导出用）+ 按 id 定位行号
+    getArchiveRecord, getArchiveRecordRaw, findLineById,
     // 正文关键词搜索（全量流式扫盘，结果不缓存）
     searchArchive,
 };
