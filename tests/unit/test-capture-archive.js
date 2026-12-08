@@ -779,7 +779,7 @@ test('空关键词不命中任何记录', async () => {
     await writeCapture(dir, 'capture-20261206-001.zst', [REC(1, { requestBody: 'needle' })]);
     const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', '', { side: 'both' });
     assert.deepStrictEqual(r, {
-        hits: [], total: 0, truncated: false, badLines: 0, scannedLines: 0,
+        hits: [], total: 0, truncated: false, badLines: 0, badBodies: 0, scannedLines: 0,
     });
 });
 
@@ -808,9 +808,11 @@ test('搜索不做整行 JSON.parse:只单独取 body 字段', async () => {
     let wholeLine = 0;
     let literalParse = 0;
     JSON.parse = function (text, ...rest) {
-        // 整行 parse 的文本里含 body 键;只取 body 字面量时不含
-        if (typeof text === 'string' && text.includes(',"requestBody":')) wholeLine += 1;
-        else if (typeof text === 'string' && text.startsWith('"body-')) literalParse += 1;
+        // 只取 body 字面量时,解析文本就是那段正文（"body-N needle"）；
+        // 整行 parse 的文本里必然**带 body 正文**（判正文而不是判 body 键：
+        // 判键会漏掉"正文被摘空、只留结构"的那种 parse）。
+        if (typeof text === 'string' && text.startsWith('"body-')) literalParse += 1;
+        else if (typeof text === 'string' && text.includes('body-')) wholeLine += 1;
         return origParse.call(JSON, text, ...rest);
     };
     let r;
@@ -822,7 +824,7 @@ test('搜索不做整行 JSON.parse:只单独取 body 字段', async () => {
     }
     assert.strictEqual(r.hits.length, 20, '应真的命中 20 条');
     assert.ok(literalParse > 0, '应确实解析过 body 字面量');
-    assert.strictEqual(wholeLine, 0, '搜索不得整行 JSON.parse');
+    assert.strictEqual(wholeLine, 0, '搜索不得把 body 正文连同整行一起 JSON.parse');
 });
 
 test('搜索分片让出事件循环, 不得整体阻塞', async () => {
@@ -1098,6 +1100,16 @@ test('关键词按字面量匹配（正则元字符不得当模式）', async ()
     assert.strictEqual(r2.hits.length, 0);
 });
 
+test('T15 字段序（字节数在 body 之前）下搜索同样可用', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [
+        REC_T15(1, { requestBody: 'rq-NEEDLE', responseBody: 'rs-NEEDLE' }),
+    ]);
+    const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'needle', { side: 'both' });
+    assert.strictEqual(r.hits.length, 2);
+    assert.deepStrictEqual(r.hits.map((h) => h.side).sort(), ['request', 'response']);
+});
+
 test('达上限即早停：扫过的行数远少于文件总行数（删掉早停必须变红）', async () => {
     // 早停的可观测证据是"扫过的行数"：命中到上限就停流，不必解压完整个大文件。
     // 只断言"最后一条命中行 < 400"区分不了早停（不早停时也一样成立）→ 必须断言行数。
@@ -1148,13 +1160,72 @@ test('粗筛无前缀歧义：连续反斜杠关键词不得指数回溯', async
         `耗时不得随反斜杠个数指数增长: 10 个 ${small.ms.toFixed(1)}ms → 22 个 ${big.ms.toFixed(1)}ms`);
 });
 
-test('T15 字段序（字节数在 body 之前）下搜索同样可用', async () => {
+test('坏行口径与扫描器同源：扫描器认作有效的行，搜索也得认（且不漏命中）', async () => {
+    // T15 字段序（字节数在 body 之前）下，扫描器的快路径会成功 →
+    // 即使尾部被截断，那一行仍是**有效记录**（扫描器把它索引进列表）。
+    // 搜索若按"行首尾必须是 {...}"判坏行，就会与扫描器打架（一个算有效一个算坏），
+    // 且那行里的命中取不到（漏报）。
     const dir = mkDir();
-    await writeCapture(dir, 'capture-20261206-001.zst', [
-        REC_T15(1, { requestBody: 'rq-NEEDLE', responseBody: 'rs-NEEDLE' }),
-    ]);
-    const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'needle', { side: 'both' });
-    assert.strictEqual(r.hits.length, 2);
-    assert.deepStrictEqual(r.hits.map((h) => h.side).sort(), ['request', 'response']);
+    const name = 'capture-20261206-001.zst';
+    const rec = JSON.stringify(REC_T15(2));
+    const cut = rec.indexOf('"responseBody"');
+    const broken = rec.slice(0, cut) + '"responseBody":"needle-in-truncated';   // 行在 body 里被截断
+    await writeRaw(dir, name, JSON.stringify(REC_T15(1)) + '\n' + broken + '\n');
+    const idx = await archive.openArchive(dir, name, {});
+    assert.strictEqual(idx.entries.length, 2, '扫描器: 该行有效 → 进索引');
+    assert.strictEqual(idx.badLines, 0, '扫描器: 该行不是坏行');
+    const r = await archive.searchArchive(dir, name, 'needle-in-truncated', { side: 'response' });
+    assert.strictEqual(r.badLines, 0, '搜索: 坏行口径必须与扫描器一致');
+    assert.strictEqual(r.badBodies, 1, 'body 级问题单独计数, 不混进坏行');
+    assert.strictEqual(r.hits.length, 1, '扫描器认作有效的行里的命中不能漏');
+    assert.strictEqual(r.hits[0].line, 2);
+});
+
+test('坏行口径与扫描器同源：同一文件的坏行数两处一致', async () => {
+    const dir = mkDir();
+    const name = 'capture-20261206-001.zst';
+    const raw = [
+        JSON.stringify(REC_T15(1)),
+        '{"v":1,"id":2,"requestBody":"truncated',     // 坏行：快路径不成立 + 整行不是合法 JSON
+        JSON.stringify(REC_T15(3)),
+        '',                                            // 空行：两处都不算坏行
+    ].join('\n') + '\n';
+    await writeRaw(dir, name, raw);
+    const idx = await archive.openArchive(dir, name, {});
+    const r = await archive.searchArchive(dir, name, 'needle', { side: 'both' });
+    assert.strictEqual(r.badLines, idx.badLines, '两处坏行口径必须一致（不得打架）');
+    assert.strictEqual(r.badLines, 1);
+});
+
+test('坏行口径与扫描器同源：随机损坏的行下两处计数一致（差分验证）', async () => {
+    // 差分验证：同一份语料，扫描器（openArchive）与搜索（searchArchive）判的坏行数必须一致。
+    // 语料 = 合法记录 + 随机损坏（截断 / 删字 / 插引号 / 插非法转义），两种字段序都跑。
+    let seed = 20261208;
+    const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x80000000;
+    const dir = mkDir();
+    const name = 'capture-20261206-001.zst';
+    const lines = [];
+    for (const mk of [REC, REC_T15]) {
+        for (let i = 1; i <= 40; i++) {
+            const good = JSON.stringify(mk(i, { requestBody: 'body-"x"\\y', responseBody: 'resp' }));
+            lines.push(good);
+            const at = Math.floor(rnd() * good.length);
+            const k = Math.floor(rnd() * 4);
+            if (k === 0) lines.push(good.slice(0, at));                                  // 截断
+            else if (k === 1) lines.push(good.slice(0, at) + good.slice(at + 1));         // 删字
+            else if (k === 2) lines.push(good.slice(0, at) + '"' + good.slice(at));       // 插引号
+            else lines.push(good.slice(0, at) + '\\q' + good.slice(at));                 // 插非法转义
+        }
+    }
+    await writeRaw(dir, name, lines.join('\n') + '\n');
+    const idx = await archive.openArchive(dir, name, {});
+    const r = await archive.searchArchive(dir, name, 'body', { side: 'both' });
+    assert.strictEqual(r.badLines, idx.badLines,
+        `两处坏行数必须一致（扫描器 ${idx.badLines} vs 搜索 ${r.badLines}）`);
+    // 更强的一条：命中所在行必须都是扫描器认作有效的行（不得从坏行里取命中）
+    const validLines = new Set(idx.entries.map((e) => e.line));
+    for (const h of r.hits) {
+        assert.ok(validLines.has(h.line), `第 ${h.line} 行扫描器判为坏行，搜索却从中取了命中`);
+    }
 });
 

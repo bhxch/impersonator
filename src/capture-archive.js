@@ -694,11 +694,17 @@ const JSON_SHORT_ESCAPES = {
     0x22: '\\"', 0x5c: '\\\\', 0x2f: '\\/',
 };
 
-// JSON 字符串字面量（sticky）：从 lastIndex 处起匹配一个完整的带引号字符串。
+// JSON 字符串字面量（sticky，宽松）：从 lastIndex 处起匹配一个完整的带引号字符串。
 // body 内部的引号被转义成 \"，不会提前收尾；行被截断（字面量未闭合）则匹配不上。
 // 注：带 lastIndex 的正则有共享状态 → 每次搜索各建一个（见 searchArchive）。
 function makeStringLiteralRe() {
     return /"(?:[^"\\]|\\.)*"/y;
+}
+
+// JSON 字符串字面量（sticky，严格）：只认合法转义、不认裸控制字符。
+// 用来判定 body 字面量是不是**合法 JSON 字符串**（截断/非法转义 → 匹配不上）。
+function makeStrictStringLiteralRe() {
+    return /"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/y;
 }
 
 // 正则元字符转义（关键词当字面量匹配，不当模式）
@@ -773,39 +779,177 @@ function buildCoarsePattern(term) {
 }
 
 /**
- * 在一行原始 JSON 文本里定位某个 body 字段的字符串字面量区间。
+ * 在一行原始 JSON 文本里找出某个 body 字段的**键位出现处**。
  *
- * 返回 { start, end }（text 下标，指向**含首尾引号**的字面量）→ 正文为
- * text.slice(start + 1, end - 1)。字段缺失 / 值不是字符串 / 行被截断 → null。
+ * 返回 [{ keyStart, valueStart }]（text 下标）：keyStart 指向键的首引号，
+ * valueStart 指向值的起始位置（通常是值的首引号）。
  *
  * 只认**键位置**：字面量前必须是 { 或 ,。body 内容里的形似片段（`\"requestBody\":`）
  * 前面是反斜杠，不会被误当成键。
- *
- * 取**最后一个**键位出现处：当前记录 schema 是扁平的（无嵌套同名键），首个与末个等价；
- * 但将来元数据里若出现嵌套的 requestBody 键，**顶层字段总在其后** → 取末个才是顶层那个。
- *
- * **不做整行 JSON.parse**：只定位需要的那个 body 字段——省掉元数据与其它侧的解码。
  */
-function findBodyLiteral(text, key, literalRe) {
+function findBodyKeyPositions(text, key) {
     const needle = `"${key}":`;
+    const out = [];
     let from = 0;
-    let found = null;
     for (;;) {
         const at = text.indexOf(needle, from);
         if (at < 0) break;
         from = at + needle.length;
-        // 键位置校验：跳过空白后必须是 { 或 ,
         let p = at - 1;
-        while (p >= 0 && (text[p] === ' ' || text[p] === '\t')) p--;
+        while (p >= 0 && (text[p] === ' ' || text[p] === '\t')) p -= 1;
         if (p < 0 || (text[p] !== '{' && text[p] !== ',')) continue;
-        const start = at + needle.length;         // 值的起始引号
-        if (text[start] !== '"') continue;         // 值不是字符串（正常不会发生）
-        literalRe.lastIndex = start;
-        const m = literalRe.exec(text);
-        if (!m) break;                            // 字面量未闭合（行被截断）→ 后面的也不再可信
-        found = { start, end: start + m[0].length };
+        out.push({ keyStart: at, valueStart: at + needle.length });
     }
-    return found;
+    return out;
+}
+
+/**
+ * 定位某个 body 字段的字符串字面量区间（宽松定位：只管范围，不管内容合法性）。
+ *
+ * 返回 { start, end, closed }（text 下标）：
+ *   start/end —— 含首尾引号的字面量区间；正文为 text.slice(start + 1, end - 1)；
+ *   closed    —— 字面量是否闭合（false = 行被截断在字面量里）。
+ * 字段缺失 / 值不是字符串 → null。
+ *
+ * 取**最后一个**键位出现处：当前记录 schema 是扁平的（无嵌套同名键），首个与末个等价；
+ * 但将来元数据里若出现嵌套的 requestBody 键，**顶层字段总在其后** → 取末个才是顶层那个。
+ */
+function findBodyLiteral(text, key, literalRe) {
+    const positions = findBodyKeyPositions(text, key);
+    if (positions.length === 0) return null;
+    const last = positions[positions.length - 1];
+    if (text[last.valueStart] !== '"') return null;      // 值不是字符串（正常不会发生）
+    literalRe.lastIndex = last.valueStart;
+    const m = literalRe.exec(text);
+    if (!m) return { start: last.valueStart, end: text.length, closed: false };
+    return { start: last.valueStart, end: last.valueStart + m[0].length, closed: true };
+}
+
+/**
+ * 一行的判定：算不算有效记录 + 要搜的各侧 body 字面量在哪。
+ *
+ * **有效记录的口径与扫描器同源**：扫描器判一行"算不算数"用的是 parseRecord(text,false)
+ * ——快路径（fastParse）成立、或整行 parse 成立，任一即可（见 capture-archive.js 的
+ * parseRecord 注释：两条路径的接受口径相同）。本函数照此判定：
+ *
+ *   - 快路径成立 → 有效（与扫描器**同一个函数**，口径不可能打架）；
+ *   - 快路径不成立 → 扫描器回退整行 parse；这里不整行 parse（body 可达 MB 级），
+ *     改用等价判定：body 成员必须是合法 JSON 字符串（严格字面量正则），
+ *     且把 body 成员换成同形状占位成员后的"骨架行"能 parse。
+ *     （把合法 JSON 字符串换成合法 JSON 字符串不改变整行的合法性 → 与整行 parse 等价。）
+ *
+ * 返回 { valid, bodies }：
+ *   valid —— 该行是不是有效记录（口径与扫描器一致）；
+ *   bodies —— 慢路径下已定位的 body 字面量 Map<side, { start, end, closed }>；
+ *             快路径下为 null（body 位置留到"整行粗筛命中之后"再找：
+ *             粗筛没命中的行不必碰 body 正文，body 可达 MB 级）。
+ */
+function inspectRow(text, sides, literalRe, strictRe) {
+    if (fastParse(text)) {
+        // 快路径成立 → 有效记录（与扫描器同一个函数 → 口径不可能打架）
+        return { valid: true, bodies: null };
+    }
+    // 慢路径：与整行 parse 等价的判定
+    const members = [];        // body 成员区间（骨架行里换成占位成员）
+    const bodies = new Map();
+    for (const side of ALL_SIDES) {
+        const positions = findBodyKeyPositions(text, SIDE_BODY_KEY[side]);
+        let effective = null;
+        for (const pos of positions) {
+            if (text[pos.valueStart] !== '"') continue;   // 值不是字符串 → 不是 body 成员
+            strictRe.lastIndex = pos.valueStart;
+            const m = strictRe.exec(text);
+            if (!m) return { valid: false, bodies };       // 字面量非法/未闭合 → 整行不是合法 JSON
+            const end = pos.valueStart + m[0].length;
+            members.push({ keyStart: pos.keyStart, end });
+            effective = { start: pos.valueStart, end, closed: true };
+        }
+        if (effective && sides.includes(side)) bodies.set(side, effective);
+    }
+    // 骨架行：body 成员换成同形状占位成员（结构保留、正文不带）→ 不 decode 正文
+    members.sort((a, b) => a.keyStart - b.keyStart);
+    let skeleton = '';
+    let pos = 0;
+    for (const mem of members) {
+        if (mem.keyStart < pos) continue;                 // 防御：区间不该重叠
+        skeleton += text.slice(pos, mem.keyStart) + '"_":""';
+        pos = mem.end;
+    }
+    skeleton += text.slice(pos);
+    try { JSON.parse(skeleton); } catch { return { valid: false, bodies }; }
+    return { valid: true, bodies };
+}
+
+/**
+ * 把**截断/非法**的原始 body 片段按 JSON 字符串规则尽力解码。
+ *
+ * 返回解码结果；片段不是"合法 JSON 字符串的干净前缀"时返回 null
+ * （交给粗筛退路在原文片段上搜——粗筛编码无关，不会漏）。
+ */
+function decodeBodyFragment(frag) {
+    let out = '';
+    let i = 0;
+    while (i < frag.length) {
+        const ch = frag[i];
+        if (ch === '"') return null;                       // 片段里有裸引号 → 不是干净的字符串前缀
+        if (ch !== '\\') { out += ch; i += 1; continue; }
+        const esc = frag[i + 1];
+        if (esc === undefined) break;                      // 尾部半个转义 → 丢弃即可
+        if (esc === 'u') {
+            const hex = frag.slice(i + 2, i + 6);
+            if (hex.length < 4) {
+                if (/^[0-9a-fA-F]*$/.test(hex)) break;      // 尾部截断的 \uXXXX → 丢弃即可
+                return null;
+            }
+            if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
+            out += String.fromCharCode(Number.parseInt(hex, 16));
+            i += 6;
+            continue;
+        }
+        const map = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
+        if (!Object.prototype.hasOwnProperty.call(map, esc)) return null;
+        out += map[esc];
+        i += 2;
+    }
+    return out;
+}
+
+/**
+ * 在一段**已解码**的正文里取命中处（同一行同一侧最多 3 处）。
+ * 返回 'ok' | 'full'（达总上限 → 还有命中没取走）。
+ */
+function collectDecodedHits(text, side, line, hits, limit, reHit) {
+    reHit.lastIndex = 0;
+    let m;
+    let inSide = 0;                         // 本行**本侧**已计入的命中处数（上限 3）
+    while ((m = reHit.exec(text)) !== null) {
+        if (inSide >= MAX_HITS_PER_SIDE) break;
+        if (hits.length >= limit) return 'full';
+        inSide += 1;
+        const s = Math.max(0, m.index - SNIPPET_CONTEXT);
+        const e = Math.min(text.length, m.index + m[0].length + SNIPPET_CONTEXT);
+        hits.push({ line, side, snippet: text.slice(s, e) });
+    }
+    return 'ok';
+}
+
+/**
+ * 在**未解码**的原始 body 片段上取命中处（粗筛口径：编码无关，只保证不漏）。
+ * 用于 body 字面量截断/解码失败时的退路——宁可多报，也不漏掉扫描器认作有效记录的行。
+ */
+function collectRawHits(frag, side, line, hits, limit, reSide) {
+    reSide.lastIndex = 0;
+    let m;
+    let inSide = 0;
+    while ((m = reSide.exec(frag)) !== null) {
+        if (inSide >= MAX_HITS_PER_SIDE) break;
+        if (hits.length >= limit) return 'full';
+        inSide += 1;
+        const s = Math.max(0, m.index - SNIPPET_CONTEXT);
+        const e = Math.min(frag.length, m.index + m[0].length + SNIPPET_CONTEXT);
+        hits.push({ line, side, snippet: frag.slice(s, e) });
+    }
+    return 'ok';
 }
 
 /**
@@ -836,15 +980,17 @@ function effectiveSearchLimit(limit) {
  *   limit —— 返回的命中条数上限（默认与硬上限均为 200；0/负数/小数等非法值回落默认——
  *            0 表示"没给上限"，不是"不要结果"）。
  *
- * 返回 { hits, total, truncated, badLines, scannedLines }：
+ * 返回 { hits, total, truncated, badLines, badBodies, scannedLines }：
  *   hits        —— 命中条目 [{ line, side, snippet }]，按行号升序、同行按侧别与出现位置排；
  *                  snippet = 命中位置前后各 120 字符的正文片段；
  *   total       —— 本次返回的命中条目数（= hits.length；达上限早停时就是 limit）；
  *   truncated   —— 是否因达上限而提前结束（**恰好命中上限条且自然读完时为 false**：
  *                  未截断不得误报截断；口径与扫描器的 truncated 一致）；
- *   badLines    —— 扫描中发现的坏记录行数（损坏记录不再被静默当作"没有命中"）：
- *                   结构上不是 JSON 对象的行（截断/损坏），或 body 字面量解码失败的行。
- *   scannedLines—— 实际扫描过的行数（早停时小于文件总行数 → 早停可观测）。
+ *   badLines    —— 扫描中发现的坏记录行数（**口径与扫描器同源**：同一份记录，
+ *                  扫描器认它有效、搜索也认它有效，不会一个算有效一个算坏）；
+ *   badBodies   —— 进入命中判定阶段的行里，body 字面量未能解码（截断/非法转义）的行数
+ *                  （body 级问题单独计，不混进 badLines）；
+ *   scannedLines—— 实际扫描过的行数（早停时小于文件总行数 → 可观测早停是否生效）。
  *
  * 口径：
  *   - 行号与归档索引**同一口径**（共用 forEachLine 的切行实现）→ hits[].line 可直接
@@ -890,17 +1036,20 @@ async function searchArchive(dir, name, q, opts = {}) {
         throw new Error('抓包文件不可读: 文件为空（抓包尚未收尾）');
     }
     if (!query) {
-        return { hits: [], total: 0, truncated: false, badLines: 0, scannedLines: 0 };
+        return { hits: [], total: 0, truncated: false, badLines: 0, badBodies: 0, scannedLines: 0 };
     }
     const coarse = buildCoarsePattern(query);              // 编码无关的粗筛模式
     const reLine = new RegExp(coarse, 'i');               // 行级粗筛（无 g：不留 lastIndex）
     const reSide = new RegExp(coarse, 'gi');              // 侧级粗筛（g：用 lastIndex 限定区间）
     const reHit = new RegExp(escapeRegExp(query), 'gi');   // 命中定位（g：逐处取位置）
     const literalRe = makeStringLiteralRe();               // 字符串字面量定位（sticky：按 lastIndex 定位）
+    const strictRe = makeStrictStringLiteralRe();         // 严格字面量（判 body 是不是合法 JSON 字符串）
     const hits = [];
     let badLines = 0;
+    let badBodies = 0;
     let scannedLines = 0;
     let stoppedEarly = false;    // 达上限 → 提前停流（真·截断）
+    let hitDropped = false;      // 达上限后还有命中没取走
     const stats = { produced: 0, error: null };
     await forEachLine(filePath, stats, (no, buf) => {
         // 上限判定放在"取这一行之前"（与扫描器同口径，capture-archive.js 的截断约定）：
@@ -913,18 +1062,17 @@ async function searchArchive(dir, name, q, opts = {}) {
         let b = 0;
         while (b < text.length && isSpaceChar(text.charCodeAt(b))) b += 1;
         if (b === text.length) return undefined;    // 空行/纯空白行（不算坏行）
-        let e = text.length - 1;
-        while (e > b && isSpaceChar(text.charCodeAt(e))) e -= 1;
-        // 坏行探测：记录行必是 {…} 对象（写盘方 JSON.stringify 的产物）。
-        // 首尾不闭合 → 行被截断/损坏 → 计数并跳过（不可靠的行不进命中）。
-        if (text.charCodeAt(b) !== 0x7b || text.charCodeAt(e) !== 0x7d) {
-            badLines += 1;
-            return undefined;
-        }
+        // 行的有效性：与扫描器同源（同一份记录不能一个算有效一个算坏）
+        const row = inspectRow(text, sides, literalRe, strictRe);
+        if (!row.valid) { badLines += 1; return undefined; }
         if (!reLine.test(text)) return undefined;   // 整行都搜不到 → 无需解 body
+        let rowBadBody = false;
         for (const side of sides) {
-            if (hits.length >= limit) return false; // 达上限 → 提前停流
-            const lit = findBodyLiteral(text, SIDE_BODY_KEY[side], literalRe);
+            // body 位置：慢路径已在判定里定位好；快路径到这里才找
+            //（粗筛没命中的行根本不进这个循环 → 不碰 body 正文）。
+            const lit = row.bodies
+                ? row.bodies.get(side)
+                : findBodyLiteral(text, SIDE_BODY_KEY[side], literalRe);
             if (!lit) continue;
             // 侧级粗筛：原文里该 body 区间内搜不到 → 该侧必无命中（不必解码）。
             // 只看**起点**是否落在区间内：\uXXXX 形态的长度与字面量不同，结束点可能越界，
@@ -932,27 +1080,41 @@ async function searchArchive(dir, name, q, opts = {}) {
             reSide.lastIndex = lit.start + 1;
             const pm = reSide.exec(text);
             if (!pm || pm.index >= lit.end - 1) continue;
-            let body;
-            try { body = JSON.parse(text.slice(lit.start, lit.end)); }
-            catch { badLines += 1; continue; }       // 字面量非法（坏记录）→ 计数，不静默吞掉
-            reHit.lastIndex = 0;
-            let m;
-            let inSide = 0;                         // 本行**本侧**已计入的命中处数（上限 3）
-            while (inSide < MAX_HITS_PER_SIDE && (m = reHit.exec(body)) !== null) {
-                inSide += 1;
-                if (hits.length >= limit) break;      // 达上限 → 不再收
-                const s = Math.max(0, m.index - SNIPPET_CONTEXT);
-                const e = Math.min(body.length, m.index + m[0].length + SNIPPET_CONTEXT);
-                hits.push({ line: no, side, snippet: body.slice(s, e) });
+            let body = null;
+            if (lit.closed) {
+                try { body = JSON.parse(text.slice(lit.start, lit.end)); }
+                catch { body = null; }               // 字面量非法转义 → body 级问题
             }
+            if (body === null) {
+                // body 级问题（字面量未闭合 / 非法转义）→ **不整行跳过**：
+                // 退回在该行的原始 body 片段上继续搜（扫描器认它有效的行里的命中不能丢）。
+                rowBadBody = true;
+                const frag = lit.closed ? text.slice(lit.start + 1, lit.end - 1) : text.slice(lit.start + 1);
+                const decoded = decodeBodyFragment(frag);
+                const st = decoded !== null
+                    ? collectDecodedHits(decoded, side, no, hits, limit, reHit)
+                    : collectRawHits(frag, side, no, hits, limit, reSide);
+                if (st === 'full') hitDropped = true;
+                continue;
+            }
+            if (collectDecodedHits(body, side, no, hits, limit, reHit) === 'full') hitDropped = true;
         }
+        if (rowBadBody) badBodies += 1;
         return undefined;
     });
     if (stats.error) {
         // 解压/读盘失败 → 抛错（不得静默返回空结果：会被误读成"没有命中"）
         throw new Error(`抓包文件不可读: ${stats.error.message}`);
     }
-    return { hits, total: hits.length, truncated: stoppedEarly, badLines, scannedLines };
+    return {
+        hits,
+        total: hits.length,
+        // 真截断 = 提前停流，或达上限后还有命中没取走（后者是最后一行的溢出）
+        truncated: stoppedEarly || hitDropped,
+        badLines,
+        badBodies,
+        scannedLines,
+    };
 }
 
 module.exports = {
