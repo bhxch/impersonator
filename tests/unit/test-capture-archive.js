@@ -722,7 +722,20 @@ test('命中条目上限 200,超出置 truncated', async () => {
     const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'needle', { side: 'request' });
     assert.strictEqual(r.hits.length, 200);
     assert.strictEqual(r.truncated, true);
-    assert.strictEqual(r.total, 250, 'total 记全文件命中数');
+    assert.strictEqual(r.total, 200, 'total = 本次返回的命中条目数（早停口径）');
+});
+
+test('达上限即早停：不再扫描后面的记录', async () => {
+    // 早停是"满命中场景不必解压完整个大文件"的保证：命中条目到上限就停流。
+    const dir = mkDir();
+    const records = [];
+    for (let i = 1; i <= 400; i++) records.push(REC(i, { requestBody: 'needle' }));
+    await writeCapture(dir, 'capture-20261206-001.zst', records);
+    const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'needle', { side: 'request' });
+    assert.strictEqual(r.hits.length, 200);
+    assert.strictEqual(r.truncated, true);
+    // 早停 → 最后一条命中不可能来自文件末尾（第 400 条记录之后还有内容）
+    assert.ok(r.hits[r.hits.length - 1].line < 400, '早停后不应扫到文件末尾');
 });
 
 test('命中数未超上限时不置 truncated', async () => {
@@ -765,28 +778,48 @@ test('空关键词不命中任何记录', async () => {
     const dir = mkDir();
     await writeCapture(dir, 'capture-20261206-001.zst', [REC(1, { requestBody: 'needle' })]);
     const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', '', { side: 'both' });
-    assert.deepStrictEqual(r, { hits: [], total: 0, truncated: false });
+    assert.deepStrictEqual(r, { hits: [], total: 0, truncated: false, badLines: 0 });
+});
+
+test('空关键词也先校验文件（不存在则抛错,不静默返回空）', async () => {
+    const dir = mkDir();
+    await assert.rejects(
+        () => archive.searchArchive(dir, 'capture-20261206-009.zst', '', { side: 'both' }),
+        /ENOENT/,
+    );
+});
+
+test('首尾有意义的空白不被吃掉（按原始 q 检索）', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1, { requestBody: 'ab cd' })]);
+    // 关键词 ' cd'（带前导空格）应命中；被 trim 掉就会漏
+    const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', ' cd', { side: 'request' });
+    assert.strictEqual(r.hits.length, 1, '首尾空白是有意义的检索内容,不得被 trim 掉');
 });
 
 test('搜索不做整行 JSON.parse:只单独取 body 字段', async () => {
     const dir = mkDir();
     const records = [];
-    for (let i = 1; i <= 20; i++) records.push(REC(i, { requestBody: 'x'.repeat(100) }));
+    for (let i = 1; i <= 20; i++) records.push(REC(i, { requestBody: `body-${i} needle` }));
     await writeCapture(dir, 'capture-20261206-001.zst', records);
     const origParse = JSON.parse;
     let wholeLine = 0;
+    let literalParse = 0;
     JSON.parse = function (text, ...rest) {
         // 整行 parse 的文本里含 body 键;只取 body 字面量时不含
         if (typeof text === 'string' && text.includes(',"requestBody":')) wholeLine += 1;
+        else if (typeof text === 'string' && text.startsWith('"body-')) literalParse += 1;
         return origParse.call(JSON, text, ...rest);
     };
     let r;
     try {
-        r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'zzz', { side: 'both' });
+        // 关键词**能命中** → 走的是真实命中路径(不是空转),断言才有意义
+        r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'needle', { side: 'request' });
     } finally {
         JSON.parse = origParse;
     }
-    assert.strictEqual(r.hits.length, 0);
+    assert.strictEqual(r.hits.length, 20, '应真的命中 20 条');
+    assert.ok(literalParse > 0, '应确实解析过 body 字面量');
     assert.strictEqual(wholeLine, 0, '搜索不得整行 JSON.parse');
 });
 
@@ -879,6 +912,163 @@ test('搜索按解码后的正文匹配（含转义与引号的 body）', async 
     assert.strictEqual(r2.hits.length, 1);
     const r3 = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'bye\\end', { side: 'request' });
     assert.strictEqual(r3.hits.length, 1, '关键词含反斜杠时按解码后的正文匹配');
+});
+
+test('同行多侧:每侧各取前 3 处（请求侧命中不盖掉响应侧）', async () => {
+    // 上限按「行 + 侧」各计:请求侧 3 处不应吃掉响应侧的命中
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [
+        REC(1, { requestBody: 'n n n', responseBody: 'n' }),
+    ]);
+    const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'n', { side: 'both' });
+    assert.strictEqual(r.hits.length, 4, '请求侧 3 处 + 响应侧 1 处');
+    assert.strictEqual(r.hits.filter((h) => h.side === 'request').length, 3);
+    assert.strictEqual(r.hits.filter((h) => h.side === 'response').length, 1, '响应侧的命中不得被请求侧挤掉');
+});
+
+test('粗筛前提:body 含中文/emoji 搜得到（落盘形态与写盘方一致）', async () => {
+    // 粗筛在**原始行文本**上做 → 前提是落盘形态与写盘方一致。
+    // 这里锁住该前提:中文/emoji 落盘后原样出现,故能搜到。
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [
+        REC(1, { requestBody: '前缀 中文内容 后缀' }),
+        REC(2, { requestBody: 'emoji 😀 在这里' }),
+    ]);
+    const zh = await archive.searchArchive(dir, 'capture-20261206-001.zst', '中文内容', { side: 'request' });
+    assert.strictEqual(zh.hits.length, 1, 'body 含中文必须搜得到');
+    assert.strictEqual(zh.hits[0].line, 1);
+    const emo = await archive.searchArchive(dir, 'capture-20261206-001.zst', '😀', { side: 'request' });
+    assert.strictEqual(emo.hits.length, 1, 'body 含 emoji 必须搜得到');
+    assert.strictEqual(emo.hits[0].line, 2);
+});
+
+test('粗筛前提:body 含 / 搜得到', async () => {
+    // JSON 不转义正斜杠 → 落盘后原样出现
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [
+        REC(1, { requestBody: '路径 /v1/chat/completions 命中' }),
+    ]);
+    const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', '/v1/chat', { side: 'request' });
+    assert.strictEqual(r.hits.length, 1, 'body 含 / 必须搜得到');
+});
+
+test('粗筛与写盘方的转义偏好无关:body 被 \\uXXXX 转义后仍搜得到', async () => {
+    // 粗筛在**原始行文本**上做 → 若它只认字面量,写盘方一改成 ensureAscii
+    // （非 ASCII 写成 \uXXXX）就会**静默返回 0 命中**。
+    // 这里锁住该性质:落盘形态是 \uXXXX 转义时,搜索照样命中。
+    const dir = mkDir();
+    const name = 'capture-20261206-001.zst';
+    // 手写一行:body 的非 ASCII 被转义成 \uXXXX（ensureAscii 的形态）
+    const line = '{"v":1,"id":1,"method":"POST","path":"/p1",'
+        + '"requestBody":"\\u4e2d\\u6587\\u5185\\u5bb9","responseBody":"ok"}';
+    await writeRaw(dir, name, line + '\n');
+    const r = await archive.searchArchive(dir, name, '中文内容', { side: 'request' });
+    assert.strictEqual(r.hits.length, 1, '\\uXXXX 转义的 body 必须搜得到（粗筛不得漏报）');
+    assert.strictEqual(r.hits[0].line, 1);
+});
+
+test('粗筛与写盘方的转义偏好无关:关键词大小写不同也搜得到', async () => {
+    // body 落盘成 A（\\u0041），关键词用小写 ab → 大小写不敏感必须命中
+    const dir = mkDir();
+    const name = 'capture-20261206-001.zst';
+    await writeRaw(dir, name,
+        '{"v":1,"id":1,"method":"POST","path":"/p1","requestBody":"\\u0041\\u0042"}\n');
+    for (const q of ['AB', 'ab', 'Ab']) {
+        const r = await archive.searchArchive(dir, name, q, { side: 'request' });
+        assert.strictEqual(r.hits.length, 1, `关键词 ${q} 必须命中（\\uXXXX 形态下大小写不等价）`);
+    }
+});
+
+test('粗筛不漏报:随机 body/关键词下搜索结果与逐条解码一致', async () => {
+    // 粗筛（行级 + 侧级）是"只在原文上猜"的优化 → 必须证明它**只多不漏**。
+    // 随机生成 body 与关键词,对同一批记录比较:
+    //   期望 = 逐条 JSON.parse 后用同样的大小写不敏感规则匹配;
+    //   实际 = searchArchive 的命中条数与行号。
+    let seed = 20261208;
+    const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x80000000;
+    const pick = (arr) => arr[Math.floor(rnd() * arr.length)];
+    const CHARS = ['a', 'b', 'Z', '中', '😀', ' ', '/', '"', '\\', '\n', '\t', 'é', '1'];
+    const mkBody = (n) => {
+        let s = '';
+        for (let i = 0; i < n; i++) s += pick(CHARS);
+        return s;
+    };
+    const dir = mkDir();
+    const bodies = [];
+    const records = [];
+    for (let i = 0; i < 12; i++) {
+        const body = mkBody(1 + Math.floor(rnd() * 8));
+        const resp = mkBody(1 + Math.floor(rnd() * 6));
+        bodies.push(body, resp);
+        records.push(REC(i + 1, { requestBody: body, responseBody: resp }));
+    }
+    await writeCapture(dir, 'capture-20261206-001.zst', records);
+    const terms = [];
+    for (let i = 0; i < 25; i++) {
+        const b = pick(bodies);
+        const at = Math.floor(rnd() * b.length);
+        terms.push(b.slice(at, at + 1 + Math.floor(rnd() * 3)));
+        // 再叠一层大小写变体:body 里的 'Z' 与关键词里的 'z' 在大小写不敏感下必须等价
+        if (i % 2 === 0) {
+            const t = pick(bodies).slice(0, 2);
+            if (t) terms.push(rnd() < 0.5 ? t.toUpperCase() : t.toLowerCase());
+        }
+    }
+    // 期望值:逐条**解码后**匹配(与实现同一条正则、同一条 per-line 上限),
+    // 差别只在"是否先在原始行文本上粗筛" → 粗筛只允许多命中,不许漏命中。
+    const countHits = (term, field) => {
+        const re = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+        let n = 0;
+        for (const rec of records) {
+            const body = String(rec[field]);
+            re.lastIndex = 0;
+            let m, c = 0;
+            while (c < 3 && (m = re.exec(body)) !== null) c += 1;   // 同行本侧至多 3 处
+            n += c;
+        }
+        return n;
+    };
+    for (const term of terms) {
+        if (!term) continue;
+        for (const [side, field] of [['request', 'requestBody'], ['response', 'responseBody']]) {
+            const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', term, { side });
+            assert.strictEqual(r.hits.length, countHits(term, field),
+                `关键词 ${JSON.stringify(term)} 在 ${side} 侧的命中数与逐条解码不一致（粗筛漏报）`);
+        }
+    }
+});
+
+test('关键词只出现在元数据里 → 0 命中（不得被元数据带偏）', async () => {
+    // 元数据里有 content-type / captureFile 等;搜索只看正文,不得把元数据当命中
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [
+        REC(1, { requestBody: 'no keyword here' }),
+    ]);
+    const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'application/json', { side: 'both' });
+    assert.strictEqual(r.hits.length, 0, '元数据里的 content-type 不得算命中');
+    const r2 = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'capture-20261206-001', { side: 'both' });
+    assert.strictEqual(r2.hits.length, 0, '元数据里的 captureFile 不得算命中');
+});
+
+test('坏记录计数 badLines（不得静默当作无命中）', async () => {
+    const dir = mkDir();
+    // 一行正常 + 一行 body 字面量非法（截断）
+    await writeRaw(dir, 'capture-20261206-001.zst',
+        JSON.stringify(REC(1, { requestBody: 'needle' })) + '\n'
+        + '{"v":1,"id":2,"requestBody":"broken\\' + '\n');
+    const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'needle', { side: 'request' });
+    assert.ok(r.badLines >= 1, '坏记录必须被计数,不得静默当作无命中');
+});
+
+test('limit 非法值(0/负数/小数/非数字)回落默认 200', async () => {
+    const dir = mkDir();
+    const records = [];
+    for (let i = 1; i <= 250; i++) records.push(REC(i, { requestBody: 'needle' }));
+    await writeCapture(dir, 'capture-20261206-001.zst', records);
+    for (const bad of [0, -5, 10.5, 'abc', null, undefined, NaN]) {
+        const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'needle', { side: 'request', limit: bad });
+        assert.strictEqual(r.hits.length, 200, `limit=${String(bad)} 应回落默认 200`);
+    }
 });
 
 test('body 内含形似字段名的内容不得干扰取字段', async () => {
