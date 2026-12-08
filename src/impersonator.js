@@ -12,6 +12,7 @@ const admin = require('./admin');
 const logbuf = require('./logbuf');
 const store = require('./endpoints-store');
 const capture = require('./capture');
+const archive = require('./capture-archive');
 const peak = require('./peak');
 const holidays = require('./holidays'); // 中国法定节假日日历(工厂消费:实例由 holidayCal 持有)
 
@@ -369,6 +370,134 @@ function findBindingPeak(cfg, level, key) {
 // （level/mode 已枚举、until/时间戳为数值/ISO，仅 key 有此面）。统一过此助手再入日志。
 const auditSafeKey = (k) => String(k).replace(/[\r\n]+/g, ' ');
 
+// ---------------------------------------------------------------------------
+// 归档 API 辅助（落盘抓包文件的只读检索）
+// ---------------------------------------------------------------------------
+
+// 归档文件名白名单：只允许 capture-YYYYMMDD-NNN.zst，杜绝路径穿越
+// （归档模块内另有同款白名单；路由层独立校验——不依赖模块的入参校验兜底）
+const isCaptureFileName = (name) =>
+    typeof name === 'string' && /^capture-\d{8}-\d{3,}\.zst$/.test(name);
+
+// body 的四侧：侧别 → 记录里的正文字段名 + 该侧的截断标记字段名
+// （clientResponseBody 尚未落地（T15）：字段缺失时该侧自然取不到正文）
+const BODY_SIDE_FIELDS = {
+    request: { body: 'requestBody', truncated: 'requestBodyTruncated' },
+    upstreamRequest: { body: 'upstreamRequestBody', truncated: 'upstreamRequestBodyTruncated' },
+    response: { body: 'responseBody', truncated: 'responseBodyTruncated' },
+    clientResponse: { body: 'clientResponseBody', truncated: 'clientResponseBodyTruncated' },
+};
+const BODY_SIDES = Object.keys(BODY_SIDE_FIELDS);
+
+// 当前正在写的抓包文件名：由 capState.files 的 day/seq 反推
+// （capture.js 没有「活动文件名访问器」，files 里也没有 name 字段）
+function activeCaptureFileName() {
+    const f = capState.files;
+    if (!f) return null;
+    return capture.makeName(f.day, f.seq);
+}
+
+// 归档目录（只读消费者）：resolveCaptureDirPath 是纯路径解析，绝不建目录；
+// 未配 CAPTURE_DIR → null（归档路由据此明确回「未配置」而不是静默空列表）
+function captureArchiveDir(cfg) {
+    if (!cfg.capture.dir) return null;
+    return archive.resolveCaptureDirPath(cfg.capture.dir);
+}
+
+// sudo 门禁（归档的记录/搜索/body 三路由共用）：与既有 /api/capture/detail 同构——
+// 同一把钥匙；未启用 / 未提权 / 已过期分别给出可区分的中文原因
+function requireSudo(req, res, cfg) {
+    if (!cfg.admin.sudoPassword) {
+        adminJson(res, 403, { error: 'sudo 模式未启用' });
+        return false;
+    }
+    const sudoToken = parseCookies(req)[SUDO_COOKIE];
+    if (!sudoToken) {
+        adminJson(res, 403, { error: '需要 sudo 提权，请先完成提权' });
+        return false;
+    }
+    if (!admin.verifySudo(sudoToken, cfg.admin.sudoPassword)) {
+        adminJson(res, 403, { error: 'sudo 会话已过期或无效，请重新提权' });
+        return false;
+    }
+    return true;
+}
+
+// 查询串里的整数：只认纯数字串（parseInt('1abc') 会静默取 1），非法 → null
+function queryInt(raw) {
+    if (typeof raw !== 'string') return null;
+    const t = raw.trim();
+    if (!/^-?\d+$/.test(t)) return null;
+    const n = Number(t);
+    return Number.isSafeInteger(n) ? n : null;
+}
+
+// 查询串里的正整数（id / line）
+function queryPositiveInt(raw) {
+    const n = queryInt(raw);
+    return n !== null && n > 0 ? n : null;
+}
+
+// 归档筛选参数：status（逗号分隔状态码）/ from / to（ISO 时间，闭区间）/ trunc=1（只看截断）
+// 非法参数 → 400（不做静默忽略：忽略会让用户以为筛过却拿到全量）
+function parseArchiveFilter(params) {
+    const filter = { statuses: null, from: null, to: null, trunc: false };
+    const statusRaw = (params.get('status') || '').trim();
+    if (statusRaw) {
+        const set = new Set();
+        for (const c of statusRaw.split(',').map(s => s.trim()).filter(Boolean)) {
+            if (!/^\d{1,3}$/.test(c)) {
+                return { ok: false, error: 'status 须为逗号分隔的状态码（如 404,500）' };
+            }
+            set.add(Number(c));
+        }
+        if (!set.size) return { ok: false, error: 'status 须为逗号分隔的状态码（如 404,500）' };
+        filter.statuses = set;
+    }
+    for (const key of ['from', 'to']) {
+        const raw = (params.get(key) || '').trim();
+        if (!raw) continue;
+        const t = Date.parse(raw);
+        if (!Number.isFinite(t)) {
+            return { ok: false, error: `${key} 须为 ISO 时间串（如 2026-12-06T00:00:00Z）` };
+        }
+        filter[key] = t;
+    }
+    filter.trunc = params.get('trunc') === '1';
+    return { ok: true, filter };
+}
+
+// 按筛选条件过滤索引条目（内存里做，不重扫文件）
+function filterArchiveEntries(entries, filter) {
+    return entries.filter(e => {
+        if (filter.statuses && !filter.statuses.has(Number(e.status))) return false;
+        if (filter.from !== null || filter.to !== null) {
+            const t = Date.parse(e.t);
+            if (!Number.isFinite(t)) return false;
+            if (filter.from !== null && t < filter.from) return false;
+            if (filter.to !== null && t > filter.to) return false;
+        }
+        if (filter.trunc && !(e.requestBodyTruncated || e.responseBodyTruncated)) return false;
+        return true;
+    });
+}
+
+// 分页参数：offset 默认 0；limit 默认 200、上限 1000（非法值回落默认，不报错）
+function parseArchivePage(params) {
+    const offsetRaw = queryInt(params.get('offset'));
+    const offset = offsetRaw !== null && offsetRaw > 0 ? offsetRaw : 0;
+    const limitRaw = queryInt(params.get('limit'));
+    const limit = limitRaw !== null && limitRaw > 0 ? Math.min(limitRaw, 1000) : 200;
+    return { offset, limit };
+}
+
+// 归档读盘失败 → 404 + 明确中文原因（模块自报的错误已是中文；stat 失败补一条文案）
+function archiveFail(res, e) {
+    if (e && e.code === 'ENOENT') return adminJson(res, 404, { error: '抓包文件不存在' });
+    const msg = e && typeof e.message === 'string' && e.message ? e.message : '未知错误';
+    return adminJson(res, 404, { error: msg });
+}
+
 async function handleAdminRequest(req, res, pathname, cfg) {
     try {
         // 页面本体：总是返回，401 由页面 JS 处理；/_admin/log、/_admin/capture 为多页
@@ -684,6 +813,179 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                 enabled: capture.isEnabled(capState),   // 窗口开关态（观测页状态源）
                 expiresAt: capState.expiresAt || 0,     // 截止毫秒；关闭态 0
             });
+        }
+        // ---------- 归档 API（落盘抓包文件的只读检索） ----------
+        // 列文件：登录会话即可（条目只有文件名/大小/日期/序号，无报文内容）；
+        // 未配 CAPTURE_DIR → available false（页面据此给空态引导）
+        if (pathname === '/_admin/api/capture/files' && req.method === 'GET') {
+            const dir = captureArchiveDir(cfg);
+            if (!dir) return adminJson(res, 200, { available: false, dir: '', files: [] });
+            const active = activeCaptureFileName();
+            let files;
+            try {
+                files = await archive.listCaptureFiles(dir, { isActiveFile: (n) => n === active });
+            } catch (e) {
+                return adminJson(res, 500, { error: `抓包目录读取失败：${e.message}` });
+            }
+            return adminJson(res, 200, { available: true, dir, files });
+        }
+        // 归档元数据：登录会话即可（条目是轻量元数据，绝不带 headers/body）；
+        // 筛选在已建好的索引上做（不重扫文件），offset/limit 只切已过滤的结果
+        if (pathname === '/_admin/api/capture/archive' && req.method === 'GET') {
+            const params = new URL(req.url, 'http://localhost').searchParams;
+            const file = params.get('file');
+            if (!isCaptureFileName(file)) return adminJson(res, 404, { error: '抓包文件名不合法' });
+            const dir = captureArchiveDir(cfg);
+            if (!dir) return adminJson(res, 404, { error: '服务端未配置 CAPTURE_DIR，无归档可查' });
+            const parsed = parseArchiveFilter(params);
+            if (!parsed.ok) return adminJson(res, 400, { error: parsed.error });
+            let scan;
+            try {
+                scan = await archive.openArchive(dir, file, { isActiveFile: (n) => n === activeCaptureFileName() });
+            } catch (e) {
+                return archiveFail(res, e);
+            }
+            const filtered = filterArchiveEntries(scan.entries, parsed.filter);
+            const { offset, limit } = parseArchivePage(params);
+            return adminJson(res, 200, {
+                file,
+                total: filtered.length,     // 过滤后的条数
+                totalAll: scan.indexed,     // 索引到的条数（≠ 扫描总行数：那个含坏行）
+                offset,
+                entries: filtered.slice(offset, offset + limit),
+                scanMs: scan.scanMs,
+                state: scan.state,          // ok / active / unreadable（每次调用现算，不入缓存）
+                badLines: scan.badLines,
+                truncated: scan.truncated,
+                error: scan.error,
+            });
+        }
+        // 归档记录详情：sudo（headers/body 内容与开启抓包同一把钥匙，不低于落盘 0700 的暴露面）
+        if (pathname === '/_admin/api/capture/archive/record' && req.method === 'GET') {
+            if (!requireSudo(req, res, cfg)) return;
+            const params = new URL(req.url, 'http://localhost').searchParams;
+            const file = params.get('file');
+            if (!isCaptureFileName(file)) return adminJson(res, 404, { error: '抓包文件名不合法' });
+            const dir = captureArchiveDir(cfg);
+            if (!dir) return adminJson(res, 404, { error: '服务端未配置 CAPTURE_DIR，无归档可查' });
+            const line = queryPositiveInt(params.get('line'));
+            if (line === null) return adminJson(res, 400, { error: 'line 须为正整数' });
+            let rec;
+            try {
+                rec = await archive.getArchiveRecord(dir, file, line);
+            } catch (e) {
+                return archiveFail(res, e);
+            }
+            if (!rec) return adminJson(res, 404, { error: '归档记录不存在' });
+            if (params.get('download') === '1') {
+                const text = JSON.stringify(rec);
+                res.writeHead(200, {
+                    'Content-Type': 'application/json',
+                    'Content-Disposition': `attachment; filename="capture-${file}-line-${line}.json"`,
+                    'Content-Length': String(Buffer.byteLength(text, 'utf8')),
+                    'Cache-Control': 'no-store',
+                    'X-Content-Type-Options': 'nosniff',
+                });
+                return res.end(text);
+            }
+            return adminJson(res, 200, rec);
+        }
+        // 归档正文搜索：sudo（命中片段含报文正文，与详情同级暴露面）
+        if (pathname === '/_admin/api/capture/archive/search' && req.method === 'GET') {
+            if (!requireSudo(req, res, cfg)) return;
+            const params = new URL(req.url, 'http://localhost').searchParams;
+            const file = params.get('file');
+            if (!isCaptureFileName(file)) return adminJson(res, 404, { error: '抓包文件名不合法' });
+            const dir = captureArchiveDir(cfg);
+            if (!dir) return adminJson(res, 404, { error: '服务端未配置 CAPTURE_DIR，无归档可查' });
+            const keyword = params.get('q');
+            if (typeof keyword !== 'string' || keyword === '') {
+                return adminJson(res, 400, { error: 'q 必填（关键词）' });
+            }
+            const side = params.get('side') || 'both';
+            if (side !== 'both' && !Object.hasOwn(BODY_SIDE_FIELDS, side)) {
+                return adminJson(res, 400, { error: `side 须为 both|${BODY_SIDES.join('|')}` });
+            }
+            const limitRaw = queryInt(params.get('limit'));
+            const limit = limitRaw !== null && limitRaw > 0 ? limitRaw : 200;
+            let out;
+            try {
+                out = await archive.searchArchive(dir, file, keyword, { side, limit });
+            } catch (e) {
+                return archiveFail(res, e);
+            }
+            return adminJson(res, 200, {
+                hits: out.hits,
+                total: out.total,
+                truncated: out.truncated,
+                scannedLines: out.scannedLines,
+            });
+        }
+        // 抓包正文取数：sudo。内存优先、磁盘回落——
+        // 活动文件未收尾时记录只在内存里（磁盘上还没有），故先查内存缓冲；
+        // 未命中且给了 file 才落盘：(file,id) → 行号 → 整行记录。
+        if (pathname === '/_admin/api/capture/body' && req.method === 'GET') {
+            if (!requireSudo(req, res, cfg)) return;
+            const params = new URL(req.url, 'http://localhost').searchParams;
+            const id = queryPositiveInt(params.get('id'));
+            if (id === null) return adminJson(res, 400, { error: 'id 须为正整数' });
+            const side = params.get('side') || 'response';
+            const field = Object.hasOwn(BODY_SIDE_FIELDS, side) ? BODY_SIDE_FIELDS[side] : null;
+            if (!field) return adminJson(res, 400, { error: `side 须为 ${BODY_SIDES.join('|')}` });
+            const file = params.get('file');
+            let rec = capture.getDetail(capState, id);   // 1) 内存缓冲优先
+            if (!rec && file) {
+                if (!isCaptureFileName(file)) return adminJson(res, 404, { error: '抓包文件名不合法' });
+                const dir = captureArchiveDir(cfg);
+                if (!dir) return adminJson(res, 404, { error: '服务端未配置 CAPTURE_DIR，无归档可查' });
+                let scan;
+                try {
+                    scan = await archive.openArchive(dir, file, { isActiveFile: (n) => n === activeCaptureFileName() });
+                } catch (e) {
+                    return archiveFail(res, e);
+                }
+                // (file, id) → 行号：必须在已建好的索引里查（findLineById 不自建索引）
+                const line = archive.findLineById(scan.entries, id);
+                if (line === null) {
+                    // 三种 404 语义可区分（页面据此给不同文案）：
+                    // 活动/未收尾文件 → 记录还没落盘；文件可读但无此 id → 该记录未落盘
+                    if (scan.state === 'active' || (scan.state === 'unreadable' && !scan.error)) {
+                        return adminJson(res, 404, {
+                            error: 'record not in memory and file not finalized',
+                            message: '该记录所在的抓包文件尚未收尾，暂不可读',
+                        });
+                    }
+                    return adminJson(res, 404, { error: 'record not written', message: '该记录未落盘' });
+                }
+                try {
+                    rec = await archive.getArchiveRecord(dir, file, line);
+                } catch (e) {
+                    return archiveFail(res, e);
+                }
+                if (!rec) return adminJson(res, 404, { error: 'record not written', message: '该记录未落盘' });
+            }
+            if (!rec) {
+                return adminJson(res, 404, {
+                    error: 'captureFile missing',
+                    message: '该记录未给出落盘文件名，无法定位归档位置',
+                });
+            }
+            const body = rec[field.body];
+            // 残缺行只返回元数据、没有正文（宁可少字段也不把整条记录判死）
+            if (typeof body !== 'string' || body === '') {
+                return adminJson(res, 404, { error: 'body unavailable', message: '该侧正文不可用' });
+            }
+            const bytes = Buffer.byteLength(body, 'utf8');
+            res.writeHead(200, {
+                'Content-Type': 'text/plain; charset=utf-8',
+                'Content-Length': String(bytes),
+                'X-Capture-Truncated': rec[field.truncated] ? '1' : '0',
+                'X-Capture-Bytes': String(bytes),
+                'X-Capture-Side': side,
+                'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff',
+            });
+            return res.end(body);
         }
         // 抓包详情：admin 会话 + sudo（headers/body 内容与开启抓包同一把钥匙，
         // 不低于落盘 0700 的暴露面）

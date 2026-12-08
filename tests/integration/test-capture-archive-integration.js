@@ -1,0 +1,573 @@
+// test-capture-archive-integration.js
+// 归档 API 集成测试（/files、/archive、/archive/record、/archive/search、/body）。
+// 运行：node --test tests/integration/test-capture-archive-integration.js
+//
+// 夹具要点：抓包文件必须"已收尾"才能扫出内容——zstd 压缩器从不 flush，未 end() 的
+// 文件在盘上是 0 字节（spec §7.2）。故夹具一律 end() 后再扫。
+// 门禁口径：列文件 / 归档元数据 = 登录会话；记录详情 / 搜索 / body = sudo。
+
+const { describe, it, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('http');
+const net = require('net');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const zlib = require('node:zlib');
+const { spawn } = require('child_process');
+const adminMod = require('../../src/admin');
+
+// 被 spawn 的主程序:入口在 src/,工作目录为仓库根(相对路径解析基准)
+const APP_ENTRY = path.join(__dirname, '..', '..', 'src', 'impersonator.js');
+const APP_CWD = path.join(__dirname, '..', '..');
+
+const PASSWORD = 'arch-pass-123';
+const SUDO_PASS = 'arch-sudo-pass-456';
+
+// 夹具文件：一份已收尾的三条记录 + 一份 0 字节文件(=未收尾，落盘 0 字节)
+// + 一份含坏行的文件（坏行占物理行号但不入索引 → 用来区分 indexed 与扫描总行数）
+const FIXTURE_NAME = 'capture-20261206-001.zst';
+const EMPTY_NAME = 'capture-20261206-002.zst';
+const BADLINE_NAME = 'capture-20261206-003.zst';
+// 穿越夹具：位于抓包目录的**上级**目录，任何被放行的穿越都会读到它
+const SENTINEL = 'SENTINEL-DO-NOT-LEAK';
+
+// 记录形态与生产方一致(impersonator.js 的记录字面量 + capture.js 回填)
+const REC = (i, over = {}) => Object.assign({
+    v: 1,
+    t: `2026-12-06T00:00:0${i}.000Z`,
+    id: i,
+    method: 'POST',
+    path: `/plain/v1/chat/completions`,
+    endpoint: '/plain',
+    backend: 'up',
+    modelRequested: 'gpt-4',
+    modelFinal: 'gpt-4',
+    status: 200,
+    protocolConverted: false,
+    stream: false,
+    durationMs: 12,
+    requestHeaders: ['content-type', 'application/json'],
+    upstreamRequestHeaders: ['content-type', 'application/json'],
+    responseHeaders: ['content-type', 'application/json'],
+    requestBodyTruncated: false,
+    responseBodyTruncated: false,
+    requestBody: `{"model":"gpt-4","messages":[],"n":${i}}`,
+    responseBody: `resp-body-${['alpha', 'beta', 'gamma'][i - 1]}`,
+    captureFile: FIXTURE_NAME,
+    requestBodyBytes: 30,
+    responseBodyBytes: 14,
+    upstreamRequestBodyBytes: 0,
+}, over);
+
+// 写一个已收尾的抓包文件（zstd 单帧，行分隔 JSON）
+function writeCapture(dir, name, records) {
+    return writeRaw(dir, name, records.map(r => JSON.stringify(r) + '\n').join(''));
+}
+
+// 写一个已收尾的抓包文件（原始文本：可混入坏行）
+function writeRaw(dir, name, text) {
+    const zstd = zlib.createZstdCompress();
+    const stream = fs.createWriteStream(path.join(dir, name));
+    zstd.pipe(stream);
+    zstd.end(Buffer.from(text, 'utf8'));
+    return new Promise((res) => stream.on('finish', res));
+}
+
+// 从 24999 起探测空闲端口，占用则递增，避免与残留服务冲突
+function findFreePort(start) {
+    return new Promise((resolve, reject) => {
+        const tryPort = (p, left) => {
+            if (left <= 0) return reject(new Error(`24999 起未找到空闲端口`));
+            const srv = net.createServer();
+            srv.once('error', () => tryPort(p + 1, left - 1));
+            srv.once('listening', () => srv.close(() => resolve(p)));
+            srv.listen(p, '127.0.0.1');
+        };
+        tryPort(start, 50);
+    });
+}
+
+async function waitFor(fn, timeoutMs, label) {
+    const deadline = Date.now() + timeoutMs;
+    let lastErr = null;
+    while (Date.now() < deadline) {
+        try { await fn(); return; } catch (e) { lastErr = e; }
+        await new Promise(r => setTimeout(r, 100));
+    }
+    throw new Error(`等待超时(${label})：${lastErr}`);
+}
+
+function cookieOf(res) {
+    const sc = res.headers.get('set-cookie');
+    assert.ok(sc, '响应应包含 Set-Cookie 头');
+    return sc.split(';')[0];
+}
+
+// --- echo 上游：返回最小合法 OpenAI 响应（内存态 body 取数用例要真的走过一次代理）---
+const echoServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+            id: 'chatcmpl-echo',
+            object: 'chat.completion',
+            created: 1,
+            model: 'echo',
+            choices: [{ index: 0, message: { role: 'assistant', content: 'echo' }, finish_reason: 'stop' }],
+        }));
+    });
+});
+
+let echoPort = 0;
+
+// 起一个服务实例（env 覆盖项由用例给出）
+async function startService(extraEnv) {
+    const port = await findFreePort(24999);
+    const url = `http://127.0.0.1:${port}`;
+    const child = spawn('bun', [APP_ENTRY], {
+        env: {
+            ...process.env,
+            LISTEN_HOST: '127.0.0.1',
+            LISTEN_PORT: String(port),
+            ENV_FILE: '',
+            ENDPOINTS_FILE: '',
+            ADMIN_PASSWORD: PASSWORD,
+            ...extraEnv,
+        },
+        cwd: APP_CWD,
+        stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    child.stdout.resume(); // 服务日志量小，持续排空避免 pipe 缓冲阻塞
+    child.stderr.resume();
+    await waitFor(async () => {
+        const r = await fetch(`${url}/_admin`);
+        if (r.status !== 200) throw new Error(`status ${r.status}`);
+    }, 15000, 'impersonator 服务启动');
+    return { child, url };
+}
+
+async function killService(child) {
+    if (!child) return;
+    child.kill('SIGTERM');
+    await new Promise(resolve => {
+        if (child.exitCode !== null) return resolve(); // 已退出
+        child.once('exit', resolve);
+        setTimeout(() => { try { child.kill('SIGKILL'); } catch {} resolve(); }, 2000); // 兜底强杀
+    });
+}
+
+// ---------- 归档 API 主实例（登录 + sudo 门禁两档都要） ----------
+describe('归档 API（/files、/archive、/archive/record、/archive/search、/body）', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'imp-arch-'));
+    const captureDir = path.join(tmp, 'impersonator'); // 尾段恰为 impersonator → 专属目录
+    let child = null;
+    let baseUrl = '';
+    let adminCookie = '';
+    let sudoCookie = '';
+
+    const q = (pathname, params, cookie) => {
+        const u = new URL(`${baseUrl}/_admin/api/capture/${pathname}`);
+        for (const [k, v] of Object.entries(params || {})) u.searchParams.set(k, v);
+        return fetch(u, { headers: { Cookie: cookie } });
+    };
+
+    before(async () => {
+        await new Promise(resolve => echoServer.listen(0, '127.0.0.1', resolve));
+        echoPort = echoServer.address().port;
+
+        fs.mkdirSync(captureDir, { recursive: true });
+        // 穿越夹具放在抓包目录的上级：任何被放行的穿越都会读到它
+        fs.writeFileSync(path.join(tmp, 'secret.txt'), SENTINEL);
+        await writeCapture(captureDir, FIXTURE_NAME, [
+            REC(1),
+            REC(2, { status: 500, responseBodyTruncated: true, t: '2026-12-06T00:00:02.000Z' }),
+            REC(3, { requestBodyTruncated: true, t: '2026-12-07T00:00:03.000Z' }),
+        ]);
+        // 0 字节文件 = 未收尾的抓包文件（压缩器从不 flush）
+        fs.writeFileSync(path.join(captureDir, EMPTY_NAME), '');
+        // 含坏行的文件：坏行占物理行号但不入索引（totalAll 必须取 indexed 而非扫描总行数）
+        await writeRaw(captureDir, BADLINE_NAME, [
+            JSON.stringify(REC(11, { captureFile: BADLINE_NAME, t: '2026-12-06T00:00:11.000Z' })),
+            '{ 这不是合法 JSON',
+            JSON.stringify(REC(12, { captureFile: BADLINE_NAME, t: '2026-12-06T00:00:12.000Z' })),
+        ].join('\n') + '\n');
+
+        const s = await startService({
+            SUDO_PASSWORD: SUDO_PASS,
+            CAPTURE_DIR: captureDir,
+            BACKENDS: JSON.stringify({ up: { target: `http://127.0.0.1:${echoPort}`, protocol: 'openai' } }),
+            ENDPOINTS: JSON.stringify([{ path: '/plain', default_backend: 'up', protocol: 'openai' }]),
+        });
+        child = s.child;
+        baseUrl = s.url;
+
+        const lr = await fetch(`${baseUrl}/_admin/api/login`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: PASSWORD }),
+        });
+        assert.equal(lr.status, 200, 'login 应成功');
+        adminCookie = cookieOf(lr);
+        const sr = await fetch(`${baseUrl}/_admin/api/sudo`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: SUDO_PASS }),
+        });
+        assert.equal(sr.status, 200, 'sudo 提权应成功');
+        sudoCookie = cookieOf(sr);
+    });
+
+    after(async () => {
+        await killService(child);
+        if (typeof echoServer.closeIdleConnections === 'function') echoServer.closeIdleConnections();
+        await new Promise(resolve => echoServer.close(resolve));
+        fs.rmSync(tmp, { recursive: true, force: true });
+    });
+
+    it('GET /files：列出夹具文件（含大小/日期/序号/活动标记）', async () => {
+        const r = await q('files', {}, adminCookie);
+        assert.equal(r.status, 200, 'files 应 200');
+        const out = await r.json();
+        assert.equal(out.available, true, '已配 CAPTURE_DIR → available true');
+        assert.equal(out.dir, captureDir, 'dir 应为解析后的抓包目录');
+        assert.ok(Array.isArray(out.files), 'files 应为数组');
+        const f = out.files.find(x => x.name === FIXTURE_NAME);
+        assert.ok(f, 'files 应含夹具文件');
+        assert.ok(f.bytes > 0, '夹具文件应有字节数');
+        assert.equal(f.day, '20261206', 'day 应从文件名解析');
+        assert.equal(f.seq, 1, 'seq 应从文件名解析');
+        assert.equal(f.active, false, '夹具文件不是当前活动文件');
+        assert.equal(typeof f.mtimeMs, 'number', 'mtimeMs 应为数值');
+    });
+
+    it('GET /archive：entries 长度等于记录数，state=ok，totalAll=索引条数', async () => {
+        const r = await q('archive', { file: FIXTURE_NAME }, adminCookie);
+        assert.equal(r.status, 200, 'archive 应 200');
+        const out = await r.json();
+        assert.equal(out.file, FIXTURE_NAME);
+        assert.equal(out.entries.length, 3, 'entries 应为三条记录');
+        assert.equal(out.total, 3, 'total 应为过滤后的条数');
+        assert.equal(out.totalAll, 3, 'totalAll 应为索引到的条数');
+        assert.equal(out.offset, 0, 'offset 默认 0');
+        assert.equal(out.state, 'ok', 'state 应为 ok（文件已收尾且可解压）');
+        assert.equal(out.badLines, 0, '夹具无坏行');
+        assert.equal(out.truncated, false, '未达索引上限 → truncated false');
+        assert.equal(typeof out.scanMs, 'number', 'scanMs 应为数值');
+        // 轻量元数据：不得带 body 原文
+        assert.equal(out.entries[0].responseBody, undefined, '条目不得含 body 原文');
+        assert.equal(out.entries[0].id, 1, '条目应含 id');
+    });
+
+    it('GET /archive?status=500：只返回该状态的记录', async () => {
+        const r = await q('archive', { file: FIXTURE_NAME, status: '500' }, adminCookie);
+        assert.equal(r.status, 200);
+        const out = await r.json();
+        assert.equal(out.entries.length, 1, '只应返回一条');
+        assert.equal(out.entries[0].status, 500);
+        assert.equal(out.total, 1, 'total 为过滤后条数');
+        assert.equal(out.totalAll, 3, 'totalAll 仍是索引条数');
+    });
+
+    it('GET /archive?trunc=1：只返回有截断标记的记录', async () => {
+        const r = await q('archive', { file: FIXTURE_NAME, trunc: '1' }, adminCookie);
+        assert.equal(r.status, 200);
+        const out = await r.json();
+        assert.equal(out.entries.length, 2, '两条记录有截断标记');
+        for (const e of out.entries) {
+            assert.ok(e.requestBodyTruncated || e.responseBodyTruncated, '只应含截断记录');
+        }
+    });
+
+    it('GET /archive?from=&to=：时间区间过滤（闭区间）', async () => {
+        const r = await q('archive', {
+            file: FIXTURE_NAME, from: '2026-12-07T00:00:00.000Z', to: '2026-12-07T23:59:59.999Z',
+        }, adminCookie);
+        assert.equal(r.status, 200);
+        const out = await r.json();
+        assert.equal(out.entries.length, 1, '只有第三条落在 12-07 区间');
+        assert.equal(out.entries[0].id, 3);
+    });
+
+    it('GET /archive?offset=&limit=：分页切片', async () => {
+        const r = await q('archive', { file: FIXTURE_NAME, offset: '1', limit: '1' }, adminCookie);
+        assert.equal(r.status, 200);
+        const out = await r.json();
+        assert.equal(out.offset, 1, 'offset 应回显');
+        assert.equal(out.entries.length, 1, 'limit 应生效');
+        assert.equal(out.entries[0].line, 2, '应取第二行');
+        assert.equal(out.total, 3, 'total 是过滤后总条数（不受分页影响）');
+    });
+
+    it('GET /archive：坏行不入索引，totalAll 取 indexed（≠ 扫描总行数），行号是物理行号', async () => {
+        const r = await q('archive', { file: BADLINE_NAME }, adminCookie);
+        assert.equal(r.status, 200);
+        const out = await r.json();
+        assert.equal(out.entries.length, 2, '两条合法记录入索引');
+        assert.equal(out.totalAll, 2, 'totalAll 必须是索引到的条数（坏行不计）');
+        assert.equal(out.badLines, 1, '坏行应被计数');
+        assert.equal(out.entries[0].line, 1, '行号是物理行号');
+        assert.equal(out.entries[1].line, 3, '坏行仍占一个物理行号');
+
+        // 按物理行号取记录：坏行之后的记录仍可取到（行号与索引同源）
+        const rec = await q('archive/record', { file: BADLINE_NAME, line: '3' }, `${adminCookie}; ${sudoCookie}`);
+        assert.equal(rec.status, 200, '第 3 物理行应可取到');
+        assert.equal((await rec.json()).id, 12, '取到的应是坏行之后的记录');
+    });
+
+    it('参数校验：非法筛选/行号/侧别 → 400；不存在的文件 → 404；limit 超上限被钳制', async () => {
+        const badStatus = await q('archive', { file: FIXTURE_NAME, status: 'abc' }, adminCookie);
+        assert.equal(badStatus.status, 400, '非法 status 应 400');
+
+        const badTime = await q('archive', { file: FIXTURE_NAME, from: 'not-a-time' }, adminCookie);
+        assert.equal(badTime.status, 400, '非法 from 应 400');
+
+        const badLine = await q('archive/record', { file: FIXTURE_NAME, line: 'abc' }, `${adminCookie}; ${sudoCookie}`);
+        assert.equal(badLine.status, 400, '非法 line 应 400');
+
+        const badSide = await q('body', { id: '1', file: FIXTURE_NAME, side: 'bogus' }, `${adminCookie}; ${sudoCookie}`);
+        assert.equal(badSide.status, 400, '非法 side 应 400');
+
+        const badSearchSide = await q('archive/search', { file: FIXTURE_NAME, q: 'x', side: 'bogus' }, `${adminCookie}; ${sudoCookie}`);
+        assert.equal(badSearchSide.status, 400, '非法 side 应 400');
+
+        const noKeyword = await q('archive/search', { file: FIXTURE_NAME }, `${adminCookie}; ${sudoCookie}`);
+        assert.equal(noKeyword.status, 400, '缺 q 应 400');
+
+        const missingFile = await q('archive', { file: 'capture-20261206-999.zst' }, adminCookie);
+        assert.equal(missingFile.status, 404, '不存在的文件应 404');
+
+        const bigLimit = await q('archive', { file: FIXTURE_NAME, limit: '99999' }, adminCookie);
+        assert.equal(bigLimit.status, 200, '超上限 limit 应被钳制而非报错');
+        assert.equal((await bigLimit.json()).entries.length, 3, '钳制后仍应返回全部三条');
+    });
+
+    it('GET /archive?status=500,200：多状态码并集筛选', async () => {
+        const r = await q('archive', { file: FIXTURE_NAME, status: '500,200' }, adminCookie);
+        assert.equal(r.status, 200);
+        const out = await r.json();
+        assert.equal(out.entries.length, 3, '两个状态码都应命中');
+        assert.equal(out.total, 3);
+    });
+
+    it('GET /archive/record：返回完整记录（含 body）', async () => {
+        const r = await q('archive/record', { file: FIXTURE_NAME, line: '1' }, `${adminCookie}; ${sudoCookie}`);
+        assert.equal(r.status, 200, 'record 应 200');
+        const rec = await r.json();
+        assert.equal(rec.id, 1, 'id 应与夹具一致');
+        assert.equal(rec.responseBody, 'resp-body-alpha', '完整记录应含 body');
+        assert.ok(Array.isArray(rec.requestHeaders), '完整记录应含 header 数组');
+    });
+
+    it('GET /archive/record?download=1：带 Content-Disposition: attachment', async () => {
+        const r = await q('archive/record', { file: FIXTURE_NAME, line: '1', download: '1' }, `${adminCookie}; ${sudoCookie}`);
+        assert.equal(r.status, 200);
+        assert.match(r.headers.get('content-disposition') || '', /attachment/, '应带 attachment 头');
+        assert.match(r.headers.get('content-type') || '', /application\/json/, '应为 application/json');
+        const rec = JSON.parse(await r.text());
+        assert.equal(rec.id, 1, '下载内容应与记录一致');
+    });
+
+    it('GET /archive/record：行号不存在 → 404', async () => {
+        const r = await q('archive/record', { file: FIXTURE_NAME, line: '99' }, `${adminCookie}; ${sudoCookie}`);
+        assert.equal(r.status, 404, '不存在的行号应 404');
+    });
+
+    it('GET /archive/search：命中行号与侧别', async () => {
+        const r = await q('archive/search', { file: FIXTURE_NAME, q: 'resp-body-alpha' }, `${adminCookie}; ${sudoCookie}`);
+        assert.equal(r.status, 200, 'search 应 200');
+        const out = await r.json();
+        assert.ok(Array.isArray(out.hits), 'hits 应为数组');
+        assert.equal(out.hits.length, 1, '应只有一条命中');
+        assert.equal(out.hits[0].line, 1, '命中行号');
+        assert.equal(out.hits[0].side, 'response', '命中侧别');
+        assert.ok(out.hits[0].snippet.includes('resp-body-alpha'), '片段应含关键词');
+        assert.equal(out.total, 1, 'total 为命中条数');
+        assert.equal(out.truncated, false, '未达上限 → truncated false');
+    });
+
+    it('GET /archive/search?side=request：限定侧别后无命中', async () => {
+        const r = await q('archive/search', { file: FIXTURE_NAME, q: 'resp-body-alpha', side: 'request' }, `${adminCookie}; ${sudoCookie}`);
+        assert.equal(r.status, 200);
+        const out = await r.json();
+        assert.equal(out.hits.length, 0, '请求侧不应命中');
+        assert.equal(out.total, 0);
+    });
+
+    it('GET /body：磁盘回落取到正文，带截断/字节/侧别响应头', async () => {
+        const r = await q('body', { id: '1', file: FIXTURE_NAME, side: 'response' }, `${adminCookie}; ${sudoCookie}`);
+        assert.equal(r.status, 200, 'body 应 200');
+        assert.match(r.headers.get('content-type') || '', /text\/plain/, '应为 text/plain');
+        assert.equal(r.headers.get('x-capture-side'), 'response', '应带侧别头');
+        assert.equal(r.headers.get('x-capture-truncated'), '0', '未截断记录 → 0');
+        assert.equal(r.headers.get('x-capture-bytes'), String(Buffer.byteLength('resp-body-alpha', 'utf8')), '字节数头');
+        assert.equal(await r.text(), 'resp-body-alpha', '正文应等于夹具里的 responseBody');
+    });
+
+    it('GET /body：截断记录带 x-capture-truncated: 1', async () => {
+        const r = await q('body', { id: '2', file: FIXTURE_NAME, side: 'response' }, `${adminCookie}; ${sudoCookie}`);
+        assert.equal(r.status, 200);
+        assert.equal(r.headers.get('x-capture-truncated'), '1', '响应侧截断 → 1');
+        assert.equal(await r.text(), 'resp-body-beta');
+    });
+
+    it('GET /body：id 非整数 → 400', async () => {
+        const r = await q('body', { id: 'abc', file: FIXTURE_NAME }, `${adminCookie}; ${sudoCookie}`);
+        assert.equal(r.status, 400, '非法 id 应 400');
+    });
+
+    it('GET /body：三种 404 语义可区分', async () => {
+        const noFile = await q('body', { id: '999' }, `${adminCookie}; ${sudoCookie}`);
+        assert.equal(noFile.status, 404, '未给 file 且内存无记录 → 404');
+        assert.equal((await noFile.json()).error, 'captureFile missing', '缺 file → captureFile missing');
+
+        const notWritten = await q('body', { id: '999', file: FIXTURE_NAME }, `${adminCookie}; ${sudoCookie}`);
+        assert.equal(notWritten.status, 404);
+        assert.equal((await notWritten.json()).error, 'record not written', '文件可读但无此 id → record not written');
+
+        const notFinal = await q('body', { id: '999', file: EMPTY_NAME }, `${adminCookie}; ${sudoCookie}`);
+        assert.equal(notFinal.status, 404);
+        assert.equal((await notFinal.json()).error, 'record not in memory and file not finalized',
+            '未收尾文件 → record not in memory and file not finalized');
+    });
+
+    it('路径穿越：file=../secret.txt / ..%2Fsecret.txt / etc%2Fpasswd 一律被拒且不泄漏内容', async () => {
+        const badFiles = ['../secret.txt', '..%2Fsecret.txt', 'etc%2Fpasswd', '../capture-20261206-001.zst'];
+        for (const bad of badFiles) {
+            for (const [route, extra] of [
+                ['archive', {}],
+                ['archive/record', { line: '1' }],
+                ['archive/search', { q: 'x' }],
+                ['body', { id: '1' }],
+            ]) {
+                const r = await q(route, { file: bad, ...extra }, `${adminCookie}; ${sudoCookie}`);
+                assert.ok(r.status === 404 || r.status === 400,
+                    `${route}?file=${bad} 应 404/400，实得 ${r.status}`);
+                const text = await r.text();
+                assert.ok(!text.includes(SENTINEL), `${route}?file=${bad} 泄漏了文件内容`);
+                // 必须是**路由层**白名单拒绝（模块内另有同款白名单：靠模块兜底不算数）
+                assert.equal(JSON.parse(text).error, '抓包文件名不合法',
+                    `${route}?file=${bad} 应由路由层文件名白名单拒绝`);
+            }
+        }
+    });
+
+    it('sudo 门禁：未提权时 record/search/body → 403；files/archive → 200', async () => {
+        for (const [route, extra] of [
+            ['archive/record', { file: FIXTURE_NAME, line: '1' }],
+            ['archive/search', { file: FIXTURE_NAME, q: 'alpha' }],
+            ['body', { id: '1', file: FIXTURE_NAME }],
+        ]) {
+            const r = await q(route, extra, adminCookie);
+            assert.equal(r.status, 403, `${route} 未提权应 403`);
+        }
+        const files = await q('files', {}, adminCookie);
+        assert.equal(files.status, 200, 'files 只需登录会话');
+        const arch = await q('archive', { file: FIXTURE_NAME }, adminCookie);
+        assert.equal(arch.status, 200, 'archive 只需登录会话');
+    });
+
+    it('sudo 门禁：sudo 会话已过期 → 403（与"未提权"文案可区分）', async () => {
+        const expired = adminMod.issueSudo(SUDO_PASS, -10); // key 随口令确定性派生
+        const r = await q('archive/record', { file: FIXTURE_NAME, line: '1' },
+            `${adminCookie}; admin_sudo=${expired}`);
+        assert.equal(r.status, 403, '过期 sudo 应 403');
+        const body = await r.json();
+        assert.match(body.error, /过期/, '过期文案应与"未提权"可区分');
+    });
+
+    it('无登录会话：归档路由一律 401', async () => {
+        for (const [route, extra] of [
+            ['files', {}],
+            ['archive', { file: FIXTURE_NAME }],
+            ['archive/record', { file: FIXTURE_NAME, line: '1' }],
+            ['archive/search', { file: FIXTURE_NAME, q: 'alpha' }],
+            ['body', { id: '1' }],
+        ]) {
+            const r = await q(route, extra, '');
+            assert.equal(r.status, 401, `${route} 无会话应 401`);
+        }
+    });
+
+    it('内存优先：/body 命中内存缓冲（未落盘的记录也能取到）', async () => {
+        // 开窗 → 走一次代理 → 轮询 stream 建立内存惰性窗口 → 停窗
+        const on = await fetch(`${baseUrl}/_admin/api/capture`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: `${adminCookie}; ${sudoCookie}` },
+            body: JSON.stringify({ durationMin: 1 }),
+        });
+        assert.equal(on.status, 200, '开窗应 200');
+        await (await fetch(`${baseUrl}/_admin/api/capture/stream?since=0`, { headers: { Cookie: adminCookie } })).json();
+
+        const pr = await fetch(`${baseUrl}/plain/v1/chat/completions`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model: 'mem-probe', messages: [] }),
+        });
+        assert.notEqual(pr.status, 404, '代理请求应被转发');
+        await pr.text();
+
+        const stream = await (await fetch(`${baseUrl}/_admin/api/capture/stream?since=0`, { headers: { Cookie: adminCookie } })).json();
+        const entry = stream.entries[stream.entries.length - 1];
+        assert.ok(entry, '内存缓冲应有记录');
+
+        // 活动文件标记：开窗写入后，当前正在写的文件应被标 active
+        const filesOut = await (await fetch(`${baseUrl}/_admin/api/capture/files`, { headers: { Cookie: adminCookie } })).json();
+        assert.ok(filesOut.files.some(f => f.active === true), '应有活动文件被标记 active');
+        assert.ok(filesOut.files.some(f => f.name === FIXTURE_NAME && f.active === false), '已收尾的夹具文件不应是活动文件');
+
+        // 只给 id（不给 file）：内存命中即可取到 body
+        const r = await q('body', { id: String(entry.id), side: 'response' }, `${adminCookie}; ${sudoCookie}`);
+        assert.equal(r.status, 200, '内存命中应 200');
+        assert.equal(r.headers.get('x-capture-side'), 'response');
+        const text = await r.text();
+        assert.ok(text.includes('chatcmpl-echo'), '内存 body 应为上游响应原文');
+
+        const off = await fetch(`${baseUrl}/_admin/api/capture`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: `${adminCookie}; ${sudoCookie}` },
+            body: JSON.stringify({ enabled: false }),
+        });
+        assert.equal(off.status, 200, '停窗应 200');
+    });
+});
+
+// ---------- sudo 未启用：归档的取数类路由一律 403 ----------
+describe('归档 API：sudo 未启用时取数类路由 403', () => {
+    let child = null;
+    let baseUrl = '';
+    let adminCookie = '';
+
+    before(async () => {
+        const s = await startService({
+            SUDO_PASSWORD: '', // 未配 sudo 口令
+            CAPTURE_DIR: path.join(os.tmpdir(), 'imp-arch-nosudo'),
+            BACKENDS: '{}',
+            ENDPOINTS: '[]',
+        });
+        child = s.child;
+        baseUrl = s.url;
+        const lr = await fetch(`${baseUrl}/_admin/api/login`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: PASSWORD }),
+        });
+        assert.equal(lr.status, 200, 'login 应成功');
+        adminCookie = cookieOf(lr);
+    });
+
+    after(async () => {
+        await killService(child);
+    });
+
+    it('record/search/body → 403 sudo 模式未启用', async () => {
+        for (const [route, extra] of [
+            ['archive/record', { file: FIXTURE_NAME, line: '1' }],
+            ['archive/search', { file: FIXTURE_NAME, q: 'alpha' }],
+            ['body', { id: '1' }],
+        ]) {
+            const u = new URL(`${baseUrl}/_admin/api/capture/${route}`);
+            for (const [k, v] of Object.entries(extra)) u.searchParams.set(k, v);
+            const r = await fetch(u, { headers: { Cookie: adminCookie } });
+            assert.equal(r.status, 403, `${route} 应 403`);
+            assert.equal((await r.json()).error, 'sudo 模式未启用');
+        }
+    });
+});
