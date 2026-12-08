@@ -1096,6 +1096,28 @@ test('关键词按字面量匹配（正则元字符不得当模式）', async ()
     assert.strictEqual(r2.hits.length, 0);
 });
 
+test('粗筛无前缀歧义：连续反斜杠关键词不得指数回溯', async () => {
+    // 关键词里连续反斜杠 + 整段失配（尾部放一个正文里不可能出现的 'Z'）=
+    // 粗筛正则的最坏回溯形态。候选集一旦出现前缀歧义（单个反斜杠 vs 双反斜杠），
+    // 就会退化成 (a|aa)* 型指数回溯：一次粗筛能拖到秒级（spec §7.2 要求线性）。
+    const dir = mkDir();
+    const name = 'capture-20261206-001.zst';
+    const mkCase = async (n) => {
+        const d = mkDir();
+        await writeCapture(d, name, [REC(1, { requestBody: '\\'.repeat(n) })]);
+        const t0 = process.hrtime.bigint();
+        const r = await archive.searchArchive(d, name, '\\'.repeat(n) + 'ZZZ', { side: 'request' });
+        const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+        return { ms, hits: r.hits.length };
+    };
+    const small = await mkCase(10);
+    const big = await mkCase(22);
+    assert.strictEqual(big.hits, 0, '关键词尾部不存在 → 不得命中');
+    assert.ok(big.ms < 2000, `22 个连续反斜杠的粗筛耗时 ${big.ms.toFixed(1)}ms, 不得是秒级`);
+    assert.ok(big.ms < small.ms * 10 + 200,
+        `耗时不得随反斜杠个数指数增长: 10 个 ${small.ms.toFixed(1)}ms → 22 个 ${big.ms.toFixed(1)}ms`);
+});
+
 test('T15 字段序（字节数在 body 之前）下搜索同样可用', async () => {
     const dir = mkDir();
     await writeCapture(dir, 'capture-20261206-001.zst', [

@@ -741,12 +741,20 @@ function caseEquivalentCodes(cp) {
  * 于是无论写盘方用哪种 JSON 转义偏好（JSON.stringify / ensureAscii / 自定义），
  * 粗筛只会"多命中"、不会"漏命中"——前提从"落盘恰好是某种序列化结果"收缩为
  * "落盘是 JSON"（本模块本来就只处理 JSON 行）。
+ *
+ * **候选集必须两两互不为前缀**（否则匹配失败时回溯呈指数级）：
+ * JSON 字符串里单个反斜杠只能由 "\\"（2 字符）或 "（6 字符）解码而来，
+ * 故反斜杠**不设**"单个裸反斜杠"候选——它与 "\\" 构成前缀歧义
+ * （前者是后者的前缀）→ 关键词含连续反斜杠且整段失配时，(a|aa)* 型回溯
+ * 会把一次粗筛拖到秒级（详见 spec §7.2「粗筛必须编码无关且线性」）。
  */
 function buildCoarsePattern(term) {
     let out = '';
     for (const ch of term) {
         const cp = ch.codePointAt(0);
-        const alts = [escapeRegExp(ch)];
+        const alts = [];
+        // ① 字面量形态：反斜杠除外（见上：裸反斜杠不是合法的 JSON 编码，且与 "\\" 前缀歧义）
+        if (cp !== 0x5c) alts.push(escapeRegExp(ch));
         for (const vcp of caseEquivalentCodes(cp)) {
             if (vcp <= 0xffff) {
                 alts.push('\\\\u' + vcp.toString(16).padStart(4, '0'));
