@@ -501,8 +501,12 @@ test('大 body 独立页:从抓包页进入时「← 返回」回抓包页', asy
     await expect(page.locator('#cap-status')).toContainText('运行中', { timeout: 10_000 });
 
     // 3MB 响应 → 被 CAPTURE_MAX_BODY 截断 → 出现「在新页面查看」入口
-    await api.get(`${PROXY}/mock/v1/__big?kb=3072`);
-    const card = page.locator('#cap-list .cap-item').filter({ hasText: '/mock/v1/__big' }).first();
+    // （用唯一模型名定位本用例的记录：前序用例也打过同一条路径，不能取 first）
+    await api.post(`${PROXY}/mock/v1/__big?kb=3072`, {
+        headers: { authorization: 'Bearer inbound-e2e-token', 'content-type': 'application/json' },
+        data: { model: 'claude-big-back', messages: [] },
+    });
+    const card = page.locator('#cap-list .cap-item').filter({ hasText: 'claude-big-back' }).first();
     await expect(card).toBeVisible({ timeout: 15_000 });
     await card.locator('.cap-expand').click();
     const link = card.locator('a', { hasText: '在新页面查看' }).first();
