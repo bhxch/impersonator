@@ -172,3 +172,86 @@ test('归档页空态：未配 CAPTURE_DIR 与无落盘文件分别给不同提�
     await page.goto('/_admin/archive');
     await expect(page.locator('#arc-files-empty')).toContainText('暂无落盘抓包文件');
 });
+
+
+// 复审 fix round 1 的五处（各须有明确反馈，不得静默）：
+//   ① 空关键词 → 明确文案；② 未提权时搜索 → 给文案、**不弹提权框**（用户没点任何钮）；
+//   ③ 文件清单失败 → 回显服务端中文原因；④ 取页失败 → 自动重试自愈（不留「…」死占位）；
+//   ⑤ 重新登录后按新清单校验旧选择 → 旧文件已删则丢弃并重选。
+test('归档页：空关键词/未提权搜索/清单失败/取页重试/旧选择失效 各有明确反馈', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const flushed = await seedArchiveFile(page);
+
+    // ① 空关键词 → 明确文案（不是静默清空命中区）
+    await page.goto('/_admin/archive');
+    await page.locator('#archive-files .arc-file', { hasText: flushed.name })
+        .locator('.arc-file-name').click();
+    await expect(page.locator('#archive-entries .jv-line:visible')).toHaveCount(2);
+    await page.locator('#arc-search').click(); // 关键词为空
+    await expect(page.locator('#archive-hits')).toContainText('请输入关键词后搜索');
+
+    // ② 未提权时搜索 → 「需要 sudo 提权」文案，**不弹提权模态**
+    //   （抹掉提权态：config 轮询回 sudoActive=false，页面据此禁用搜索钮）
+    await page.route('**/_admin/api/config', async route => {
+        const resp = await route.fetch();
+        const data = await resp.json();
+        if (data.admin) data.admin.sudoActive = false;
+        await route.fulfill({ response: resp, body: JSON.stringify(data) });
+    });
+    await expect(page.locator('#arc-search')).toBeDisabled({ timeout: 15_000 }); // 门禁生效
+    await page.locator('#arc-q').fill('mock-500-marker');
+    await page.waitForTimeout(800); // 等输入防抖触发自动搜索
+    await expect(page.locator('#arc-error')).toContainText('搜索需要 sudo 提权');
+    await expect(page.locator('#sudo-modal')).toBeHidden(); // 不得弹提权框
+    await page.unroute('**/_admin/api/config');
+
+    // ③ 文件清单失败 → 回显服务端中文原因（不只给 HTTP 码）
+    await page.route('**/_admin/api/capture/files', async route => {
+        await route.fulfill({
+            status: 500,
+            contentType: 'application/json',
+            body: JSON.stringify({ error: '抓包目录读取失败' }),
+        });
+    });
+    await page.reload();
+    await expect(page.locator('#arc-files-error')).toContainText('抓包目录读取失败');
+    await page.unroute('**/_admin/api/capture/files');
+
+    // ④a 取页失败 → 明确错误文案（一直断 → 重试也失败 → 错误行常驻，不静默）
+    await page.goto('/_admin/archive');
+    await page.locator('#archive-files .arc-file', { hasText: flushed.name })
+        .locator('.arc-file-name').click();
+    await expect(page.locator('#archive-entries .jv-line:visible')).toHaveCount(2);
+    await page.route(/\/_admin\/api\/capture\/archive\?/, route => route.abort('failed'));
+    await page.locator('#arc-refresh').click();
+    await expect(page.locator('#arc-error')).toContainText('归档记录拉取失败');
+    await page.unroute(/\/_admin\/api\/capture\/archive\?/);
+
+    // ④b 取页失败 → 自动重试自愈（断一次 → 重试成功 → 记录行回来，不留死占位）
+    let broken = true;
+    await page.route(/\/_admin\/api\/capture\/archive\?/, async route => {
+        if (broken) { broken = false; await route.abort('failed'); return; }
+        await route.continue();
+    });
+    await page.locator('#arc-refresh').click(); // 重新取页 → 被断一次
+    await expect(page.locator('#archive-entries .jv-line:visible')).toHaveCount(2, { timeout: 15_000 });
+    await page.unroute(/\/_admin\/api\/capture\/archive\?/);
+
+    // ⑤ 重新登录后按新清单校验旧选择 → 旧文件已不在清单则丢弃并重选首个
+    await page.goto('/_admin/archive');
+    await page.locator('#archive-files .arc-file', { hasText: flushed.name })
+        .locator('.arc-file-name').click();
+    await expect(page.locator('#archive-entries .jv-line:visible')).toHaveCount(2);
+    // 清单换掉旧文件 → 恢复路径（重新登录/刷新）须丢弃失效选择，不持着无效选择拉记录
+    await page.route('**/_admin/api/capture/files', async route => {
+        await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ available: true, files: [] }),
+        });
+    });
+    await page.locator('#arc-refresh').click();
+    await expect(page.locator('#arc-files-empty')).toContainText('暂无落盘抓包文件');
+    await expect(page.locator('#archive-entries .jv-line:visible')).toHaveCount(0);
+    await page.unroute('**/_admin/api/capture/files');
+});

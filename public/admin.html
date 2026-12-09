@@ -4741,6 +4741,8 @@ try {
     var ARCH_PAGE = 200;    // 记录元数据分页步长（服务端 limit 上限 1000）
     var ARCH_LIST_H = 420;  // 记录列表可视高度（px）
     var ARCH_DEBOUNCE = 400; // 筛选/搜索输入防抖（spec §7.9：回车或防抖触发）
+    var ARCH_RETRY_MAX = 3;  // 单页取数失败的最大重试次数
+    var ARCH_RETRY_MS = 1200; // 重试间隔（ms）
     var arch = {
         available: false,      // 服务端是否配置了 CAPTURE_DIR
         files: [],             // /files 清单
@@ -4758,6 +4760,9 @@ try {
         exportBtn: null,       // 当前详情页的导出钮（sudo 门禁联动）
         filterTimer: null,     // 筛选防抖定时器
         searchTimer: null,     // 搜索防抖定时器
+        retryTimer: null,      // 取页失败的重试定时器
+        retryTries: 0,         // 重试计数（成功即复位）
+        sudoKnown: false,      // sudo 态是否已知（首个 config 轮询回来后才算已知）
         searchGen: 0,          // 搜索竞态代：后发先至时丢弃陈旧结果
     };
     var archiveConfigPoller = null;
@@ -4808,7 +4813,8 @@ try {
         archiveNote.textContent = msg;
     }
 
-    // 未提权时的门禁：搜索/导出要 sudo（spec §7.9.1）→ 禁用 + title 说明
+    // 未提权时的门禁：搜索/导出/落盘要 sudo（spec §7.9.1）→ 禁用 + title 说明。
+    // sudo 态未知时（首个 config 轮询未回）按「未提权」处理：控件先禁用，轮询回来再放开
     function archiveUpdateGates() {
         var live = sudoLive();
         arcSearchBtn.disabled = !live;
@@ -4816,6 +4822,12 @@ try {
         if (arch.exportBtn) {
             arch.exportBtn.disabled = !live;
             arch.exportBtn.title = live ? '导出该条记录原文（附件下载）' : '需提权后导出';
+        }
+        // 落盘钮在文件清单里（随清单重绘），此处按当前 DOM 更新
+        var flushBtns = archiveFiles.querySelectorAll('.arc-flush');
+        for (var i = 0; i < flushBtns.length; i++) {
+            flushBtns[i].disabled = !live;
+            flushBtns[i].title = live ? '强制收尾当前抓包文件（压缩帧落盘后即可读）' : '需提权后落盘';
         }
     }
 
@@ -4884,7 +4896,9 @@ try {
             head.appendChild(badge('写入中', 'badge-warn'));
             var flushBtn = el('button', 'btn-sm arc-flush', '落盘');
             flushBtn.type = 'button';
-            flushBtn.title = '强制收尾当前抓包文件（压缩帧落盘后即可读）';
+            var live = sudoLive();
+            flushBtn.disabled = !live;
+            flushBtn.title = live ? '强制收尾当前抓包文件（压缩帧落盘后即可读）' : '需提权后落盘';
             flushBtn.addEventListener('click', function (ev) {
                 ev.stopPropagation(); // 落盘钮不触发选文件
                 archiveFlush();
@@ -4932,6 +4946,8 @@ try {
 
     // 换文件/改筛选 → 清缓存重取（行序号含义随筛选变化，必须整体重取）
     function archiveResetRecords() {
+        if (arch.retryTimer) { clearTimeout(arch.retryTimer); arch.retryTimer = null; }
+        arch.retryTries = 0;
         arch.rows = new Map();
         arch.pages = new Set();
         arch.total = 0;
@@ -4963,17 +4979,20 @@ try {
             + '&offset=' + offset + '&limit=' + ARCH_PAGE + (qs ? '&' + qs : '');
         var res;
         try { res = await fetchJSON(url); } catch (e) {
+            arch.pages.delete(offset); // 取失败 → 撤销占位（重试时会重新取这一页）
             archiveSetError('归档记录拉取失败：' + e.message);
+            archiveScheduleRetry(offset, file, gen); // 网络层失败 → 安排重试（见 archiveScheduleRetry）
             return;
         }
         if (gen !== arch.gen || file !== arch.file) return; // 期间换了文件/改了筛选 → 丢弃陈旧响应
         if (res.status === 401) { archiveEnterLogin(); return; }
         if (res.status !== 200 || !res.data) {
-            arch.pages.delete(offset); // 取失败 → 撤销占位，下次缺口上报可重试
-            var msg = res.data && res.data.error ? res.data.error : ('HTTP ' + res.status);
-            archiveSetError('归档记录拉取失败：' + msg);
+            arch.pages.delete(offset); // 取失败 → 撤销占位（重试时会重新取这一页）
+            archiveSetError('归档记录拉取失败：' + archiveErrMsg(res, 'HTTP ' + res.status));
+            archiveScheduleRetry(offset, file, gen);
             return;
         }
+        arch.retryTries = 0; // 取成功 → 重试计数复位
         var d = res.data;
         var entries = Array.isArray(d.entries) ? d.entries : [];
         for (var i = 0; i < entries.length; i++) arch.rows.set(offset + i, entries[i]);
@@ -5180,7 +5199,18 @@ try {
     async function archiveSearch() {
         var q = arcQuery.value.trim();
         archiveHits.textContent = '';
-        if (!q) return;
+        if (!q) {
+            // 三种情形各有文案：空关键词 / 未提权 / 无命中（不得静默）
+            archiveHits.appendChild(el('p', 'empty-note', '请输入关键词后搜索'));
+            return;
+        }
+        // sudo 门禁（spec §7.9.1）：与「搜索」钮的禁用态一致——未提权给文案、**不弹提权模态**
+        // （防抖自动搜索在用户没点任何钮时把提权框弹出来）。sudo 态未知时（首个 config 轮询
+        // 未回）不拦，交给服务端裁决（cookie 有效则照常搜，403 再给文案）。
+        if (arch.sudoKnown && !sudoLive()) {
+            archiveSetError('搜索需要 sudo 提权（可用顶栏「提权」按钮）');
+            return;
+        }
         if (!arch.file) { archiveSetError('先选择抓包文件再搜索'); return; }
         var file = arch.file;
         var gen = arch.gen;
@@ -5198,8 +5228,7 @@ try {
         if (mySearch !== arch.searchGen) return; // 后发先至 → 丢弃陈旧结果
         if (res.status === 401) { archiveEnterLogin(); return; }
         if (res.status === 403) {
-            openSudoModal();
-            archiveSetError('搜索需要 sudo 提权');
+            archiveSetError('搜索需要 sudo 提权（可用顶栏「提权」按钮）');
             return;
         }
         if (res.status !== 200 || !res.data) {
@@ -5236,8 +5265,7 @@ try {
         catch (e) { archiveSetError('落盘失败：' + e.message); return; }
         if (res.status === 401) { archiveEnterLogin(); return; }
         if (res.status === 403) {
-            openSudoModal();
-            archiveSetError('落盘需要 sudo 提权');
+            archiveSetError('落盘需要 sudo 提权（可用顶栏「提权」按钮）');
             return;
         }
         if (res.status !== 200 || !res.data || !res.data.ok) {
@@ -5252,34 +5280,85 @@ try {
         } else {
             archiveSetFlash('当前没有正在写入的抓包文件，无需落盘');
         }
-        await loadArchiveFiles();
-        if (arch.file) archiveResetRecords();
+        await loadArchiveFiles(); // 清单刷新 + 旧选择校验 + 记录重取
     }
 
-    // 文件清单（登录会话）
+    // 文件清单（登录会话）。返回是否成功（401/失败 → false，调用方据此中止后续选文件）
     async function loadArchiveFiles() {
         var res;
         try { res = await fetchJSON('/_admin/api/capture/files'); }
         catch (e) {
             archiveFilesError.textContent = '抓包文件列表拉取失败：' + e.message;
             show(archiveFilesError);
-            return;
+            return false;
         }
-        if (res.status === 401) { archiveEnterLogin(); return; }
+        if (res.status === 401) { archiveEnterLogin(); return false; }
         if (res.status !== 200 || !res.data) {
-            archiveFilesError.textContent = '抓包文件列表拉取失败（HTTP ' + res.status + '）';
+            archiveFilesError.textContent = '抓包文件列表拉取失败：' + archiveErrMsg(res, 'HTTP ' + res.status);
             show(archiveFilesError);
-            return;
+            return false;
         }
         arch.available = res.data.available !== false;
         arch.files = Array.isArray(res.data.files) ? res.data.files : [];
         renderArchiveFiles();
+        archiveReconcileSelection();
+        return true;
+    }
+
+    // 用**新拉到的清单**校验当前选择：文件可能已在期间被删/改名 → 丢弃旧选择（否则一直持着
+    // 无效选择，拉记录只会报「抓包文件不存在」）→ 清单里还在则保留并重取记录（文件可能已滚动）。
+    // 恢复路径（401 → 登录 → 原地恢复）与「刷新」路径共用这一处校验。
+    function archiveReconcileSelection() {
+        if (arch.file && !archiveHasFile(arch.file)) {
+            arch.file = null;
+            arch.rows = new Map();
+            arch.pages = new Set();
+            arch.total = 0;
+            arch.totalAll = 0;
+            arch.state = '';
+            arch.gen++;
+            if (arch.retryTimer) { clearTimeout(arch.retryTimer); arch.retryTimer = null; }
+            arch.retryTries = 0;
+            if (arch.view) { arch.view.destroy(); arch.view = null; arch.viewOpts = null; }
+            archiveEntries.textContent = '';
+            archiveDetail.textContent = '';
+            archiveHits.textContent = '';
+        }
+        if (!arch.file) {
+            if (arch.files.length) selectArchiveFile(arch.files[0].name);
+            return;
+        }
+        archiveResetRecords(); // 选择仍在 → 重取记录
+    }
+
+    // 清单里是否还有这个文件
+    function archiveHasFile(name) {
+        for (var i = 0; i < arch.files.length; i++) {
+            if (arch.files[i].name === name) return true;
+        }
+        return false;
+    }
+
+    // 取页失败后的重试：虚拟滚动的缺口上报**按签名去重**（同一 needIndex:needCount 不再上报，
+    // 只有缺口消解才清签名）→ 不自己安排重试的话，那一段会一直停在「…」占位（须等滚动改变签名
+    // 或用户点「刷新」）。故失败即撤销占位并安排有限次重试（重试绑定当时的文件与代，
+    // 期间换了文件/筛选则放弃重试——新文件会自己发缺口上报）。
+    function archiveScheduleRetry(offset, file, gen) {
+        if (arch.retryTimer) { clearTimeout(arch.retryTimer); arch.retryTimer = null; }
+        if (arch.retryTries >= ARCH_RETRY_MAX) { arch.retryTries = 0; return; }
+        arch.retryTries += 1;
+        arch.retryTimer = setTimeout(function () {
+            arch.retryTimer = null;
+            if (gen !== arch.gen || file !== arch.file) return; // 期间换了文件/筛选 → 放弃本次重试
+            archiveLoadPage(offset);
+        }, ARCH_RETRY_MS);
     }
 
     // 归档页 boot：config 轮询拿 sudo 态 + 徽标（spec §7.9.1：新模式自行灌门禁态）
     function ensureArchiveConfigPoller() {
         if (archiveConfigPoller) archiveConfigPoller.stop();
         archiveConfigPoller = startConfigPoller(5000, function () {
+            arch.sudoKnown = true; // sudo 态已知 → 门禁判定不再靠服务端裁决
             show(archiveBlock);
             renderSudo();       // 顶栏提权入口：归档页的详情/搜索/导出受 sudo 门禁
             archiveUpdateGates();
@@ -5298,10 +5377,8 @@ try {
         hide(globalError);
         show(archiveBlock);
         ensureArchiveConfigPoller();
-        loadArchiveFiles().then(function () {
-            // 默认选中首个文件并拉记录（brief：拉文件列表 → 选中首个 → 拉记录 → 渲染）
-            if (!arch.file && arch.files.length) selectArchiveFile(arch.files[0].name);
-        });
+        // 清单拉回后由 archiveReconcileSelection 校验旧选择并选中首个（清单没拿到则不选）
+        loadArchiveFiles();
     }
 
     // 筛选/搜索防抖：改条件后延迟重取（服务端筛选在索引上做，重取代价小但仍合并连击）
@@ -5329,8 +5406,7 @@ try {
         archiveSearch();
     });
     arcRefreshBtn.addEventListener('click', function () {
-        loadArchiveFiles();
-        if (arch.file) archiveResetRecords();
+        loadArchiveFiles(); // 清单刷新 + 旧选择校验 + 记录重取（见 archiveReconcileSelection）
     });
     archiveEntries.addEventListener('click', function (ev) {
         var row = ev.target.closest ? ev.target.closest('.jv-line') : null;

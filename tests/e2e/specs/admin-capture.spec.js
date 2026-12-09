@@ -2,8 +2,9 @@
 // 链接)、关闭态轮询安静 + 模态开启/停止的跨页感知(stream enabled/expiresAt 驱动 #cap-status
 // 与顶栏 #capture-badge)、抓包全链路(模态开窗 → 代理请求 → 本页卡片/懒加载详情/JSON 虚拟
 // 滚动查看器/未提权展开钮 title)。
-// 用例按 serial 顺序依赖前置状态(workers=1):本文件字母序最先执行,服务端初态即抓包关闭;
-// 用例 1 末尾显式停止恢复关闭态,大用例开启后亦自停收尾——不向后续 spec 泄漏运行态。
+// 用例按 serial 顺序依赖前置状态(workers=1):本文件字母序在 admin-capture-archive.spec.js 之后
+// 执行(归档页 spec 排前面),抓包窗口的初态由前者的收尾保证(其 afterEach 显式停窗);
+// 本文件用例 1 末尾亦显式停止恢复关闭态,大用例开启后自停收尾——不向后续 spec 泄漏运行态。
 const { test, expect, request } = require('@playwright/test');
 const fs = require('fs');
 const path = require('path');
