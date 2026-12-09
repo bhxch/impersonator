@@ -598,3 +598,28 @@ test('SSE 截断流:组装视图顶部给「基于截断的流组装」警示条
     await expect(notice).toHaveCount(1, { timeout: 30_000 });
     await expect(notice).toContainText('usage / stop_reason 可能不全');
 });
+
+// 归档页首扫期间必须有加载态（spec §7.9「扫描中 → 加载态 + 耗时」）：大文件首扫要数秒，
+// 这段时间右栏不得静默空白（用户会以为页面坏了）。
+test('归档页:首扫期间给「正在扫描该文件…」加载态', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const flushed = await seedArchiveFile(page);
+    await page.goto('/_admin/archive');
+
+    // 按住首扫请求 → 加载态必须可见
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    await page.route(/\/_admin\/api\/capture\/archive\?/, async (route) => {
+        await gate;
+        await route.continue();
+    });
+    await page.locator('#archive-files .arc-file', { hasText: flushed.name })
+        .locator('.arc-file-name').click();
+    await expect(page.locator('#arc-empty')).toContainText('正在扫描该文件');
+
+    // 放行 → 加载态让位给真实记录列表
+    release();
+    await expect(page.locator('#archive-entries .jv-line:visible')).toHaveCount(2, { timeout: 15_000 });
+    await expect(page.locator('#arc-empty')).toBeHidden();
+    await page.unroute(/\/_admin\/api\/capture\/archive\?/);
+});

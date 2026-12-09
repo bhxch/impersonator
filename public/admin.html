@@ -5834,6 +5834,7 @@ try {
         searchGen: 0,          // 搜索竞态代：后发先至时丢弃陈旧结果
         wantFile: '',          // 深链 ?file= 指定的文件（首次进页面时取一次）
         wantFileUsed: false,   // 深链文件是否已用过（用户手选后不再回跳）
+        loading: false,        // 首屏扫描中（大文件首扫要数秒 → 加载态，不得静默空白）
     };
     var archiveConfigPoller = null;
 
@@ -6014,6 +6015,16 @@ try {
         return p.join('&');
     }
 
+    // 首屏加载态（spec §7.9「扫描中 → 加载态 + 耗时」）：大文件首扫要数秒，
+    // 这段时间右栏不得静默空白（用户会以为页面坏了）——给明确的"正在扫描"提示
+    function archiveShowScanning() {
+        arch.loading = true;
+        archiveEntries.textContent = '';
+        archiveEntriesEmpty.textContent = '正在扫描该文件…（大文件需数秒）';
+        show(archiveEntriesEmpty);
+        archiveSetNote('正在扫描该文件…（大文件需数秒）');
+    }
+
     // 换文件/改筛选 → 清缓存重取（行序号含义随筛选变化，必须整体重取）
     function archiveResetRecords() {
         if (arch.retryTimer) { clearTimeout(arch.retryTimer); arch.retryTimer = null; }
@@ -6029,6 +6040,7 @@ try {
         archiveEntries.textContent = '';
         archiveDetail.textContent = '';
         archiveHits.textContent = '';
+        archiveShowScanning(); // 首扫期间给加载态（大文件数秒，不得静默空白）
         archiveLoadPage(0);
     }
 
@@ -6058,6 +6070,9 @@ try {
         var res;
         try { res = await fetchJSON(url); } catch (e) {
             arch.pages.delete(offset); // 取失败 → 撤销占位（重试时会重新取这一页）
+            arch.loading = false;     // 加载态结束（错误由错误横幅承担，不留"扫描中"）
+            archiveEntriesEmpty.textContent = '';
+            hide(archiveEntriesEmpty);
             archiveSetError('归档记录拉取失败：' + e.message);
             archiveScheduleRetry(offset, file, gen); // 网络层失败 → 安排重试（见 archiveScheduleRetry）
             return;
@@ -6066,11 +6081,15 @@ try {
         if (res.status === 401) { archiveEnterLogin(); return; }
         if (res.status !== 200 || !res.data) {
             arch.pages.delete(offset); // 取失败 → 撤销占位（重试时会重新取这一页）
+            arch.loading = false;     // 加载态结束（错误由错误横幅承担，不留"扫描中"）
+            archiveEntriesEmpty.textContent = '';
+            hide(archiveEntriesEmpty);
             archiveSetError('归档记录拉取失败：' + archiveErrMsg(res, 'HTTP ' + res.status));
             archiveScheduleRetry(offset, file, gen);
             return;
         }
         arch.retryTries = 0; // 取成功 → 重试计数复位
+        arch.loading = false; // 首屏加载态结束 → 渲染真实内容/空态
         var d = res.data;
         var entries = Array.isArray(d.entries) ? d.entries : [];
         for (var i = 0; i < entries.length; i++) arch.rows.set(offset + i, entries[i]);
@@ -6105,6 +6124,13 @@ try {
 
     // 记录列表：虚拟滚动 + 按需分页（未取到的行返回 null → 占位骨架「…」+ onNeedMore）
     function renderArchiveEntries() {
+        if (arch.loading) {
+            // 首扫未回：给加载态（spec §7.9「大文件数秒,必须给反馈」），不建视图
+            archiveEntries.textContent = '';
+            archiveEntriesEmpty.textContent = '正在扫描该文件…（大文件需数秒）';
+            show(archiveEntriesEmpty);
+            return;
+        }
         if (!arch.view) {
             arch.viewOpts = {
                 lineCount: arch.total,
