@@ -733,6 +733,83 @@ describe('归档 API（/files、/archive、/archive/record、/archive/search、/
             assert.equal(r.status, 401, `${route} 无会话应 401`);
         }
     });
+
+    // ---------- 强制落盘（flush）----------
+    it('POST /_admin/api/capture/flush：收尾后文件立即可读（归档页能扫出记录）', async () => {
+        // 开窗（sudo）：抓包进行中，当前文件在盘上是 0 字节（压缩器从不 flush）
+        const on = await fetch(`${baseUrl}/_admin/api/capture`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: `${adminCookie}; ${sudoCookie}` },
+            body: JSON.stringify({ durationMin: 5 }),
+        });
+        assert.equal(on.status, 200, '开窗应 200');
+        // 先轮询一次 stream：建立内存惰性窗口（否则新记录不进内存缓冲，探测不到）
+        await (await fetch(`${baseUrl}/_admin/api/capture/stream?since=0`, { headers: { Cookie: adminCookie } })).json();
+
+        // 经代理打一个请求 → 产生一条记录
+        const pr = await fetch(`${baseUrl}/plain/v1/chat/completions`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model: 'flush-probe', messages: [] }),
+        });
+        assert.notEqual(pr.status, 404, '代理请求应被转发');
+        await pr.text();
+
+        // 等记录真的入队：ingest 先于 pushMem，内存里看得到 → 写队列里已有它
+        let probeId = 0;
+        await waitFor(async () => {
+            const s = await (await fetch(`${baseUrl}/_admin/api/capture/stream?since=0`, { headers: { Cookie: adminCookie } })).json();
+            const e = s.entries.find(x => x.modelRequested === 'flush-probe');
+            assert.ok(e, '内存缓冲里尚无该记录');
+            probeId = e.id;
+        }, 5000, '抓包记录入队');
+
+        // 强制落盘：收尾压缩帧 → 该文件变成可读的"已收尾"文件
+        const fr = await fetch(`${baseUrl}/_admin/api/capture/flush`, {
+            method: 'POST', headers: { Cookie: `${adminCookie}; ${sudoCookie}` },
+        });
+        assert.equal(fr.status, 200, 'flush 应 200');
+        const out = await fr.json();
+        assert.equal(out.ok, true, 'ok 应为 true');
+        assert.ok(out.flushed && typeof out.flushed.name === 'string' && out.flushed.name.length > 0,
+            'flushed.name 应非空');
+        assert.match(out.flushed.name, /^capture-\d{8}-\d{3,}\.zst$/, 'flushed.name 应是抓包文件名');
+        assert.ok(out.flushed.bytes > 0, 'flushed.bytes 应为已入队的字节数');
+
+        // 响应返回时文件已可读：立刻扫归档应扫出那条记录
+        const ar = await q('archive', { file: out.flushed.name }, adminCookie);
+        assert.equal(ar.status, 200, 'archive 应 200');
+        const arch = await ar.json();
+        assert.equal(arch.state, 'ok', '收尾后的文件应可读（state=ok）');
+        assert.ok(arch.entries.length >= 1, '落盘后应立刻扫出记录');
+        assert.ok(arch.entries.some(e => e.id === probeId), '应扫出刚才那条记录');
+
+        // 幂等：收尾后当前文件已置空，再 flush → flushed: null（明确结果，不报错）
+        const again = await fetch(`${baseUrl}/_admin/api/capture/flush`, {
+            method: 'POST', headers: { Cookie: `${adminCookie}; ${sudoCookie}` },
+        });
+        assert.equal(again.status, 200, '二次 flush 应 200');
+        assert.equal((await again.json()).flushed, null, '无活动文件 → flushed 为 null');
+
+        // 停窗（不留运行时窗口）
+        await fetch(`${baseUrl}/_admin/api/capture`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: `${adminCookie}; ${sudoCookie}` },
+            body: JSON.stringify({ enabled: false }),
+        });
+    });
+
+    it('POST /_admin/api/capture/flush：未提权 → 403；无登录会话 → 401', async () => {
+        // 有登录会话但未提权 → 403（写操作，与开启/停止同一把钥匙）
+        const r = await fetch(`${baseUrl}/_admin/api/capture/flush`, {
+            method: 'POST', headers: { Cookie: adminCookie },
+        });
+        assert.equal(r.status, 403, '未提权应 403');
+        assert.match((await r.json()).error, /提权/, '应回提权文案');
+
+        // 无登录会话 → 401
+        const anon = await fetch(`${baseUrl}/_admin/api/capture/flush`, { method: 'POST' });
+        assert.equal(anon.status, 401, '无会话应 401');
+    });
 });
 
 // ---------- sudo 未启用：归档的取数类路由一律 403 ----------

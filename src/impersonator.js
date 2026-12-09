@@ -765,6 +765,17 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             console.log(`[${new Date().toISOString()}] 抓包审计: 窗口${wasEnabled ? '续期' : '开启'} ${body.durationMin} 分钟`);
             return adminJson(res, 200, { ok: true, expiresAt: capState.expiresAt });
         }
+        // 强制落盘当前抓包文件：压缩帧收尾 → 该文件变成可读的"已收尾"文件。
+        // 与开启/停止同款 sudo 门禁（写操作，且落的是完整报文）。
+        // 必须 await 收尾完成才回响应，否则前端跳归档页会扑空（文件还没落盘）。
+        // 无活动文件 → flushed: null（幂等，不报错）。
+        if (pathname === '/_admin/api/capture/flush' && req.method === 'POST') {
+            if (!requireSudo(req, res, cfg)) return;
+            const r = capture.flushCurrent(capState);
+            await r.done;                      // 收尾排在写队列尾部：已入队记录先落盘再收尾
+            console.log(`[${new Date().toISOString()}] 抓包审计: 强制落盘 ${r.flushed ? r.flushed.name : '(无活动文件)'}`);
+            return adminJson(res, 200, { ok: true, flushed: r.flushed });
+        }
         // 高峰赦免：admin 会话 + sudo（守卫链与 capture POST 逐行同构——赦免放行的请求同样打到
         // 计费上游，暴露面对齐抓包）。once 按绑定 peak 算窗次截止；until 只验数值与未来性，
         // 不查绑定（用户可预授任意未来时点）。两模式均写内存 peakExempts（重启即清零）。
