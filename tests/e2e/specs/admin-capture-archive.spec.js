@@ -485,6 +485,8 @@ test('SSE 响应：结构化 tab 显示族专用时间线与 usage', async ({ pa
 
     // usage 摘要徽标：输入 10 → 输出 5（组装自 message_start/message_delta 的 usage）
     await expect(sec.locator('.fam-summary')).toContainText('Token：10 → 5');
+    // 未截断的流不得出现"基于截断的流组装"警示（否则警示成了噪音）
+    await expect(sec.locator('.fam-notice').filter({ hasText: '基于截断的流组装' })).toHaveCount(0);
 });
 
 // SSE 响应体三档语义：结构化=族时间线 / JSON=组装结果 / 原文=原始事件流
@@ -578,4 +580,21 @@ test('SSE 组装纯函数：page.evaluate 直调浏览器全局', async ({ page 
     expect(out.irFamily).toBe('anthropic');
     expect(out.irRole).toBe('assistant');
     expect(out.irText).toBe('hi');
+});
+
+// 截断流的可信度必须标注（spec §7.6 + 反目标「组装结果与官方 SDK 不一致」视为失败）：
+// SSE 响应体被 CAPTURE_MAX_BODY 截断后，组装结果"看起来完整"但缺尾（usage / stop_reason /
+// 末尾 delta）→ 组装视图必须给警示条；未截断的流不得出现这条警示（否则警示成了噪音）。
+test('SSE 截断流:组装视图顶部给「基于截断的流组装」警示条(未截断时不给)', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    // 截断夹具：上游发 ~1.1MB 的 Anthropic 形态事件流 → 抓包按 CAPTURE_MAX_BODY(1MB) 截断
+    const flushed = await seedOneRecord(page, '/mock/v1/__sse-big?kb=1100',
+        { model: 'claude-sse-trunc', messages: [] });
+    const sec = await openArchiveSec(page, flushed.name, '响应体 responseBody');
+    // 截断标记在位（说明正文确实被截断 → 组装结果不可全信）
+    await expect(sec).toContainText('已截断', { timeout: 30_000 });
+    // 警示条：组装视图里给，且文案点明尾部可能缺失
+    const notice = sec.locator('.fam-notice').filter({ hasText: '基于截断的流组装' });
+    await expect(notice).toHaveCount(1, { timeout: 30_000 });
+    await expect(notice).toContainText('usage / stop_reason 可能不全');
 });

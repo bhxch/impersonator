@@ -34,7 +34,8 @@
 //   GET  /__requests?since=<seq>  → {entries:[seq>since 的收到请求], lastSeq}
 //      每条: {seq, t, method, path, headers(扁平数组), body(≤64KB 字符串)}
 //   POST /__reset                 → 清空请求记录
-//   (路径以 /__big 结尾 → ~kb KB 的大 JSON 响应;以 /__text 结尾 → ~kb KB 的大纯文本响应)
+//   (路径以 /__big 结尾 → ~kb KB 的大 JSON 响应;以 /__text 结尾 → ~kb KB 的大纯文本响应;
+//    以 /__sse-big 结尾 → ~kb KB 的大 Anthropic 形态 SSE 事件流)
 //
 // 测试编排示例见 tests/e2e/(Playwright e2e 用本服务作为 impersonator 的上游)。
 
@@ -229,6 +230,19 @@ const server = http.createServer((req, res) => {
             const lines = Math.ceil((kb * 1024) / line.length);
             res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
             return res.end(line.repeat(lines));
+        }
+        // 运行时生成大 SSE 事件流(测截断流的组装可信度): 任意路径以 /__sse-big 结尾
+        // (如经代理 /mock/v1/__sse-big) → ~kb KB 的 Anthropic 形态事件流
+        // 超过 CAPTURE_MAX_BODY 时抓包侧被截断 → 组装结果"看起来完整"但缺尾 → 页面须给警示条
+        if (path.endsWith('/__sse-big')) {
+            const kb = Math.min(Math.max(Number(url.searchParams.get('kb') || 64), 1), 5120);
+            const text = 'y'.repeat(kb * 1024); // 正文总量 ≈ kb KB（分两片发，整体仍 ≈ kb KB）
+            const blocks = anthropicSseBlocks({
+                family: 'anthropic', count: 2, text,
+                usage: { inputTokens: 10, outputTokens: 5 },
+            });
+            res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
+            return res.end(blocks.join(''));
         }
 
         record(req.method, path, req.headers, body);

@@ -4858,7 +4858,14 @@ try {
     }
 
     // SSE 组装告警（asm.warnings）：事件没被纳入组装的原因——不得静默（IR 的 notices 只覆盖解析侧）
+    // 另含**截断流警示条**（spec §7.6）：被 CAPTURE_MAX_BODY 截断的流组装出的结果"看起来完整"
+    // 但缺尾（usage / stop_reason / 末尾 delta）——反目标把"组装结果与官方 SDK 不一致"列为失败，
+    // 故这条警示排在告警之前（顶部显示）。
     function renderSseWarnings(container, asm) {
+        if (asm && asm.truncated) {
+            container.appendChild(el('p', 'fam-notice fam-notice-trunc',
+                '基于截断的流组装，尾部可能缺失（usage / stop_reason 可能不全）'));
+        }
         var ws = (asm && Array.isArray(asm.warnings)) ? asm.warnings : [];
         ws.forEach(function (w) {
             container.appendChild(el('p', 'fam-notice', '事件流告警：' + String(w)));
@@ -5103,13 +5110,17 @@ try {
             if (sse) {
                 var a = assemble();
                 if (!a || !a.ok) {
+                    renderSseWarnings(p, a); // 截断警示在告警之前（顶部）
                     p.appendChild(el('p', 'fam-notice', '事件流无法组装为结构化视图：' + bodySseReasonText(a)));
-                    renderSseWarnings(p, a);
                     renderSseEventList(p, text);
                     return;
                 }
-                renderFamilyTimeline(p, F.parseResponseFamily(a.family, a.result), { onShowRaw: function () { activate('raw'); } });
+                // 顶部警示条（spec §7.6：截断流的可信度必须标注）——先挂警示再挂时间线：
+                // renderFamilyTimeline 会清空自己的容器，故时间线渲染到宿主 div 里再挂上
                 renderSseWarnings(p, a);
+                var tlHost = el('div');
+                renderFamilyTimeline(tlHost, F.parseResponseFamily(a.family, a.result), { onShowRaw: function () { activate('raw'); } });
+                p.appendChild(tlHost);
                 return;
             }
             var fam = currentFamily();
@@ -5132,13 +5143,16 @@ try {
             if (sse) {
                 var a = assemble();
                 if (!a || !a.ok) {
+                    renderSseWarnings(p, a); // 截断警示在告警之前（顶部）
                     p.appendChild(el('p', 'fam-notice', '事件流组装失败，JSON 档不可用：' + bodySseReasonText(a)));
-                    renderSseWarnings(p, a);
                     return;
                 }
                 note.textContent = '由 ' + bodySseEventCount(text) + ' 个事件组装';
-                mountJsonTextView(p, bodySafeJson(a.result)); // 组装结果（非流式形态，与响应体同构）
+                // 顶部警示条（spec §7.6）——先挂警示再挂组装结果（视图挂载会清空自己的容器）
                 renderSseWarnings(p, a);
+                var jsonHost = el('div');
+                mountJsonTextView(jsonHost, bodySafeJson(a.result)); // 组装结果（非流式形态，与响应体同构）
+                p.appendChild(jsonHost);
                 return;
             }
             if (typeof o.jsonPanel === 'function') { o.jsonPanel(p); return; }
