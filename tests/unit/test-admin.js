@@ -377,10 +377,17 @@ describe('admin.html 静态校验', () => {
         assert.ok(!/<link\b/i.test(html), '不得有外部 <link>');
         // 同源自带的浏览器共享模块（/_admin/viewer/*.js，随仓库走、无 CDN、无构建步骤）
         // 不算外部依赖（Task 17 起三档 tab 的族解析器/增量扫描器走这条路）；
-        // 除此之外不得有任何 <script src>
-        const srcs = [...html.matchAll(/<script[^>]*\bsrc="([^"]*)"/gi)].map(m => m[1]);
+        // 除此之外不得有任何 <script src>。
+        // 引号形式要全认：双引号 / 单引号 / 无引号都要抓到（否则 <script src='https://cdn/x.js'>
+        // 这类写法会从护栏缝里漏过去，护栏比改动前还弱）。
+        const srcs = [...html.matchAll(/<script[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)]
+            .map(m => (m[1] !== undefined ? m[1] : (m[2] !== undefined ? m[2] : m[3])));
         const external = srcs.filter(u => !u.startsWith('/_admin/viewer/'));
         assert.deepEqual(external, [], `不得引用外部脚本: ${external.join(', ')}`);
-        assert.ok(!/\bsrc="(?!data:)[^"]*https?:/i.test(html), '不得引用外部 URL 资源');
+        // 任何资源属性（script/img/link…）都不得指向 http(s) 外部地址
+        const urls = [...html.matchAll(/\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)]
+            .map(m => (m[1] !== undefined ? m[1] : (m[2] !== undefined ? m[2] : m[3])));
+        const remote = urls.filter(u => /^https?:/i.test(u) && !u.startsWith('data:'));
+        assert.deepEqual(remote, [], `不得引用外部 URL 资源: ${remote.join(', ')}`);
     });
 });

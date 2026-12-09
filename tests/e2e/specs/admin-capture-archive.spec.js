@@ -332,8 +332,79 @@ test('大 body 独立页：缺参数与找不到记录都给出明确文案', as
     await expect(page.locator('#body-error')).toBeHidden();
     // id 指向不存在的记录 → 错误文案（说清为什么找不到、去哪找）
     await page.goto('/_admin/capture/body?id=999999&side=response');
-    await expect(page.locator('#body-error')).toContainText('未找到');
+    await expect(page.locator('#body-error')).toContainText('请到归档页按文件名查找');
     await expect(page.locator('#body-empty')).toBeHidden();
+});
+
+// 中等体量 body（~150KB 紧凑 JSON）：通用 JSON 档必须有**行数护栏**——字节达标但 pretty
+// 后上万行时，逐行建 span 会造出近十万 DOM 节点（展开秒级）。断言走虚拟滚动：
+// DOM 行数 < 300，且占位高度体现总行数（远超可视窗）。
+test('中等体量 body：JSON 档落虚拟滚动（行数护栏生效，不建十万节点）', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    // 紧凑 JSON：~150KB 字节，pretty 后约十万行（远超 CAP_INLINE_LINES=2000）
+    const mid = '{"model":"claude-mid-e2e","items":['
+        + Array.from({ length: 25000 }, (_, i) => i).join(',') + ']}';
+    expect(mid.length).toBeGreaterThan(100 * 1024);
+    expect(mid.length).toBeLessThan(256 * 1024); // 仍在「字节门槛」以内 → 只能靠行数护栏拦住
+    const flushed = await seedOneRecord(page, '/mock/v1/chat', mid);
+    const entries = await archiveEntriesOf(page, flushed.name);
+    expect(entries.length).toBe(1);
+
+    await page.goto(`/_admin/capture/body?id=${entries[0].id}&file=${encodeURIComponent(flushed.name)}&side=request`);
+
+    const jsonPanel = page.locator('.body-tab-panel[data-tab="json"]');
+    await expect(jsonPanel.locator('.jv-scroller')).toBeVisible({ timeout: 30_000 });
+    const domRows = await jsonPanel.locator('.jv-line').count();
+    expect(domRows, '中等体量 body 也必须虚拟化：DOM 行数应远小于总行数').toBeLessThan(300);
+    const spacerH = await jsonPanel.locator('.jv-spacer').evaluate(el => el.clientHeight || el.offsetHeight);
+    expect(spacerH, '占位高度应体现总行数（远超可视窗）').toBeGreaterThan(2000 * 20);
+});
+
+// 族选择器（主路径）：大多数真实 body 认不出族（无 system/tools 等强特征）→ 落到
+// 「无法自动识别协议族，请手动选择」+ 族选择器。选定后按该族解析器重渲染，
+// 并把选中的族写回 URL（刷新/分享不丢）。
+test('族选择器：认不出族时给手动选择器，选定后重渲染并写回 URL', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    // 结构判据认不出族：顶层无 system/thinking/stop_sequences，messages 里也没有 system 角色
+    const body = { model: 'claude-hl', messages: [{ role: 'user', content: 'hi' }] };
+    const flushed = await seedOneRecord(page, '/mock/v1/chat', body);
+    const entries = await archiveEntriesOf(page, flushed.name);
+    expect(entries.length).toBe(1);
+
+    await page.goto(`/_admin/capture/body?id=${entries[0].id}&file=${encodeURIComponent(flushed.name)}&side=request`);
+
+    // 认不出族 → 默认落在 JSON 档；点「结构化」给出手动选择器（不隐藏该档）
+    await page.locator('.body-tab', { hasText: '结构化' }).click();
+    await expect(page.locator('.body-tab-panel[data-tab="structured"]')).toContainText('无法自动识别协议族，请手动选择');
+    const sel = page.locator('.body-tab-panel[data-tab="structured"] .fam-family-select');
+    await expect(sel).toBeVisible();
+
+    // 选 Anthropic → 按该族解析器重渲染（族专用时间线出现，内容正确）
+    await sel.selectOption('anthropic');
+    const struct = page.locator('.body-tab-panel[data-tab="structured"]');
+    await expect(struct.locator('.fam-timeline')).toBeVisible();
+    await expect(struct.locator('.fam-role-user')).toBeVisible();
+    await expect(struct.locator('.fam-timeline')).toContainText('hi');
+
+    // 选中的族写回 URL（刷新/分享不丢）
+    await expect(page).toHaveURL(/family=anthropic/);
+});
+
+// ?family= 参数被采纳：直链进来就落在结构化档（不必先点选择器）
+test('?family= 参数被采纳：直链落在结构化档', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const body = { model: 'claude-hl', messages: [{ role: 'user', content: 'hi' }] };
+    const flushed = await seedOneRecord(page, '/mock/v1/chat', body);
+    const entries = await archiveEntriesOf(page, flushed.name);
+    expect(entries.length).toBe(1);
+
+    await page.goto(`/_admin/capture/body?id=${entries[0].id}&file=${encodeURIComponent(flushed.name)}&side=request&family=anthropic`);
+
+    // 默认档 = 结构化（有手动指定的族）→ 时间线直接出现
+    const struct = page.locator('.body-tab-panel[data-tab="structured"]');
+    await expect(struct.locator('.fam-timeline')).toBeVisible();
+    await expect(struct.locator('.fam-role-user')).toBeVisible();
+    await expect(page.locator('.body-tab', { hasText: '结构化' })).toHaveClass(/is-active/);
 });
 
 // body 段三档 tab：结构化 | JSON | 原文

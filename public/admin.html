@@ -4173,7 +4173,8 @@ try {
         return a;
     }
 
-    function buildBodySection(label, text, e, side, truncated) {
+    // body 段：rec = 整条抓包记录（族识别要 endpoint/backend，「在新页面查看」要 captureFile）
+    function buildBodySection(label, text, rec, side, truncated) {
         var sec = el('div', 'cap-sec');
         var empty = isNull(text) || text === '';
         var full = empty ? '' : String(text);
@@ -4185,17 +4186,17 @@ try {
             sec.appendChild(el('p', 'empty-note', '（空）'));
             return sec;
         }
-        var link = buildNewPageLink(e, side, totalBytes, truncated);
+        var link = buildNewPageLink(rec, side, totalBytes, truncated);
         if (link) sec.appendChild(link);
         renderBodyTabs(sec, {
             text: full,
             side: BODY_SIDE_BY_SECTION[side] || 'response',
             truncated: !!truncated,
-            familyKey: 'rec:' + (e && e.id != null ? e.id : '') + ':' + side,
-            endpointProtocol: endpointProtocolOf(e),
-            backendProtocol: backendProtocolOf(e),
-            contentType: contentTypeOf(e),
-            jsonPanel: function (host) { buildJsonBodyPanel(host, full, e, side, totalBytes); }
+            familyKey: 'rec:' + (rec && rec.id != null ? rec.id : '') + ':' + side,
+            endpointProtocol: endpointProtocolOf(rec),
+            backendProtocol: backendProtocolOf(rec),
+            contentType: contentTypeOf(rec),
+            jsonPanel: function (host) { buildJsonBodyPanel(host, full, rec, side, totalBytes); }
         });
         return sec;
     }
@@ -4554,18 +4555,25 @@ try {
     var BODY_JSON_WINDOW = 2000;
 
     // 族识别：权威信号优先，否则纯结构判据；认不出返回 null（绝不猜）
+    // 返回 { family, error }：解析器抛错/模块缺失时把原因带出去——不得静默吞成"认不出族"
+    // （用户会以为是族不对，实际是解析器坏了）
     function detectBodyFamily(text, opts) {
         var o = opts || {};
         var F = window.ViewerFamilies;
-        if (!F || typeof F.detectFamilyForSide !== 'function') return null;
+        if (!F || typeof F.detectFamilyForSide !== 'function') {
+            return { family: null, error: '族解析器不可用（浏览器共享模块未加载）' };
+        }
         try {
-            return F.detectFamilyForSide(String(text == null ? '' : text), {
-                endpointProtocol: o.endpointProtocol || null,
-                backendProtocol: o.backendProtocol || null,
-                side: o.side || null
-            }) || null;
+            return {
+                family: F.detectFamilyForSide(String(text == null ? '' : text), {
+                    endpointProtocol: o.endpointProtocol || null,
+                    backendProtocol: o.backendProtocol || null,
+                    side: o.side || null
+                }) || null,
+                error: ''
+            };
         } catch (e) {
-            return null;
+            return { family: null, error: '族识别失败：' + (e && e.message ? e.message : String(e)) };
         }
     }
 
@@ -4742,6 +4750,14 @@ try {
         return pre;
     }
 
+    // SSE 组装告警（asm.warnings）：事件没被纳入组装的原因——不得静默（IR 的 notices 只覆盖解析侧）
+    function renderSseWarnings(container, asm) {
+        var ws = (asm && Array.isArray(asm.warnings)) ? asm.warnings : [];
+        ws.forEach(function (w) {
+            container.appendChild(el('p', 'fam-notice', '事件流告警：' + String(w)));
+        });
+    }
+
     // SSE 事件列表（组装失败时的降级展示，spec §7.6：给事件序列而不是空页）
     function renderSseEventList(container, text) {
         var S = window.ViewerSse;
@@ -4901,7 +4917,10 @@ try {
         var s = String(text == null ? '' : text);
         if (s.length <= BODY_JSON_INLINE_MAX) {
             var lines = tryPrettyLines(s, CAP_JSON_PRETTY_MAX);
-            if (lines) {
+            // 行数护栏（与抓包页 body 段同款，spec §7.5）：紧凑 JSON 十几 KB 起 pretty 就超
+            // 2000 行，逐行建 span 到万级节点、展开秒级——字节门槛单独不够，必须再卡行数。
+            // 超限 → 落增量扫描 + 虚拟滚动（DOM 只渲染可视窗内的几十行）。
+            if (lines && lines.length <= CAP_INLINE_LINES) {
                 container.appendChild(buildHighlightedPre(lines.join('\n')));
                 return null;
             }
@@ -4911,8 +4930,9 @@ try {
 
     // ---- 三档 tab 框架 ----
     // opts = { text, side, truncated, familyHint, familyKey, endpointProtocol, backendProtocol,
-    //           contentType, jsonPanel, rawPanel }
+    //           contentType, familyUrl, jsonPanel, rawPanel }
     //   jsonPanel / rawPanel：可选，调用方自定义该档内容（缺省用通用实现）
+    //   familyUrl：手动选族时把族写回 URL 的 ?family=（大 body 独立页开，抓包页/归档页关）
     function renderBodyTabs(container, opts) {
         var o = opts || {};
         var text = typeof o.text === 'string' ? o.text : '';
@@ -4933,6 +4953,7 @@ try {
 
         var panels = {};
         var built = {};
+        var familyErr = ''; // 族识别本身的报错（解析器坏了 ≠ 族不对）——要显示出来
 
         function panelFor(name) {
             if (!panels[name]) {
@@ -4960,7 +4981,9 @@ try {
                 var a = assemble();
                 return (a && a.ok && a.family) ? a.family : '';
             }
-            return detectBodyFamily(text, o) || '';
+            var d = detectBodyFamily(text, o);
+            familyErr = d.error || '';
+            return d.family || '';
         }
 
         function buildStructured(p) {
@@ -4974,15 +4997,19 @@ try {
                 var a = assemble();
                 if (!a || !a.ok) {
                     p.appendChild(el('p', 'fam-notice', '事件流无法组装为结构化视图：' + bodySseReasonText(a)));
+                    renderSseWarnings(p, a);
                     renderSseEventList(p, text);
                     return;
                 }
                 renderFamilyTimeline(p, F.parseResponseFamily(a.family, a.result), { onShowRaw: function () { activate('raw'); } });
+                renderSseWarnings(p, a);
                 return;
             }
             var fam = currentFamily();
             if (!fam) {
                 // 认不出族：不隐藏本档，给手动选择器
+                // 族识别本身报错时把原因摆出来（否则用户只看到"认不出族"，真因被吞）
+                if (familyErr) p.appendChild(el('p', 'fam-notice', familyErr));
                 p.appendChild(el('p', 'fam-notice', '无法自动识别协议族，请手动选择'));
                 p.appendChild(buildFamilySelect());
                 return;
@@ -4999,10 +5026,12 @@ try {
                 var a = assemble();
                 if (!a || !a.ok) {
                     p.appendChild(el('p', 'fam-notice', '事件流组装失败，JSON 档不可用：' + bodySseReasonText(a)));
+                    renderSseWarnings(p, a);
                     return;
                 }
                 note.textContent = '由 ' + bodySseEventCount(text) + ' 个事件组装';
                 mountJsonTextView(p, bodySafeJson(a.result)); // 组装结果（非流式形态，与响应体同构）
+                renderSseWarnings(p, a);
                 return;
             }
             if (typeof o.jsonPanel === 'function') { o.jsonPanel(p); return; }
@@ -5013,6 +5042,19 @@ try {
             p.textContent = '';
             if (typeof o.rawPanel === 'function') { o.rawPanel(p); return; }
             mountRawTextView(p, text);
+        }
+
+        // 选中的族写回 URL（?family=）——刷新/分享不丢（spec §7.12.4）
+        // 只在大 body 独立页写（familyUrl）：抓包页/归档页的 URL 不带记录定位参数，
+        // 往那里挂 ?family= 只会污染地址栏。
+        function writeFamilyToUrl(family) {
+            if (!o.familyUrl) return;
+            try {
+                var u = new URL(location.href);
+                if (family) u.searchParams.set('family', family);
+                else u.searchParams.delete('family');
+                history.replaceState(null, '', u.toString());
+            } catch (e) { /* 写不回就靠内存表 bodyFamilyChoice 兜底 */ }
         }
 
         function buildFamilySelect() {
@@ -5030,6 +5072,7 @@ try {
                 hint = sel.value;
                 if (key) bodyFamilyChoice[key] = hint;
                 built.structured = false;
+                writeFamilyToUrl(hint);
                 activate('structured');
             });
             box.appendChild(sel);
@@ -5078,6 +5121,7 @@ try {
                 hint = f || '';
                 if (key) bodyFamilyChoice[key] = hint;
                 built.structured = false;
+                writeFamilyToUrl(hint);
                 activate('structured');
             }
         };
@@ -5119,22 +5163,23 @@ try {
         hide(bodyError);
     }
 
-    // 404 的三种语义（未收尾 / 未落盘 / 旧格式）+ 残缺行无正文
+    // 已知错误码 → 补充说明（"接下来怎么办"）：服务端的中文原因在前，本说明在后
+    var BODY_MISSING_HINT = {
+        'record not in memory and file not finalized': '抓包窗口停止、文件收尾后即可查看',
+        'record not written': '抓包写队列满时会被丢弃，只能查看内存中的内容',
+        'captureFile missing': '也可能是记录不存在或未给出 file 参数——请到归档页按文件名查找',
+        'body unavailable': '归档中的残缺行只保留了元数据，没有正文'
+    };
+
+    // 404/400 的原因文案：服务端给的中文 message 优先 → 已知码的补充说明 → 服务端 error 原样
+    // → 兜底。（服务端 400「id 须为正整数」「side 须为 …」与 404「抓包文件名不合法」不在已知码里，
+    //   但服务端给的 error 就是中文原因——不能被兜底文案覆盖掉。）
     function bodyMissingReason(code, message) {
-        if (code === 'record not in memory and file not finalized') {
-            return '该记录所在的抓包文件尚未收尾，抓包窗口停止后即可查看。';
-        }
-        if (code === 'record not written') {
-            return '该记录未落盘（抓包写队列满时会被丢弃），只能查看内存中的内容。';
-        }
-        if (code === 'captureFile missing') {
-            return '未找到该条记录：它不在服务端的内存缓冲里，也没有落盘文件名可查（旧格式记录或未给出 file 参数时都会走到这里）——请到归档页按文件名查找。';
-        }
-        if (code === 'body unavailable') {
-            return '该侧正文不可用（归档中的残缺行只保留了元数据，没有正文）。';
-        }
-        if (message) return message;
-        return '未找到该条记录的正文。';
+        var hint = BODY_MISSING_HINT[code] || '';
+        var head = message || '';
+        if (!head && !hint && code) head = code; // 未知码：把服务端 error 原样给出（多为中文原因）
+        if (head && hint) return head + '（' + hint + '）';
+        return head || hint || '未找到该条记录的正文。';
     }
 
     function bodyEnterLogin() {
@@ -5215,7 +5260,8 @@ try {
             side: side,
             truncated: truncated,
             familyHint: params.get('family') || '',
-            familyKey: 'body:' + id + ':' + side
+            familyKey: 'body:' + id + ':' + side,
+            familyUrl: true // 手动选族写回 ?family=（刷新/分享不丢）
         });
     }
 
