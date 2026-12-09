@@ -5340,6 +5340,10 @@ try {
         return '/_admin/capture';
     }
 
+    // 大正文二次确认阈值（spec §7.8）：超过 64MB 时取全文会占用较多内存
+    // （resp.text() 把整份正文读成一个 JS 字符串，UTF-16 约两倍字节数）→ 先问一句
+    var BODY_CONFIRM_BYTES = 64 * 1024 * 1024;
+
     async function loadBodyPage() {
         var gen = ++bodyEpoch;
         var params = new URLSearchParams(location.search);
@@ -5381,6 +5385,18 @@ try {
             } catch (e) { /* 非 JSON 错误体：用默认文案 */ }
             bodySetError(msg);
             return;
+        }
+        // 大正文二次确认（spec §7.8）：体积较大时先问一句，用户确认再取全文
+        // 体量取服务端给的真实字节数（X-Capture-Bytes；缺省退 Content-Length）
+        var bodyBytes = Number(resp.headers.get('X-Capture-Bytes') || resp.headers.get('content-length') || 0);
+        if (bodyBytes > BODY_CONFIRM_BYTES) {
+            var ask = '该报文体积较大（约 ' + fmtBytes(bodyBytes) + '），取回全文可能占用较多内存。是否继续？';
+            if (!window.confirm(ask)) {
+                try { if (resp.body && resp.body.cancel) resp.body.cancel(); } catch (e) { /* 取消下载失败无所谓：正文本就不读 */ }
+                bodySetEmpty('已取消加载（正文约 ' + fmtBytes(bodyBytes) + '，超过 '
+                    + fmtBytes(BODY_CONFIRM_BYTES) + ' 需二次确认）');
+                return;
+            }
         }
         var text = await resp.text();
         if (gen !== bodyEpoch) return;

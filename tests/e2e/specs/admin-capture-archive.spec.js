@@ -641,3 +641,37 @@ test('大 body 独立页:从归档页进入时「← 返回」回归档页(带�
     await page.goto(href);
     await expect(page.locator('#body-back')).toHaveAttribute('href', '/_admin/archive?file=' + flushed.name);
 });
+
+// 大 body 独立页的大正文二次确认（spec §7.8「body 超 64MB 时先弹确认」）：
+// 取全文会把整份正文读成一个 JS 字符串（UTF-16 约两倍字节数）→ 体积大时先问一句。
+// 用例把服务端给的真实字节数改成 70MB（X-Capture-Bytes）来触发这条路径。
+test('大 body 独立页:超 64MB 二次确认(取消不加载正文 / 确认照常加载)', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const flushed = await seedOneRecord(page, '/mock/v1/__big?kb=3072',
+        { model: 'claude-big-e2e', messages: [] });
+    const entries = await archiveEntriesOf(page, flushed.name);
+    const rec = entries[0];
+    await page.route('**/_admin/api/capture/body?*', async (route) => {
+        const resp = await route.fetch();
+        const headers = Object.assign({}, resp.headers());
+        headers['x-capture-bytes'] = String(70 * 1024 * 1024);
+        await route.fulfill({ response: resp, headers });
+    });
+
+    // ① 取消 → 二次确认出现，正文不加载（明确文案，不静默空白）
+    let ask = '';
+    page.on('dialog', async (d) => { ask = d.message(); await d.dismiss(); });
+    await page.goto(`/_admin/capture/body?id=${rec.id}&file=${encodeURIComponent(flushed.name)}&side=response`);
+    await expect.poll(() => ask, { timeout: 15_000 }).toContain('体积较大');
+    await expect(page.locator('#body-empty')).toContainText('已取消加载');
+    await expect(page.locator('.body-tab')).toHaveCount(0);
+
+    // ② 确认 → 正文照常加载
+    page.removeAllListeners('dialog');
+    let ask2 = '';
+    page.on('dialog', async (d) => { ask2 = d.message(); await d.accept(); });
+    await page.goto(`/_admin/capture/body?id=${rec.id}&file=${encodeURIComponent(flushed.name)}&side=response`);
+    await expect.poll(() => ask2, { timeout: 15_000 }).toContain('体积较大');
+    await expect(page.locator('.body-tab')).toHaveCount(3);
+    await expect(page.locator('#body-empty')).toBeHidden();
+});
