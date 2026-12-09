@@ -353,6 +353,47 @@ test('非 JSON 大正文:查看全文走虚拟滚动(不再整份进 <pre>)', as
     await expect(page.locator('#capture-status')).toContainText('已停止', { timeout: 10_000 });
 });
 
+// 抓包页详情面板的**第四个 body 段**（spec §7.16「body 侧数从三侧变四侧」）：协议转换部署下
+// 客户端实收的响应字节（clientResponseBody）此前只在归档页显示 → Anthropic 响应族视图在
+// 抓包页不可达、且两侧形态无法上下对照。断言：转换部署的记录展开后有四段 body。
+test('抓包页详情:四侧 body 段(含客户端响应体 clientResponseBody)', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    await page.goto('/_admin');
+    await page.locator('#btn-capture').click();
+    await page.locator('#capture-minutes').fill('2');
+    await page.locator('#capture-start').click();
+    await expect(page.locator('#capture-status')).toContainText('运行中', { timeout: 10_000 });
+    await page.keyboard.press('Escape');
+    await page.goto('/_admin/capture');
+    await expect(page.locator('#cap-status')).toContainText('运行中', { timeout: 10_000 });
+
+    // /mock/anthropic 是 anthropic-compat 端点：客户端发 Anthropic 形态、上游收 OpenAI 形态
+    // → 响应被转换 → 客户端侧字节单独记录（clientResponseBody）
+    await api.post(`${PROXY}/mock/anthropic`, {
+        headers: { authorization: 'Bearer inbound-e2e-token', 'content-type': 'application/json' },
+        data: { model: 'claude-fourth-side', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] },
+    });
+    const card = page.locator('#cap-list .cap-item').filter({ hasText: 'claude-fourth-side' }).first();
+    await expect(card).toBeVisible({ timeout: 15_000 });
+    await card.locator('.cap-expand').click();
+    const detail = card.locator('.cap-detail');
+    await expect(detail).toContainText('请求体 requestBody', { timeout: 10_000 });
+    await expect(detail).toContainText('上游请求体 upstreamRequestBody');
+    await expect(detail).toContainText('响应体 responseBody');
+    // 第四段：客户端实收的响应字节（此前抓包页缺这一段）
+    await expect(detail).toContainText('客户端响应体 clientResponseBody');
+    // 四段 body 段标题齐备（正文是攻击者可控内容 → 断言只落在标题与结构上）
+    const titles = await detail.locator('.cap-sec-title').allTextContents();
+    expect(titles.filter(t => /体 (requestBody|upstreamRequestBody|responseBody|clientResponseBody)/.test(t)).length,
+        '应有四段 body').toBe(4);
+
+    // 收尾:停表恢复关闭态(不向后续 spec 泄漏运行态)
+    await page.goto('/_admin');
+    await page.locator('#btn-capture').click();
+    await page.locator('#capture-stop').click();
+    await expect(page.locator('#capture-status')).toContainText('已停止', { timeout: 10_000 });
+});
+
 // 通用虚拟滚动视图(mountVirtualText)的惰性取行契约:getLine 返回 null = 该行尚未扫到
 // → 渲染占位「…」并回调 onNeedMore(起始行号, 缺行数);消费方补齐数据后调 render() 即补实。
 // 走页面测试钩子(window.__captureViewer,spec §7.9)直调 DOM 层函数,不依赖抓包链路。

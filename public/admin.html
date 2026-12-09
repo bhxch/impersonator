@@ -4403,6 +4403,12 @@ try {
             detail.appendChild(buildBodySection('上游请求体 upstreamRequestBody（转换后）', rec.upstreamRequestBody, rec, 'upstreamRequestBody', false));
         }
         detail.appendChild(buildBodySection('响应体 responseBody', rec.responseBody, rec, 'responseBody', !!rec.responseBodyTruncated));
+        // 第四侧（spec §7.16）：转换/改写场景下客户端实收的响应字节——直连未改写时该字段不存在，
+        // 不显示第四段（客户端字节 == 上游字节）。body 侧数统一为四侧：request / upstreamRequest /
+        // response / clientResponse
+        if (!isNull(rec.clientResponseBody)) {
+            detail.appendChild(buildBodySection('客户端响应体 clientResponseBody', rec.clientResponseBody, rec, 'clientResponseBody', !!rec.clientResponseBodyTruncated));
+        }
     }
 
     function trimCapDetailCache() {
