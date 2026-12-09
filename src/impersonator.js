@@ -834,6 +834,10 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                 activeConnections: capState.activeRequests,
                 enabled: capture.isEnabled(capState),   // 窗口开关态（观测页状态源）
                 expiresAt: capState.expiresAt || 0,     // 截止毫秒；关闭态 0
+                // 当前正在写的落盘文件名（无则 null）：抓包页「立即落盘」钮据此定禁用态
+                // （spec §7.18：抓包未运行或无活动文件时禁用）。文件名口径与 /files 一致，
+                // 不泄漏目录路径。
+                activeFile: activeCaptureFileName(),
             });
         }
         // ---------- 归档 API（落盘抓包文件的只读检索） ----------

@@ -106,6 +106,8 @@ Gating: the file list and record metadata need only a login session; **record de
 
 ⚠️ **On-disk files must be "finalized" before they can be read**: a capture file is "one zstd stream" and the compressor **never flushes** — the whole frame only lands on disk when the window stops or the file rolls over → **while capture is running, the current file is 0 bytes on disk and its contents cannot be read**. The file currently being written is therefore marked "writing" in the list (opening it says "this file is still being written"), and gets a **"Flush" button** (`POST /_admin/api/capture/flush`, sudo escalation required) — one click finalizes it, after which it can be read; capture then continues into a **new file** (the old one is not appended to).
 
+The same force-flush endpoint also has a **"立即落盘" (flush now) button at the top of the capture page** (`/_admin/capture`), disabled while capture is not running or no file is being written: one click finalizes the current file, the page reports "已落盘 <file name>" and links straight to that file in the archive browser — no need to switch pages and hunt for the entry marked "writing".
+
 For concrete endpoint and mapping configuration, see `impersonator.env.example`. For a multi-session, multi-endpoint walkthrough, see [docs/multi-session-best-practices.en.md](docs/multi-session-best-practices.en.md).
 
 ## Deployment

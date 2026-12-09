@@ -356,3 +356,47 @@ test('通用虚拟滚动视图:惰性取行占位 + onNeedMore 回调 + 补齐�
     // destroy 清空容器
     expect(out.afterDestroy, 'destroy 后容器应清空').toBe('');
 });
+
+// 抓包页「立即落盘」(spec §7.18)：抓包进行中、当前那个文件在盘上是 0 字节（压缩器从不 flush）
+// → 归档页读不出内容。抓包页顶部的「立即落盘」钮一键收尾，页面回显「已落盘 <文件名>」
+// 并给归档页深链——不必切到归档页再找那个标着"写入中"的文件。
+// 钮的禁用态：抓包未运行 / 无活动文件 / 未提权（见 spec §7.18）。
+test('抓包页「立即落盘」:收尾当前文件 + 回显文件名 + 归档页深链', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const btn = page.locator('#cap-flush');
+
+    // 关闭态：抓包未运行 → 钮禁用
+    await page.goto('/_admin/capture');
+    await expect(btn).toBeDisabled();
+
+    // 开窗（抓包开关在配置页顶栏「抓包」钮 → 模态）+ 造一条记录
+    // → 落盘管线开文件 → 活动文件出现 → 钮可用
+    await page.goto('/_admin');
+    await page.locator('#btn-capture').click();
+    await page.locator('#capture-minutes').fill('2');
+    await page.locator('#capture-start').click();
+    await expect(page.locator('#capture-status')).toContainText('运行中', { timeout: 10_000 });
+    await page.keyboard.press('Escape');
+    await page.goto('/_admin/capture');
+    await api.post(`${PROXY}/mock/v1/chat`, {
+        headers: { authorization: 'Bearer inbound-e2e-token', 'content-type': 'application/json' },
+        data: { model: 'claude-flush-btn', messages: [] },
+    });
+    await expect(btn).toBeEnabled({ timeout: 15_000 });
+
+    // 点一下 → 收尾当前文件 → 明确回显 + 归档页深链
+    await btn.click();
+    await expect(page.locator('#cap-flush-msg')).toContainText('已落盘 capture-');
+    const href = await page.locator('#cap-flush-msg a').getAttribute('href');
+    expect(href, '应给归档页深链').toMatch(/^\/_admin\/archive\?file=capture-\d{8}-\d+\.zst$/);
+
+    // 深链落到归档页并选中那个刚落盘的文件
+    await page.goto(href);
+    await expect(page.locator('#archive-files .arc-file.sel')).toContainText('capture-');
+
+    // 收尾:停表恢复关闭态(不向后续 spec 泄漏运行态)
+    await page.goto('/_admin');
+    await page.locator('#btn-capture').click();
+    await page.locator('#capture-stop').click();
+    await expect(page.locator('#capture-status')).toContainText('已停止', { timeout: 10_000 });
+});

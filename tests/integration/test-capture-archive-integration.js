@@ -812,6 +812,52 @@ describe('归档 API（/files、/archive、/archive/record、/archive/search、/
         const anon = await fetch(`${baseUrl}/_admin/api/capture/flush`, { method: 'POST' });
         assert.equal(anon.status, 401, '无会话应 401');
     });
+
+    // 抓包页「立即落盘」钮的禁用态依据（spec §7.18）：钮在"抓包未运行 / 无活动文件"时禁用，
+    // 「无活动文件」这一条只能由服务端给出 → stream 响应带 activeFile（当前正在写的文件名）
+    it('GET /api/capture/stream：activeFile 随活动文件出现/收尾而变', async () => {
+        const on = await fetch(`${baseUrl}/_admin/api/capture`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: `${adminCookie}; ${sudoCookie}` },
+            body: JSON.stringify({ durationMin: 5 }),
+        });
+        assert.equal(on.status, 200, '开窗应 200');
+        await (await fetch(`${baseUrl}/_admin/api/capture/stream?since=0`, { headers: { Cookie: adminCookie } })).json();
+
+        // 还没有记录落盘 → 落盘管线尚未开文件 → 无活动文件
+        let s = await (await fetch(`${baseUrl}/_admin/api/capture/stream?since=0`, { headers: { Cookie: adminCookie } })).json();
+        assert.equal(s.activeFile, null, '尚无记录落盘 → 无活动文件 → activeFile 为 null');
+
+        // 打一条请求 → 记录进落盘管线 → 活动文件出现
+        const pr = await fetch(`${baseUrl}/plain/v1/chat/completions`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model: 'active-file-probe', messages: [] }),
+        });
+        assert.notEqual(pr.status, 404, '代理请求应被转发');
+        await pr.text();
+        await waitFor(async () => {
+            s = await (await fetch(`${baseUrl}/_admin/api/capture/stream?since=0`, { headers: { Cookie: adminCookie } })).json();
+            assert.ok(s.activeFile, '记录落盘后应有活动文件');
+        }, 5000, '活动文件出现');
+        assert.match(s.activeFile, /^capture-\d{8}-\d{3,}\.zst$/, 'activeFile 应是抓包文件名');
+
+        // 强制落盘 → 该文件收尾 → 不再是活动文件（下一个记录才开新文件）
+        const fr = await fetch(`${baseUrl}/_admin/api/capture/flush`, {
+            method: 'POST', headers: { Cookie: `${adminCookie}; ${sudoCookie}` },
+        });
+        assert.equal(fr.status, 200, 'flush 应 200');
+        const flushedName = (await fr.json()).flushed.name;
+        s = await (await fetch(`${baseUrl}/_admin/api/capture/stream?since=0`, { headers: { Cookie: adminCookie } })).json();
+        assert.equal(s.activeFile, null, '收尾后无活动文件 → activeFile 为 null');
+        assert.notEqual(s.activeFile, flushedName, '刚收尾的文件不再是活动文件');
+
+        // 停窗（不留运行时窗口）
+        await fetch(`${baseUrl}/_admin/api/capture`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: `${adminCookie}; ${sudoCookie}` },
+            body: JSON.stringify({ enabled: false }),
+        });
+    });
 });
 
 // ---------- sudo 未启用：归档的取数类路由一律 403 ----------

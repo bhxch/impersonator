@@ -627,7 +627,13 @@ try {
             <div class="cap-head">
                 <span id="cap-active" class="badge">活跃连接 -</span>
                 <span id="cap-status" class="ctrl-note"></span>
+                <span class="flex-spacer"></span>
+                <!-- 「立即落盘」(spec §7.18)：抓包未运行 / 无活动文件 / 未提权时禁用；
+                     落盘后该文件才可读（压缩帧收尾），页面上给归档页深链 -->
+                <button type="button" id="cap-flush" class="btn-sm" disabled
+                        title="抓包未运行或没有正在写入的文件">立即落盘</button>
             </div>
+            <p id="cap-flush-msg" class="ctrl-note hidden"></p>
             <p class="ctrl-note">实时流从打开本页开始（服务端内存缓冲仅在有页面轮询时填充，此前的记录只写入落盘文件）；本地最多保留 200 条，超出丢最旧</p>
             <p id="cap-error" class="error-line hidden"></p>
             <div id="cap-list" class="cap-list mono"></div>
@@ -3561,6 +3567,9 @@ try {
     var capErrorLine = document.getElementById('cap-error');
     var capList = document.getElementById('cap-list');
     var capEmpty = document.getElementById('cap-empty');
+    var capFlushBtn = document.getElementById('cap-flush');   // 「立即落盘」(spec §7.18)
+    var capFlushMsg = document.getElementById('cap-flush-msg'); // 落盘结果/失败文案（不得静默）
+    var capActiveFile = '';   // 当前正在写的落盘文件名（stream 响应带 activeFile；无则空串）
 
     function fmtBytes(n) {
         if (typeof n !== 'number' || !isFinite(n) || n < 0) return '?';
@@ -3613,6 +3622,88 @@ try {
         capFailing = false;
         hide(capErrorLine);
     }
+
+    // ---- 「立即落盘」(spec §7.18) ----
+    // 抓包进行中当前那个文件在盘上是 0 字节（压缩器从不 flush）→ 归档页读不出内容；
+    // 用户手动收尾（flush）后该文件才可读。抓包页与归档页共用同一段请求逻辑（口径唯一）。
+    //
+    // 返回 { ok:true, name, bytes, empty } —— empty=true 表示服务端没有活动文件（幂等，不报错）；
+    // 失败返回 { ok:false, status, error }（error 为中文原因，调用方直接显示）。
+    async function requestCaptureFlush() {
+        var res;
+        try { res = await fetchJSON('/_admin/api/capture/flush', { method: 'POST' }); }
+        catch (e) { return { ok: false, status: 0, error: '落盘失败：' + e.message }; }
+        if (res.status === 401) return { ok: false, status: 401, error: '会话已过期，请重新登录' };
+        if (res.status === 403) {
+            return { ok: false, status: 403, error: '落盘需要 sudo 提权（可用顶栏「提权」按钮）' };
+        }
+        if (res.status !== 200 || !res.data || !res.data.ok) {
+            var why = (res.data && typeof res.data.error === 'string' && res.data.error)
+                ? res.data.error : ('HTTP ' + res.status);
+            return { ok: false, status: res.status, error: '落盘失败：' + why };
+        }
+        var fl = res.data.flushed;
+        return {
+            ok: true,
+            empty: !fl,
+            name: fl ? String(fl.name) : '',
+            // flushed.bytes 是**未压缩**内容字节（与 /files 的盘上压缩后大小口径不同，分开表述）
+            bytes: fl && typeof fl.bytes === 'number' ? fl.bytes : 0,
+        };
+    }
+
+    // 落盘结果文案（成功/失败都给明确中文，不静默）：msg 为纯文本，href 非空时附归档页深链
+    function capSetFlushMsg(msg, href) {
+        capFlushMsg.textContent = '';
+        if (!msg) { hide(capFlushMsg); return; }
+        capFlushMsg.appendChild(document.createTextNode(msg));
+        if (href) {
+            capFlushMsg.appendChild(document.createTextNode(' '));
+            var a = document.createElement('a');
+            a.href = href;
+            a.target = '_blank';
+            a.rel = 'noopener';
+            a.textContent = '到归档页查看';
+            capFlushMsg.appendChild(a);
+        }
+        show(capFlushMsg);
+    }
+
+    // 「立即落盘」钮的门禁（spec §7.18）：抓包未运行 / 无活动文件 / 未提权 → 禁用并说明原因
+    function renderCapFlushGate() {
+        if (!capFlushBtn) return;
+        var running = capStreamRunning;
+        var hasFile = !!capActiveFile;
+        var live = sudoLive();
+        capFlushBtn.disabled = !(running && hasFile && live);
+        capFlushBtn.title = !running ? '抓包未运行，无可落盘的文件'
+            : (!hasFile ? '当前没有正在写入的抓包文件（尚无记录落盘）'
+                : (!live ? '需提权后落盘' : '强制收尾当前抓包文件（压缩帧落盘后即可读）'));
+    }
+
+    // 点「立即落盘」：收尾当前文件 → 该文件变成可读文件；给出文件名 + 归档页深链
+    async function capFlush() {
+        capFlushBtn.disabled = true;
+        capSetFlushMsg('正在落盘…', '');
+        var r = await requestCaptureFlush();
+        if (!r.ok) {
+            capSetFlushMsg(r.error, '');
+            renderCapFlushGate();
+            return;
+        }
+        if (r.empty) {
+            capSetFlushMsg('当前没有正在写入的抓包文件，无需落盘', '');
+            renderCapFlushGate();
+            return;
+        }
+        capSetFlushMsg('已落盘 ' + r.name + '（未压缩内容 ' + fmtBytes(r.bytes) + '）',
+            '/_admin/archive?file=' + encodeURIComponent(r.name));
+        // 刚收尾的文件不再是活动文件（下一个记录才会开新文件）→ 钮先禁着，等下次轮询刷新
+        capActiveFile = '';
+        renderCapFlushGate();
+    }
+
+    capFlushBtn.addEventListener('click', function () { capFlush(); });
 
     // 空态文案单一路由：关闭态（stream 未运行）走 spec §5.7 两支；运行中回落「暂无记录」常规态
     //（textContent 复位顺带清掉关闭态可能残留的引导链接）。所有显隐/文案改写统一经此
@@ -3677,7 +3768,7 @@ try {
     // expiresAt 本地推算运行态，驱动 #cap-status「运行中·剩余 mm:ss」与顶栏 #capture-badge
     //「抓包中·剩余 mm:ss」（随流轮询每 2s 重算，非 1s ticker）。翻转沿同步流视图：
     // 开→关清列表为空态（capEntries 缓存保留，仅停渲染），关→开从缓存重绘续显
-    function applyCaptureStreamState(enabled, expiresAtMs) {
+    function applyCaptureStreamState(enabled, expiresAtMs, activeFile) {
         var running = !!enabled && expiresAtMs > Date.now();
         if (running) {
             setText(capStatus, '运行中·剩余 ' + fmtMMSS(expiresAtMs - Date.now()));
@@ -3687,6 +3778,8 @@ try {
             setText(capStatus, '');
             hide(captureBadge);
         }
+        // 活动文件名（stream 响应带 activeFile）：「立即落盘」钮的门禁依据之一
+        capActiveFile = typeof activeFile === 'string' ? activeFile : '';
         if (running !== capStreamRunning) {
             capStreamRunning = running;
             if (running) {
@@ -3696,6 +3789,7 @@ try {
                 updateCapMeta();
             }
         }
+        renderCapFlushGate();
     }
 
     // 服务端元数据行白名单整形入库（异常结构静默丢弃）；返回 {added, trimmed}——
@@ -4480,7 +4574,7 @@ try {
                     && isFinite(res.data.activeConnections) ? res.data.activeConnections : '-');
             }
             // stream 状态字段先行消费：翻转沿在入库/渲染前生效，后随视图操作都在其语义内
-            applyCaptureStreamState(res.data.enabled, toMs(res.data.expiresAt || 0));
+            applyCaptureStreamState(res.data.enabled, toMs(res.data.expiresAt || 0), res.data.activeFile);
             // sudo 翻转检测（原 renderCaptureStreamGate 每 tick 逻辑迁入，config 页职责随迁移上收）：
             // 翻转即收起全部已展开详情并重绘（新状态下重开按钮可用性已重建）
             var live = sudoLive();
@@ -5710,6 +5804,8 @@ try {
         retryTries: 0,         // 重试计数（成功即复位）
         sudoKnown: false,      // sudo 态是否已知（首个 config 轮询回来后才算已知）
         searchGen: 0,          // 搜索竞态代：后发先至时丢弃陈旧结果
+        wantFile: '',          // 深链 ?file= 指定的文件（首次进页面时取一次）
+        wantFileUsed: false,   // 深链文件是否已用过（用户手选后不再回跳）
     };
     var archiveConfigPoller = null;
 
@@ -5908,11 +6004,19 @@ try {
         archiveLoadPage(0);
     }
 
-    function selectArchiveFile(name) {
+    function selectArchiveFile(name, fromUrl) {
         if (arch.file === name) return;
         arch.file = name;
+        if (!fromUrl) arch.wantFileUsed = true; // 用户手选 → URL 深链不再回跳
         renderArchiveFiles();
         archiveResetRecords();
+    }
+
+    // 深链 ?file=<name>：抓包页「立即落盘」的结果链接与大 body 页「← 返回」都指向它
+    function archiveFileFromUrl() {
+        try {
+            return new URLSearchParams(location.search).get('file') || '';
+        } catch (e) { return ''; }
     }
 
     // 取一页记录元数据（offset/limit 走服务端「筛选后」序号的切片）
@@ -6203,28 +6307,22 @@ try {
         archiveHits.appendChild(frag);
     }
 
-    // 强制落盘（sudo）：收尾当前抓包文件 → 该文件才可读；在途请求的记录会落进下一个文件
+    // 强制落盘（sudo）：收尾当前抓包文件 → 该文件才可读；在途请求的记录会落进下一个文件。
+    // 请求逻辑与抓包页「立即落盘」共用 requestCaptureFlush（口径唯一）
     async function archiveFlush() {
         archiveClearError();
-        var res;
-        try { res = await fetchJSON('/_admin/api/capture/flush', { method: 'POST' }); }
-        catch (e) { archiveSetError('落盘失败：' + e.message); return; }
-        if (res.status === 401) { archiveEnterLogin(); return; }
-        if (res.status === 403) {
-            archiveSetError('落盘需要 sudo 提权（可用顶栏「提权」按钮）');
+        var r = await requestCaptureFlush();
+        if (!r.ok) {
+            if (r.status === 401) { archiveEnterLogin(); return; }
+            archiveSetError(r.error);
             return;
         }
-        if (res.status !== 200 || !res.data || !res.data.ok) {
-            archiveSetError('落盘失败：' + archiveErrMsg(res, 'HTTP ' + res.status));
-            return;
-        }
-        var fl = res.data.flushed;
-        if (fl) {
-            // flushed.bytes = 未压缩内容字节（与 /files 的盘上压缩后大小口径不同，分开表述）
-            archiveSetFlash('已落盘 ' + fl.name + '（未压缩内容 ' + fmtBytes(fl.bytes)
-                + '）；在途请求的记录会落进下一个文件，刚发出的请求可能不在此文件里');
-        } else {
+        if (r.empty) {
             archiveSetFlash('当前没有正在写入的抓包文件，无需落盘');
+        } else {
+            // flushed.bytes = 未压缩内容字节（与 /files 的盘上压缩后大小口径不同，分开表述）
+            archiveSetFlash('已落盘 ' + r.name + '（未压缩内容 ' + fmtBytes(r.bytes)
+                + '）；在途请求的记录会落进下一个文件，刚发出的请求可能不在此文件里');
         }
         await loadArchiveFiles(); // 清单刷新 + 旧选择校验 + 记录重取
     }
@@ -6271,6 +6369,13 @@ try {
             archiveHits.textContent = '';
         }
         if (!arch.file) {
+            // 深链指定的文件优先（?file=）：抓包页落盘结果链接 / 大 body 页返回链接都靠它落到
+            // 用户要看的那一个文件；清单里没有该文件则退回首个文件
+            if (!arch.wantFileUsed && arch.wantFile && archiveHasFile(arch.wantFile)) {
+                selectArchiveFile(arch.wantFile, true);
+                arch.wantFileUsed = true;
+                return;
+            }
             if (arch.files.length) selectArchiveFile(arch.files[0].name);
             return;
         }
@@ -6315,6 +6420,7 @@ try {
     }
 
     function initArchivePage() {
+        arch.wantFile = archiveFileFromUrl(); // 深链文件（?file=）只在首次进页面时取一次
         resumeArchivePage();
     }
 
