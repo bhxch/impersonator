@@ -1,7 +1,7 @@
 // mock-backend.js — 可预置响应的 mock 上游服务(测试/排障用,零依赖)
 // 用法: bun tools/mock-backend.js [port] [rules.json]   (env: MOCK_PORT / MOCK_RULES 同效)
 //
-// rules.json: 规则数组,首条命中即用:
+// rules.json: 规则数组,首条命中即用(前缀匹配时注意顺序:/v1/sse 会命中 /v1/sse-*):
 //   [{ "method": "POST",            // 缺省=任意方法
 //      "path": "/exact",            // 精确路径 或
 //      "pathPrefix": "/v1",         // 前缀路径(二选一)
@@ -11,6 +11,19 @@
 //      "delayMs": 50,               // 响应前延迟
 //      "sse": {"count": 3, "intervalMs": 100, "data": {"n": 1}, "lastData": "[DONE]"} }]
 //   无规则命中 → echo 模式:回显请求元组(JSON),供转发链路自检。
+//
+// sse 规则两种形态:
+//   ① 通用(缺省):data: {chunk, n} × count + data: [DONE] —— 不属于任何协议族,
+//      族识别只会落到 unknown 降级支路(测不到组装与族视图)。
+//   ② family="anthropic":Anthropic 真形态事件流 —— message_start / content_block_start /
+//      content_block_delta × count / content_block_stop / message_delta / message_stop,
+//      族识别与组装都走真实路径。可选字段:
+//        count        增量条数(缺省 1)
+//        text         正文(按 count 段切开逐块下发,拼接后逐字节等于原文;缺省空串)
+//        usage        {inputTokens, outputTokens}(缺省 input=10、output=text 字符数)
+//        id / model   message_start 里的 id 与 model
+//        stopReason   message_delta 的结束原因(缺省 end_turn)
+//        unknownEvent 非空时额外补一个该名字的事件(组装器不认 → 产生"未纳入组装"告警)
 //
 // 内建管理端点(/__ 前缀,不参与规则匹配,供测试断言):
 //   GET  /__health                → {ok:true}
@@ -52,10 +65,98 @@ function matchRule(method, path) {
         (r.path ? r.path === path : r.pathPrefix ? path.startsWith(r.pathPrefix) : true));
 }
 
+// 文本 → count 段(拼接后逐字节等于原文;不足 count 段时补空串)
+function splitText(text, count) {
+    const n = Math.max(1, count | 0);
+    const out = [];
+    const base = Math.floor(text.length / n);
+    const rest = text.length % n;
+    let pos = 0;
+    for (let i = 0; i < n; i++) {
+        const size = base + (i < rest ? 1 : 0);
+        out.push(text.slice(pos, pos + size));
+        pos += size;
+    }
+    return out;
+}
+
+// 一个 SSE 事件块:event 字段 + data 字段(空行收尾)
+function sseBlock(name, payload) {
+    return `event: ${name}\ndata: ${JSON.stringify(payload)}\n\n`;
+}
+
+// Anthropic 真形态事件流(族识别靠事件名,组装靠事件结构)
+function anthropicSseBlocks(sse) {
+    const {
+        count = 1,             // 增量条数(text 按此切段下发)
+        text = '',
+        usage = {},
+        id = 'msg_mock',
+        model = 'mock-model',
+        stopReason = 'end_turn',
+        unknownEvent = '',
+    } = sse;
+    const body = typeof text === 'string' ? text : '';
+    const u = usage || {};
+    const inputTokens = u.inputTokens !== undefined ? u.inputTokens : 10;
+    const outputTokens = u.outputTokens !== undefined ? u.outputTokens : body.length;
+    const blocks = [];
+    blocks.push(sseBlock('message_start', {
+        type: 'message_start',
+        message: {
+            id,
+            model,
+            role: 'assistant',
+            content: [],
+            usage: { input_tokens: inputTokens, output_tokens: 0 },
+        },
+    }));
+    blocks.push(sseBlock('content_block_start', {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'text', text: '' },
+    }));
+    for (const piece of splitText(body, count)) {
+        blocks.push(sseBlock('content_block_delta', {
+            type: 'content_block_delta',
+            index: 0,
+            delta: { type: 'text_delta', text: piece },
+        }));
+    }
+    blocks.push(sseBlock('content_block_stop', { type: 'content_block_stop', index: 0 }));
+    blocks.push(sseBlock('message_delta', {
+        type: 'message_delta',
+        delta: { stop_reason: stopReason },
+        usage: { output_tokens: outputTokens },
+    }));
+    blocks.push(sseBlock('message_stop', { type: 'message_stop' }));
+    if (unknownEvent) {
+        // 组装器不认的事件名 → 触发"未纳入组装"告警(消费方须明示,不得静默丢弃)
+        blocks.push(sseBlock(unknownEvent, { type: unknownEvent }));
+    }
+    return blocks;
+}
+
+// 逐块推流:按 intervalMs 写出,块写完后结束响应(客户端断连即停,防计时器悬挂)
+function streamSseBlocks(res, blocks, intervalMs) {
+    let i = 0;
+    const timer = setInterval(() => {
+        if (i < blocks.length) { res.write(blocks[i]); i++; return; }
+        clearInterval(timer);
+        res.end();
+    }, intervalMs);
+    res.on('close', () => clearInterval(timer));
+}
+
 function sendSse(res, rule) {
-    const { count = 3, intervalMs = 100, data = { chunk: 1 }, lastData = '[DONE]' } = rule.sse;
+    const sse = rule.sse || {};
+    const { count = 3, intervalMs = 100, data = { chunk: 1 }, lastData = '[DONE]' } = sse;
     res.writeHead(rule.status || 200, Object.assign(
         { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' }, rule.headers));
+    // Anthropic 真形态:族识别与组装都走真实路径
+    if (sse.family === 'anthropic') {
+        return streamSseBlocks(res, anthropicSseBlocks(sse), intervalMs);
+    }
     let i = 0;
     const timer = setInterval(() => {
         i++;
