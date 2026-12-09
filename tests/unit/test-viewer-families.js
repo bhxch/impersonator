@@ -845,6 +845,20 @@ test('Chat 响应:没有 total_tokens 时不产合计徽标', () => {
     assert.ok(!ir.summary.some(s => s.kind === 'usageTotal'));
 });
 
+test('Chat 响应:只有 total_tokens 时也出合计徽标', () => {
+    // 有的厂商只回合计（不回 prompt/completion）——合计徽标必须独立成立，
+    // 否则"这次一共花了多少"这条信息整条丢掉
+    const ir = parseResponseFamily('openai-chat', JSON.stringify({
+        id: 'c1', model: 'gpt', object: 'chat.completion',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
+        usage: { total_tokens: 42 },
+    }));
+    const summary = Object.fromEntries(ir.summary.map(s => [s.kind, s.value]));
+    assert.strictEqual(summary.usageTotal, '42', '只有合计 token 时也要出合计徽标');
+    assert.ok(!ir.summary.some(s => s.kind === 'usage'),
+        '没有输入/输出 token 时不该出「输入 → 输出」徽标');
+});
+
 test('Anthropic / Responses 响应:usage 值按各族别名结算', () => {
     // usage 别名是各族口径的核心：改错 FAMILIES[].usage.input 必须失败
     const anth = parseResponseFamily('anthropic', JSON.stringify({

@@ -1710,14 +1710,21 @@
             if (!u) return;
             const input = fields[u.input];
             const output = fields[u.output];
-            if (input === undefined && output === undefined) return;
-            builder.pushSummary(summaryEntry(
-                'Token', usageText(input) + ' → ' + usageText(output), 'usage'));
             // 合计 token 单独一条徽标：total 常常 ≠ 输入+输出（缓存命中 /
             // reasoning token 计入 total）→ 混进"输入→输出"会让人读错数据
-            if (u.total && fields[u.total] !== undefined) {
-                builder.pushSummary(summaryEntry(
-                    'Token 合计', usageText(fields[u.total]), 'usageTotal'));
+            const total = u.total ? fields[u.total] : undefined;
+            if (input === undefined && output === undefined) {
+                // 只有合计 token 时（有的厂商只回 total_tokens）也要出合计徽标——
+                // 否则"这次一共花了多少"这条信息整条丢掉
+                if (total !== undefined) {
+                    builder.pushSummary(summaryEntry('Token 合计', usageText(total), 'usageTotal'));
+                }
+                return;
+            }
+            builder.pushSummary(summaryEntry(
+                'Token', usageText(input) + ' → ' + usageText(output), 'usage'));
+            if (total !== undefined) {
+                builder.pushSummary(summaryEntry('Token 合计', usageText(total), 'usageTotal'));
             }
         };
 
