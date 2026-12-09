@@ -528,9 +528,12 @@ function archiveFail(res, e) {
 
 async function handleAdminRequest(req, res, pathname, cfg) {
     try {
-        // 页面本体：总是返回，401 由页面 JS 处理；/_admin/log、/_admin/capture 为多页
-        // 路由别名，同一 HTML 由页面 JS 按 pathname 分视图（置于会话门前，语义同 /_admin）
-        if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/_admin' || pathname === '/_admin/' || pathname === '/_admin/log' || pathname === '/_admin/capture')) {
+        // 页面本体：总是返回，401 由页面 JS 处理；/_admin/log、/_admin/capture、
+        // /_admin/archive、/_admin/capture/body 为多页路由别名，同一 HTML 由页面 JS
+        // 按 pathname 分视图（置于会话门前，语义同 /_admin）。
+        // 注：/_admin/capture/body 的「body」视图分支随大 body 页任务一并落地，
+        // 在那之前该路径按 config 视图渲染（同一 HTML，无额外暴露面）
+        if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/_admin' || pathname === '/_admin/' || pathname === '/_admin/log' || pathname === '/_admin/capture' || pathname === '/_admin/archive' || pathname === '/_admin/capture/body')) {
             if (ADMIN_HTML == null) return adminJson(res, 500, { error: 'admin.html missing' });
             res.writeHead(200, {
                 'Content-Type': 'text/html; charset=utf-8',

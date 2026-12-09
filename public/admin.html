@@ -136,13 +136,14 @@ h2 { font-size: 14px; margin: 30px 0 10px; color: var(--muted); font-weight: 600
 body:not([data-mode="config"]) #page-content { display: none !important; }
 body:not([data-mode="log"]) #log-block { display: none !important; }
 body:not([data-mode="capture"]) #cap-block { display: none !important; }
+body:not([data-mode="archive"]) #archive-block { display: none !important; }
 /* #btn-playground 活在 header（三模式共享），但 Playground 依赖 config 模式拉到的端点数据
    （openPlayground → serverEndpoints），故除 config 外一律藏（Task 7） */
 body:not([data-mode="config"]) #btn-playground { display: none !important; }
 /* 日志页无 sudo 门禁功能（spec §5.3）：徽标藏（该页不做提权/编辑） */
 body[data-mode="log"] #sudo-badge { display: none !important; }
 /* 顶栏观测链接是 config 页通往观测页的入口；log/capture 页自身即目标页，直链无意义 */
-body:not([data-mode="config"]) #link-log, body:not([data-mode="config"]) #link-capture { display: none !important; }
+body:not([data-mode="config"]) #link-log, body:not([data-mode="config"]) #link-capture, body:not([data-mode="config"]) #link-archive { display: none !important; }
 .muted { color: var(--muted); }
 .card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
 .badge {
@@ -367,6 +368,44 @@ body[data-mode="log"] .container {
 .jv-num { color: var(--warn-fg); }
 .jv-lit { color: var(--muted); } /* true/false/null 中性色：红色只留给真错误（Task 12 §5.8） */
 .jv-pun { color: var(--muted); }
+/* 归档浏览页（Task 16）：左文件列表 + 右记录/详情两栏；页面整体可滚动（记录列表自身虚拟滚动） */
+body[data-mode="archive"] .container { max-width: 1400px; }
+#archive-block { display: block; }
+.archive-layout { display: flex; gap: 14px; align-items: flex-start; flex-wrap: wrap; }
+.archive-side { flex: 0 0 300px; max-width: 300px; }
+.archive-main { flex: 1 1 640px; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
+.archive-side-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.arc-files { max-height: 70vh; overflow-y: auto; }
+.arc-day { margin: 8px 0 4px; font-size: 12px; color: var(--muted); }
+.arc-file {
+    border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px;
+    margin-bottom: 6px; background: var(--bg);
+}
+.arc-file.sel { border-color: var(--accent-fg); }
+.arc-file-head { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+.arc-file-name {
+    font-size: 12px; word-break: break-all; background: none; border: none;
+    padding: 0; text-align: left; color: var(--fg); cursor: pointer; font-family: inherit;
+}
+.arc-file-name:hover { color: var(--accent-fg); text-decoration: underline; }
+.arc-file-meta { margin-top: 3px; font-size: 11px; color: var(--muted); }
+.arc-file-count { color: var(--accent-fg); }
+.arc-toolbar { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin-bottom: 8px; }
+.arc-toolbar label { display: inline-flex; gap: 5px; align-items: center; font-size: 13px; color: var(--muted); }
+.arc-toolbar input[type="text"] { width: 140px; padding: 4px 8px; font-size: 13px; }
+.arc-toolbar input[type="datetime-local"] { padding: 4px 6px; font-size: 13px; }
+.arc-toolbar select { padding: 4px 6px; font-size: 13px; }
+.arc-hits { margin-bottom: 8px; }
+.arc-hit {
+    display: block; width: 100%; text-align: left; border: 1px solid var(--border);
+    border-radius: 8px; padding: 5px 8px; margin-bottom: 5px; background: var(--bg);
+    font-size: 12px; cursor: pointer; color: var(--fg);
+}
+.arc-hit:hover { border-color: var(--accent-fg); }
+.arc-hit-meta { color: var(--muted); margin-right: 8px; }
+.arc-hit-snip { word-break: break-all; }
+.arc-detail-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
+.arc-detail-title { font-size: 13px; font-weight: 600; }
 </style>
 <script>
 /* 主题预载（防闪）：手动挡先于首帧落到 <html data-theme>；自动挡不设属性走媒体查询。
@@ -397,6 +436,8 @@ try {
         <!-- 观测页直链（config 页通往观测页的入口；log/capture 模式自身即目标页，经 body[data-mode] 门控隐藏） -->
         <a id="link-log" class="hdr-link" href="/_admin/log" target="_blank">日志</a>
         <a id="link-capture" class="hdr-link" href="/_admin/capture" target="_blank">请求流</a>
+        <!-- 归档页直链（Task 16）：config 页通往落盘抓包归档浏览的入口（同观测页直链：非 config 模式隐藏） -->
+        <a id="link-archive" class="hdr-link" href="/_admin/archive" target="_blank">归档</a>
         <button type="button" id="theme-toggle" class="btn-sm btn-plain" title="轮换主题：自动 → 浅色 → 深色 → 纯黑">主题·自动</button>
     </header>
 
@@ -525,6 +566,54 @@ try {
             <p id="cap-empty" class="empty-note">暂无抓包记录（实时流从打开页面开始）</p>
         </div>
     </div>
+
+    <!-- 归档浏览页区块（Task 16 新增）：仅 archive 模式显示（顶部 body[data-mode] 门控）。
+         左栏 #archive-files（按日期分组的落盘文件列表，活动文件带「落盘」钮），
+         右栏 #archive-toolbar（筛选/搜索）+ #archive-entries（记录虚拟滚动列表）+
+         #archive-detail（选中记录的详情）。文件列表与记录元数据只要登录会话，
+         记录详情/正文搜索/导出要 sudo（未提权时相应控件禁用并带 title 说明） -->
+    <div id="archive-block">
+        <h2>归档</h2>
+        <div class="archive-layout">
+            <div class="card archive-side">
+                <div class="archive-side-head">
+                    <span class="ctrl-label">落盘抓包文件</span>
+                    <button type="button" id="arc-refresh" class="btn-sm btn-plain">刷新</button>
+                </div>
+                <p id="arc-files-error" class="error-line hidden"></p>
+                <p id="arc-files-empty" class="empty-note hidden"></p>
+                <div id="archive-files" class="arc-files"></div>
+            </div>
+            <div class="archive-main">
+                <div class="card">
+                    <div id="archive-toolbar" class="arc-toolbar">
+                        <label>状态码 <input type="text" id="arc-code" placeholder="如 404,500" size="9"></label>
+                        <label>时间起 <input type="datetime-local" id="arc-from"></label>
+                        <label>时间止 <input type="datetime-local" id="arc-to"></label>
+                        <label title="按请求体/响应体截断标记筛选（客户端侧截断标记不参与）"><input type="checkbox" id="arc-trunc"> 只看截断</label>
+                        <label>搜索正文 <input type="text" id="arc-q" placeholder="关键词"></label>
+                        <select id="arc-side" aria-label="搜索侧别">
+                            <option value="both">请求+响应</option>
+                            <option value="request">请求体</option>
+                            <option value="upstreamRequest">上游请求体</option>
+                            <option value="response">响应体</option>
+                            <option value="clientResponse">客户端响应体</option>
+                        </select>
+                        <button type="button" id="arc-search" class="btn-sm" disabled title="需提权后搜索正文">搜索</button>
+                    </div>
+                    <p id="arc-note" class="ctrl-note"></p>
+                    <p id="arc-flash" class="ctrl-note ctrl-note-ok hidden"></p>
+                    <p id="arc-error" class="error-line hidden"></p>
+                    <div id="archive-hits" class="arc-hits"></div>
+                    <div id="archive-entries"></div>
+                    <p id="arc-empty" class="empty-note hidden"></p>
+                </div>
+                <div class="card">
+                    <div id="archive-detail"></div>
+                </div>
+            </div>
+        </div>
+    </div>
 </div>
 
 <!-- 端点/映射编辑模态（表单内容由 JS 按编辑对象动态构建） -->
@@ -645,14 +734,15 @@ try {
 (function () {
     'use strict';
 
-    // --- 页面分派（命名总表）：/_admin/log、/_admin/capture 为对应模式，其余含 /_admin/ 为 config ---
+    // --- 页面分派（命名总表）：/_admin/log、/_admin/capture、/_admin/archive 为对应模式，其余含 /_admin/ 为 config ---
     var ADMIN_MODE = location.pathname === '/_admin/log' ? 'log'
-        : location.pathname === '/_admin/capture' ? 'capture' : 'config';
+        : location.pathname === '/_admin/capture' ? 'capture'
+        : location.pathname === '/_admin/archive' ? 'archive' : 'config';
     document.title = 'Impersonator 控制台 · '
-        + ({ config: '配置', log: '日志', capture: '请求流' })[ADMIN_MODE];
+        + ({ config: '配置', log: '日志', capture: '请求流', archive: '归档' })[ADMIN_MODE];
     // h1 与 title 同源设置（三页共用 header，静态基准只写「控制台」，首帧前即被覆写）
     document.getElementById('page-h1').textContent = 'Impersonator 控制台 · '
-        + ({ config: '配置', log: '日志', capture: '请求流' })[ADMIN_MODE];
+        + ({ config: '配置', log: '日志', capture: '请求流', archive: '归档' })[ADMIN_MODE];
     document.body.dataset.mode = ADMIN_MODE;
 
     // XSS 防护：所有 API 返回的动态字符串一律经 textContent 注入，
@@ -1314,6 +1404,9 @@ try {
                 } else if (captureConfigPoller) {
                     // capture 页（Task 10）：config 慢轮询立即重拉，徽标/提权态不等下一个 5s tick
                     captureConfigPoller.refreshNow();
+                } else if (archiveConfigPoller) {
+                    // archive 页（Task 16）：同上，提权后搜索/导出等门禁立即放行
+                    archiveConfigPoller.refreshNow();
                 }
             } else if (res.status === 401) {
                 setError(sudoError, '口令错误');
@@ -2697,10 +2790,12 @@ try {
     function initCapturePage() { resumeCapturePage(); }
 
     // 登录成功后的恢复按当前模式分派：config 走完整 loadConfig，log 原地恢复日志轮询，
-    // capture 原地恢复 config 慢轮询 + 流轮询（onCaptureConfig 承担）
+    // capture 原地恢复 config 慢轮询 + 流轮询（onCaptureConfig 承担），
+    // archive 原地恢复 config 慢轮询 + 归档文件列表（onArchiveConfig 承担）
     function bootCurrentMode() {
         if (ADMIN_MODE === 'config') return loadConfig();
         if (ADMIN_MODE === 'log') return resumeLogPage();
+        if (ADMIN_MODE === 'archive') return resumeArchivePage();
         return resumeCapturePage();
     }
 
@@ -2767,7 +2862,8 @@ try {
     // 除外）出错误行、网络异常仍静默跳过（下轮自愈，命名总表「连续失败静默重试」）。inFlight 防重入
     //（慢响应不堆叠请求）；refreshNow 供提权成功等需即时刷新的场景复用。
     // Task 10 capture 页唯一消费者，签名按命名总表保持通用
-    function startConfigPoller(intervalMs, onUpdate) {
+    // onUnauthorized（可选）：401 落点的模式专属收尾（各模式把自己的区块收起来再出登录卡）
+    function startConfigPoller(intervalMs, onUpdate, onUnauthorized) {
         var timer = null;
         var inFlight = false;
         async function pollOnce() {
@@ -2778,6 +2874,7 @@ try {
                 if (res.status === 401) { // 会话过期（§5.3 401 统一）：停表 + 清错误行 + 出共享登录卡
                     stop();
                     hide(globalError);
+                    if (typeof onUnauthorized === 'function') onUnauthorized();
                     show(authCard);
                     passwordInput.focus();
                     return;
@@ -3739,6 +3836,7 @@ try {
                 var row = pool[i - start];
                 row.style.top = (i * lineH) + 'px';
                 row.style.display = '';
+                row.setAttribute('data-jv-index', String(i)); // 行号外露：消费方据此把点击回传行号
                 if (row._jvLine !== i || row._jvPending) { // 行内容按行号 memo：滚动重叠区不重复 tokenize/建 DOM
                     var text = getLine(i);
                     if (text === null || text === undefined) {
@@ -4627,6 +4725,623 @@ try {
         await loadConfig();
     }
 
+    // --- 区块 14：归档浏览页（/_admin/archive，Task 16） ---
+    // 只读检索已落盘的抓包文件（服务端 CAPTURE_DIR 下的 capture-*.zst）：
+    //   /api/capture/files          文件清单（登录会话）：{available, files:[{name,bytes,mtimeMs,day,seq,active}]}
+    //   /api/capture/archive        记录元数据（登录会话）：?file=&offset=&limit=&status=&from=&to=&trunc=1
+    //   /api/capture/archive/record 单条完整记录（sudo）：?file=&line=[&download=1]
+    //   /api/capture/archive/search 正文关键词搜索（sudo）：?file=&q=&side=&limit=
+    //   POST /api/capture/flush     强制收尾当前抓包文件（sudo，写）
+    // 语义要点（勿在前端另立口径）：
+    //   - state=active → 正在写的文件：压缩器从不 flush，盘上是 0 字节 → 读不出内容，须先「落盘」；
+    //   - total=筛选后条数，totalAll=索引总条数（未筛选）；truncated=索引条目被上限截断；
+    //   - ?trunc=1 只按 request/response 两侧的截断标记过滤（客户端侧截断标记不参与过滤）；
+    //   - /files 的 bytes 是盘上压缩后大小；flush 返回的 bytes 是未压缩内容大小（两者口径不同）；
+    //   - flush 与在途请求竞态：在途请求的记录在响应结算后才 ingest → 可能落进下一个文件。
+    var ARCH_PAGE = 200;    // 记录元数据分页步长（服务端 limit 上限 1000）
+    var ARCH_LIST_H = 420;  // 记录列表可视高度（px）
+    var ARCH_DEBOUNCE = 400; // 筛选/搜索输入防抖（spec §7.9：回车或防抖触发）
+    var arch = {
+        available: false,      // 服务端是否配置了 CAPTURE_DIR
+        files: [],             // /files 清单
+        counts: {},            // 文件名 → 已扫描出的记录数（未扫显示 —）
+        countEls: {},          // 文件名 → 计数节点（局部更新，不整表重绘）
+        file: null,            // 当前文件
+        state: '',             // 当前文件的服务端三态：ok / active / unreadable
+        rows: new Map(),       // 筛选后序号 → 条目（虚拟滚动按需分页填充）
+        pages: new Set(),      // 已取回的分页起点（offset）
+        total: 0,              // 筛选后条数
+        totalAll: 0,           // 索引总条数
+        gen: 0,                // 竞态代：换文件/改筛选时自增，陈旧响应丢弃
+        view: null,            // 记录列表虚拟视图句柄
+        viewOpts: null,        // 虚拟视图配置（lineCount 随筛选改写后重绘）
+        exportBtn: null,       // 当前详情页的导出钮（sudo 门禁联动）
+        filterTimer: null,     // 筛选防抖定时器
+        searchTimer: null,     // 搜索防抖定时器
+        searchGen: 0,          // 搜索竞态代：后发先至时丢弃陈旧结果
+    };
+    var archiveConfigPoller = null;
+
+    var archiveBlock = document.getElementById('archive-block');
+    var archiveFiles = document.getElementById('archive-files');
+    var archiveFilesEmpty = document.getElementById('arc-files-empty');
+    var archiveFilesError = document.getElementById('arc-files-error');
+    var archiveNote = document.getElementById('arc-note');
+    var archiveFlash = document.getElementById('arc-flash');
+    var archiveError = document.getElementById('arc-error');
+    var archiveHits = document.getElementById('archive-hits');
+    var archiveEntries = document.getElementById('archive-entries');
+    var archiveEntriesEmpty = document.getElementById('arc-empty');
+    var archiveDetail = document.getElementById('archive-detail');
+    var arcCode = document.getElementById('arc-code');
+    var arcFrom = document.getElementById('arc-from');
+    var arcTo = document.getElementById('arc-to');
+    var arcTrunc = document.getElementById('arc-trunc');
+    var arcQuery = document.getElementById('arc-q');
+    var arcSide = document.getElementById('arc-side');
+    var arcSearchBtn = document.getElementById('arc-search');
+    var arcRefreshBtn = document.getElementById('arc-refresh');
+
+    function archiveSetError(msg) {
+        archiveError.textContent = msg;
+        show(archiveError);
+    }
+
+    function archiveClearError() {
+        archiveError.textContent = '';
+        hide(archiveError);
+    }
+
+    // 失败原因：优先取服务端的中文 error（口径唯一），缺失时回落 HTTP 码
+    function archiveErrMsg(res, fallback) {
+        return (res && res.data && typeof res.data.error === 'string' && res.data.error)
+            ? res.data.error : fallback;
+    }
+
+    // 操作反馈（落盘结果等）：与提示行（统计口径）分开，避免互相覆盖
+    function archiveSetFlash(msg) {
+        archiveFlash.textContent = msg;
+        if (msg) show(archiveFlash); else hide(archiveFlash);
+    }
+
+    function archiveSetNote(msg) {
+        archiveNote.textContent = msg;
+    }
+
+    // 未提权时的门禁：搜索/导出要 sudo（spec §7.9.1）→ 禁用 + title 说明
+    function archiveUpdateGates() {
+        var live = sudoLive();
+        arcSearchBtn.disabled = !live;
+        arcSearchBtn.title = live ? '' : '需提权后搜索正文';
+        if (arch.exportBtn) {
+            arch.exportBtn.disabled = !live;
+            arch.exportBtn.title = live ? '导出该条记录原文（附件下载）' : '需提权后导出';
+        }
+    }
+
+    // 401 统一落点：停轮询、收区块、出共享登录卡（与抓包页 captureEnterLogin 同款）
+    function archiveEnterLogin() {
+        if (archiveConfigPoller) { archiveConfigPoller.stop(); archiveConfigPoller = null; }
+        hide(archiveBlock);
+        hide(globalError);
+        show(authCard);
+        passwordInput.focus();
+    }
+
+    // 侧别 → 中文名（搜索结果标注用）
+    function archiveSideName(side) {
+        return ({
+            request: '请求体', upstreamRequest: '上游请求体',
+            response: '响应体', clientResponse: '客户端响应体'
+        })[side] || side || '正文';
+    }
+
+    // 'YYYYMMDD' → 'YYYY-MM-DD'
+    function archiveDayText(day) {
+        if (typeof day !== 'string' || day.length !== 8) return day || '';
+        return day.slice(0, 4) + '-' + day.slice(4, 6) + '-' + day.slice(6, 8);
+    }
+
+    // 文件清单（左栏）：按日期分组；活动文件带「落盘」钮（强制收尾后才可读）
+    function renderArchiveFiles() {
+        archiveFiles.textContent = '';
+        arch.countEls = {};
+        archiveFilesError.textContent = '';
+        hide(archiveFilesError);
+        if (!arch.available) {
+            archiveFilesEmpty.textContent = '服务端未配置 CAPTURE_DIR';
+            var linkCfg = document.createElement('a');
+            linkCfg.href = '/_admin';
+            linkCfg.target = '_blank';
+            linkCfg.textContent = '去配置页设置抓包目录';
+            archiveFilesEmpty.appendChild(document.createTextNode(' '));
+            archiveFilesEmpty.appendChild(linkCfg);
+            show(archiveFilesEmpty);
+            return;
+        }
+        if (!arch.files.length) {
+            archiveFilesEmpty.textContent = '暂无落盘抓包文件';
+            show(archiveFilesEmpty);
+            return;
+        }
+        hide(archiveFilesEmpty);
+        var curDay = null;
+        for (var i = 0; i < arch.files.length; i++) {
+            var f = arch.files[i];
+            if (f.day !== curDay) {
+                curDay = f.day;
+                archiveFiles.appendChild(el('div', 'arc-day', archiveDayText(f.day)));
+            }
+            archiveFiles.appendChild(buildArchiveFileRow(f));
+        }
+    }
+
+    function buildArchiveFileRow(f) {
+        var row = el('div', 'arc-file' + (f.name === arch.file ? ' sel' : ''));
+        var head = el('div', 'arc-file-head');
+        head.appendChild(el('span', 'arc-file-name mono', f.name));
+        if (f.active) {
+            head.appendChild(badge('写入中', 'badge-warn'));
+            var flushBtn = el('button', 'btn-sm arc-flush', '落盘');
+            flushBtn.type = 'button';
+            flushBtn.title = '强制收尾当前抓包文件（压缩帧落盘后即可读）';
+            flushBtn.addEventListener('click', function (ev) {
+                ev.stopPropagation(); // 落盘钮不触发选文件
+                archiveFlush();
+            });
+            head.appendChild(flushBtn);
+        }
+        row.appendChild(head);
+        var meta = el('div', 'arc-file-meta');
+        // bytes 口径：/files 的 bytes = 盘上压缩后大小
+        meta.appendChild(el('span', null, '盘上 ' + fmtBytes(f.bytes)));
+        meta.appendChild(el('span', null, ' · ' + logTimeText(new Date(f.mtimeMs).toISOString())));
+        meta.appendChild(el('span', null, ' · 记录 '));
+        var cnt = el('span', 'arc-file-count', arch.counts[f.name] === undefined ? '—' : String(arch.counts[f.name]));
+        arch.countEls[f.name] = cnt;
+        meta.appendChild(cnt);
+        row.appendChild(meta);
+        row.addEventListener('click', function () { selectArchiveFile(f.name); });
+        return row;
+    }
+
+    // 已扫描文件的记录数回填（未扫描显示 —，不猜）
+    function updateArchiveFileCount(name) {
+        var node = arch.countEls[name];
+        if (!node) return;
+        node.textContent = arch.counts[name] === undefined ? '—' : String(arch.counts[name]);
+    }
+
+    // 筛选条件 → 查询串（服务端筛选：状态码/时间范围/只看截断）
+    function archiveFilterQuery() {
+        var p = [];
+        var st = arcCode.value.trim();
+        if (st) p.push('status=' + encodeURIComponent(st));
+        if (arcFrom.value) {
+            var from = new Date(arcFrom.value).getTime();
+            if (isFinite(from)) p.push('from=' + encodeURIComponent(new Date(from).toISOString()));
+        }
+        if (arcTo.value) {
+            // 「时间止」含所选整分钟（datetime-local 只到分钟）→ 末尾 +59.999s
+            var to = new Date(arcTo.value).getTime();
+            if (isFinite(to)) p.push('to=' + encodeURIComponent(new Date(to + 59999).toISOString()));
+        }
+        if (arcTrunc.checked) p.push('trunc=1');
+        return p.join('&');
+    }
+
+    // 换文件/改筛选 → 清缓存重取（行序号含义随筛选变化，必须整体重取）
+    function archiveResetRecords() {
+        arch.rows = new Map();
+        arch.pages = new Set();
+        arch.total = 0;
+        arch.totalAll = 0;
+        arch.state = '';
+        arch.gen++;
+        arch.exportBtn = null;
+        if (arch.view) { arch.view.destroy(); arch.view = null; arch.viewOpts = null; }
+        archiveEntries.textContent = '';
+        archiveDetail.textContent = '';
+        archiveHits.textContent = '';
+        archiveLoadPage(0);
+    }
+
+    function selectArchiveFile(name) {
+        if (arch.file === name) return;
+        arch.file = name;
+        renderArchiveFiles();
+        archiveResetRecords();
+    }
+
+    // 取一页记录元数据（offset/limit 走服务端「筛选后」序号的切片）
+    async function archiveLoadPage(offset) {
+        if (!arch.file) return;
+        var file = arch.file;
+        var gen = arch.gen;
+        var qs = archiveFilterQuery();
+        var url = '/_admin/api/capture/archive?file=' + encodeURIComponent(file)
+            + '&offset=' + offset + '&limit=' + ARCH_PAGE + (qs ? '&' + qs : '');
+        var res;
+        try { res = await fetchJSON(url); } catch (e) {
+            archiveSetError('归档记录拉取失败：' + e.message);
+            return;
+        }
+        if (gen !== arch.gen || file !== arch.file) return; // 期间换了文件/改了筛选 → 丢弃陈旧响应
+        if (res.status === 401) { archiveEnterLogin(); return; }
+        if (res.status !== 200 || !res.data) {
+            arch.pages.delete(offset); // 取失败 → 撤销占位，下次缺口上报可重试
+            var msg = res.data && res.data.error ? res.data.error : ('HTTP ' + res.status);
+            archiveSetError('归档记录拉取失败：' + msg);
+            return;
+        }
+        var d = res.data;
+        var entries = Array.isArray(d.entries) ? d.entries : [];
+        for (var i = 0; i < entries.length; i++) arch.rows.set(offset + i, entries[i]);
+        arch.pages.add(offset);
+        arch.total = d.total || 0;
+        arch.totalAll = d.totalAll || 0;
+        arch.state = d.state || '';
+        // 记录数：只有扫过的文件才知道（未扫显示 —）；活动/损坏文件扫不出内容，不填数
+        if (arch.state === 'ok') {
+            arch.counts[file] = arch.totalAll;
+            updateArchiveFileCount(file);
+        }
+        if (arch.state === 'unreadable') {
+            archiveSetError(d.error || '归档文件不可读');
+        } else {
+            archiveClearError();
+        }
+        renderArchiveEntries();
+        renderArchiveMeta(d);
+    }
+
+    // 提示行：条数/索引条数/扫描耗时/坏行/索引截断
+    function renderArchiveMeta(d) {
+        var bits = [];
+        bits.push('筛选后 ' + arch.total + ' 条 / 索引 ' + arch.totalAll + ' 条');
+        if (typeof d.scanMs === 'number') bits.push('扫描 ' + d.scanMs + 'ms');
+        if (d.badLines) bits.push('坏行 ' + d.badLines);
+        if (d.truncated) bits.push('索引已达条目上限');
+        if (arch.state === 'active') bits.push('该文件仍在写入,内容可能不完整');
+        archiveSetNote(bits.join(' · '));
+    }
+
+    // 记录列表：虚拟滚动 + 按需分页（未取到的行返回 null → 占位骨架「…」+ onNeedMore）
+    function renderArchiveEntries() {
+        if (!arch.view) {
+            arch.viewOpts = {
+                lineCount: arch.total,
+                height: ARCH_LIST_H,
+                getLine: function (i) {
+                    var e = arch.rows.get(i);
+                    return e ? archiveRowText(e) : null;
+                },
+                onNeedMore: function (start, count) { archiveNeedMore(start, count); },
+            };
+            arch.view = mountVirtualText(archiveEntries, arch.viewOpts);
+            if (!arch.view) { archiveSetError('记录列表渲染失败'); return; }
+        } else {
+            arch.viewOpts.lineCount = arch.total;
+            arch.view.render();
+        }
+        var empty = '';
+        if (!arch.file) empty = '请选择左侧抓包文件';
+        else if (arch.state === 'active') empty = '该文件仍在写入,内容将在窗口停止后完整';
+        else if (arch.state === 'unreadable') empty = '该文件暂不可读';
+        else if (!arch.total) empty = archiveFilterQuery() ? '没有符合筛选条件的记录' : '该文件没有记录';
+        if (empty) {
+            archiveEntriesEmpty.textContent = empty;
+            show(archiveEntriesEmpty);
+        } else {
+            hide(archiveEntriesEmpty);
+        }
+    }
+
+    // 虚拟滚动报缺口 → 取对应分页（分页按服务端筛选后序号对齐；已取过的不重复取）
+    function archiveNeedMore(start, count) {
+        var end = start + Math.max(count, 1);
+        var first = Math.floor(start / ARCH_PAGE);
+        var last = Math.floor((end - 1) / ARCH_PAGE);
+        for (var p = first; p <= last; p++) {
+            var off = p * ARCH_PAGE;
+            if (arch.pages.has(off)) continue;
+            arch.pages.add(off);
+            archiveLoadPage(off);
+        }
+    }
+
+    // 记录行文本：[时间] 状态 方法 路径 → 端点@后端 模型 耗时 大小 截断标记
+    function archiveRowText(e) {
+        var parts = [];
+        parts.push('[' + logTimeText(e.t) + ']');
+        parts.push(e.status === null || e.status === undefined ? '-' : String(e.status));
+        parts.push(e.method || '-');
+        parts.push(e.path || '-');
+        parts.push('→ ' + (e.endpoint || '-') + '@' + (e.backend || '-'));
+        if (e.modelRequested || e.modelFinal) {
+            parts.push(e.modelRequested === e.modelFinal
+                ? (e.modelFinal || '-')
+                : (e.modelRequested || '-') + '→' + (e.modelFinal || '-'));
+        }
+        parts.push(fmtDur(e.durationMs));
+        parts.push('req ' + fmtBytes(e.requestBodyBytes || 0) + ' / res ' + fmtBytes(e.responseBodyBytes || 0));
+        if (e.requestBodyTruncated) parts.push('req*');
+        if (e.responseBodyTruncated) parts.push('res*');
+        if (e.clientResponseBodyTruncated) parts.push('cli*');
+        return parts.join(' ');
+    }
+
+    // 点记录行 → 取完整记录（sudo）
+    async function archiveLoadDetail(line) {
+        if (!arch.file) return;
+        var file = arch.file;
+        var gen = arch.gen;
+        archiveDetail.textContent = '';
+        archiveDetail.appendChild(el('p', 'muted', '详情加载中…'));
+        var res;
+        try {
+            res = await fetchJSON('/_admin/api/capture/archive/record?file='
+                + encodeURIComponent(file) + '&line=' + line);
+        } catch (e) {
+            archiveDetail.textContent = '';
+            archiveDetail.appendChild(el('p', 'muted', '详情加载失败：' + e.message));
+            return;
+        }
+        if (gen !== arch.gen || file !== arch.file) return;
+        if (res.status === 401) { archiveEnterLogin(); return; }
+        if (res.status === 403) {
+            archiveDetail.textContent = '';
+            archiveDetail.appendChild(el('p', 'muted', '需要 sudo 提权后查看完整报文'));
+            openSudoModal();
+            return;
+        }
+        if (res.status === 404) {
+            archiveDetail.textContent = '';
+            archiveDetail.appendChild(el('p', 'muted', '该记录不存在（文件可能已滚动或损坏）'));
+            return;
+        }
+        if (res.status !== 200 || !res.data) {
+            archiveDetail.textContent = '';
+            archiveDetail.appendChild(el('p', 'muted', '详情加载失败：' + archiveErrMsg(res, 'HTTP ' + res.status)));
+            return;
+        }
+        renderArchiveDetail(res.data, line);
+    }
+
+    // 详情渲染：复用抓包页的 header/body 段构造（headers 三段 + body 段）
+    function renderArchiveDetail(rec, line) {
+        archiveDetail.textContent = '';
+        arch.exportBtn = null;
+        var head = el('div', 'arc-detail-head');
+        var title = el('span', 'arc-detail-title',
+            (rec.status === null || rec.status === undefined ? '-' : String(rec.status))
+            + ' · ' + (rec.method || '-') + ' ' + (rec.path || '-'));
+        head.appendChild(title);
+        head.appendChild(el('span', 'muted',
+            ' ' + logTimeText(rec.t) + ' · 用时 ' + fmtDur(rec.durationMs)
+            + ' · 模型 ' + (rec.modelFinal || rec.modelRequested || '-')));
+        var exp = el('button', 'btn-sm', '导出 JSON');
+        exp.type = 'button';
+        exp.id = 'arc-export';
+        exp.title = '导出该条记录原文（附件下载）';
+        exp.addEventListener('click', function () { archiveExport(line); });
+        arch.exportBtn = exp;
+        head.appendChild(exp);
+        archiveDetail.appendChild(head);
+        if (typeof rec.error === 'string' && rec.error) {
+            archiveDetail.appendChild(el('p', 'error-line', '请求错误：' + rec.error));
+        }
+        archiveDetail.appendChild(buildHeaderSection('请求头（inbound）', rec.requestHeaders));
+        archiveDetail.appendChild(buildHeaderSection(
+            rec.protocolConverted ? '上游请求头（协议转换后）' : '上游请求头', rec.upstreamRequestHeaders));
+        archiveDetail.appendChild(buildHeaderSection('响应头', rec.responseHeaders));
+        archiveDetail.appendChild(buildBodySection('请求体 requestBody', rec.requestBody, rec, 'requestBody', !!rec.requestBodyTruncated));
+        if (!isNull(rec.upstreamRequestBody)) {
+            archiveDetail.appendChild(buildBodySection('上游请求体 upstreamRequestBody（转换后）', rec.upstreamRequestBody, rec, 'upstreamRequestBody', false));
+        }
+        archiveDetail.appendChild(buildBodySection('响应体 responseBody', rec.responseBody, rec, 'responseBody', !!rec.responseBodyTruncated));
+        if (!isNull(rec.clientResponseBody)) {
+            archiveDetail.appendChild(buildBodySection('客户端响应体 clientResponseBody', rec.clientResponseBody, rec, 'clientResponseBody', !!rec.clientResponseBodyTruncated));
+        }
+        archiveUpdateGates();
+    }
+
+    // 导出单条（附件下载）：服务端按盘上原文回，下载文件名取 Content-Disposition
+    async function archiveExport(line) {
+        if (!arch.file) return;
+        var url = '/_admin/api/capture/archive/record?file=' + encodeURIComponent(arch.file)
+            + '&line=' + line + '&download=1';
+        var resp;
+        try { resp = await fetch(url); } catch (e) {
+            archiveSetError('导出失败：' + e.message);
+            return;
+        }
+        if (resp.status === 401) { archiveEnterLogin(); return; }
+        if (resp.status === 403) {
+            openSudoModal();
+            archiveSetError('导出需要 sudo 提权');
+            return;
+        }
+        if (!resp.ok) { archiveSetError('导出失败（HTTP ' + resp.status + '）'); return; }
+        var cd = resp.headers.get('content-disposition') || '';
+        var m = /filename="?([^";]+)"?/.exec(cd);
+        var blob = await resp.blob();
+        var href = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = href;
+        a.download = m ? m[1] : ('capture-' + arch.file + '-line-' + line + '.json');
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(function () { URL.revokeObjectURL(href); }, 1000);
+    }
+
+    // 正文搜索（sudo）：命中行号 + 片段
+    async function archiveSearch() {
+        var q = arcQuery.value.trim();
+        archiveHits.textContent = '';
+        if (!q) return;
+        if (!arch.file) { archiveSetError('先选择抓包文件再搜索'); return; }
+        var file = arch.file;
+        var gen = arch.gen;
+        var mySearch = ++arch.searchGen;
+        var res;
+        try {
+            res = await fetchJSON('/_admin/api/capture/archive/search?file=' + encodeURIComponent(file)
+                + '&q=' + encodeURIComponent(q) + '&side=' + encodeURIComponent(arcSide.value || 'both')
+                + '&limit=200');
+        } catch (e) {
+            archiveSetError('搜索失败：' + e.message);
+            return;
+        }
+        if (gen !== arch.gen || file !== arch.file) return;
+        if (mySearch !== arch.searchGen) return; // 后发先至 → 丢弃陈旧结果
+        if (res.status === 401) { archiveEnterLogin(); return; }
+        if (res.status === 403) {
+            openSudoModal();
+            archiveSetError('搜索需要 sudo 提权');
+            return;
+        }
+        if (res.status !== 200 || !res.data) {
+            archiveSetError('搜索失败：' + archiveErrMsg(res, 'HTTP ' + res.status));
+            return;
+        }
+        var d = res.data;
+        var hits = Array.isArray(d.hits) ? d.hits : [];
+        // 一次性拼好再落 DOM：避免并发搜索的两次渲染交错（重复/半截列表）
+        var frag = document.createDocumentFragment();
+        frag.appendChild(el('div', 'ctrl-note',
+            (d.truncated ? '已达 ' + hits.length + ' 条上限' : '共 ' + hits.length + ' 条')
+            + '（扫描 ' + (d.scannedLines || 0) + ' 行）'));
+        if (!hits.length) {
+            frag.appendChild(el('p', 'empty-note', '未找到匹配内容'));
+        }
+        hits.forEach(function (hit) {
+            var row = el('button', 'arc-hit');
+            row.type = 'button';
+            row.appendChild(el('span', 'arc-hit-meta', '行 ' + hit.line + ' · ' + archiveSideName(hit.side)));
+            row.appendChild(el('span', 'arc-hit-snip', hit.snippet));
+            row.addEventListener('click', function () { archiveLoadDetail(hit.line); });
+            frag.appendChild(row);
+        });
+        archiveHits.textContent = '';
+        archiveHits.appendChild(frag);
+    }
+
+    // 强制落盘（sudo）：收尾当前抓包文件 → 该文件才可读；在途请求的记录会落进下一个文件
+    async function archiveFlush() {
+        archiveClearError();
+        var res;
+        try { res = await fetchJSON('/_admin/api/capture/flush', { method: 'POST' }); }
+        catch (e) { archiveSetError('落盘失败：' + e.message); return; }
+        if (res.status === 401) { archiveEnterLogin(); return; }
+        if (res.status === 403) {
+            openSudoModal();
+            archiveSetError('落盘需要 sudo 提权');
+            return;
+        }
+        if (res.status !== 200 || !res.data || !res.data.ok) {
+            archiveSetError('落盘失败：' + archiveErrMsg(res, 'HTTP ' + res.status));
+            return;
+        }
+        var fl = res.data.flushed;
+        if (fl) {
+            // flushed.bytes = 未压缩内容字节（与 /files 的盘上压缩后大小口径不同，分开表述）
+            archiveSetFlash('已落盘 ' + fl.name + '（未压缩内容 ' + fmtBytes(fl.bytes)
+                + '）；在途请求的记录会落进下一个文件，刚发出的请求可能不在此文件里');
+        } else {
+            archiveSetFlash('当前没有正在写入的抓包文件，无需落盘');
+        }
+        await loadArchiveFiles();
+        if (arch.file) archiveResetRecords();
+    }
+
+    // 文件清单（登录会话）
+    async function loadArchiveFiles() {
+        var res;
+        try { res = await fetchJSON('/_admin/api/capture/files'); }
+        catch (e) {
+            archiveFilesError.textContent = '抓包文件列表拉取失败：' + e.message;
+            show(archiveFilesError);
+            return;
+        }
+        if (res.status === 401) { archiveEnterLogin(); return; }
+        if (res.status !== 200 || !res.data) {
+            archiveFilesError.textContent = '抓包文件列表拉取失败（HTTP ' + res.status + '）';
+            show(archiveFilesError);
+            return;
+        }
+        arch.available = res.data.available !== false;
+        arch.files = Array.isArray(res.data.files) ? res.data.files : [];
+        renderArchiveFiles();
+    }
+
+    // 归档页 boot：config 轮询拿 sudo 态 + 徽标（spec §7.9.1：新模式自行灌门禁态）
+    function ensureArchiveConfigPoller() {
+        if (archiveConfigPoller) archiveConfigPoller.stop();
+        archiveConfigPoller = startConfigPoller(5000, function () {
+            show(archiveBlock);
+            renderSudo();       // 顶栏提权入口：归档页的详情/搜索/导出受 sudo 门禁
+            archiveUpdateGates();
+        }, function () {
+            // 401：会话过期 → 收归档区块，出共享登录卡（登录成功经 bootCurrentMode 原地恢复）
+            hide(archiveBlock);
+        });
+    }
+
+    function initArchivePage() {
+        resumeArchivePage();
+    }
+
+    function resumeArchivePage() {
+        hide(authCard);
+        hide(globalError);
+        show(archiveBlock);
+        ensureArchiveConfigPoller();
+        loadArchiveFiles().then(function () {
+            // 默认选中首个文件并拉记录（brief：拉文件列表 → 选中首个 → 拉记录 → 渲染）
+            if (!arch.file && arch.files.length) selectArchiveFile(arch.files[0].name);
+        });
+    }
+
+    // 筛选/搜索防抖：改条件后延迟重取（服务端筛选在索引上做，重取代价小但仍合并连击）
+    function archiveSchedule(timerName, fn) {
+        if (arch[timerName]) clearTimeout(arch[timerName]);
+        arch[timerName] = setTimeout(function () { arch[timerName] = null; fn(); }, ARCH_DEBOUNCE);
+    }
+
+    arcCode.addEventListener('input', function () {
+        archiveSchedule('filterTimer', function () { archiveResetRecords(); });
+    });
+    arcFrom.addEventListener('input', function () {
+        archiveSchedule('filterTimer', function () { archiveResetRecords(); });
+    });
+    arcTo.addEventListener('input', function () {
+        archiveSchedule('filterTimer', function () { archiveResetRecords(); });
+    });
+    arcTrunc.addEventListener('change', function () { archiveResetRecords(); });
+    arcQuery.addEventListener('input', function () {
+        archiveSchedule('searchTimer', function () { archiveSearch(); });
+    });
+    arcSide.addEventListener('change', function () { archiveSearch(); });
+    arcSearchBtn.addEventListener('click', function () {
+        if (arch.searchTimer) { clearTimeout(arch.searchTimer); arch.searchTimer = null; }
+        archiveSearch();
+    });
+    arcRefreshBtn.addEventListener('click', function () {
+        loadArchiveFiles();
+        if (arch.file) archiveResetRecords();
+    });
+    archiveEntries.addEventListener('click', function (ev) {
+        var row = ev.target.closest ? ev.target.closest('.jv-line') : null;
+        if (!row) return;
+        var idx = Number(row.getAttribute('data-jv-index'));
+        if (!isFinite(idx)) return;
+        var e = arch.rows.get(idx);
+        if (!e) return;
+        archiveLoadDetail(e.line);
+    });
+
     // --- 主题四挡（auto/light/dark/black，三页共享 header 按钮）：localStorage
     // impersonator.theme 持久化，<head> 预载脚本先于首帧应用手动挡防闪；按钮轮换
     // 并在文案上回显当前挡位。自动挡移除 data-theme 属性交还媒体查询
@@ -4663,11 +5378,12 @@ try {
     if (ADMIN_MODE === 'config') {
         initConfigPage();
     } else {
-        // 泄漏防御（Task 12 清理）：log/capture 页无批量栏，清掉容器可能残留的内联底
+        // 泄漏防御（Task 12 清理）：log/capture/archive 页无批量栏，清掉容器可能残留的内联底
         // padding（内联值会压过两页样式表的容器 padding），交还样式表控制
         var c = document.querySelector('.container');
         if (c) c.style.paddingBottom = '';
         if (ADMIN_MODE === 'log') initLogPage();
+        else if (ADMIN_MODE === 'archive') initArchivePage();
         else initCapturePage();
     }
 })();
