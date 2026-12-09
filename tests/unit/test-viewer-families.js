@@ -11,7 +11,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const {
-    detectFamily, detectFamilyForSide, FAMILIES,
+    detectFamily, detectFamilyForSide, FAMILIES, detectEvidence, familyDiscriminators,
     createIRBuilder, createRequestParser, parseRequestFamily,
     createResponseParser, parseResponseFamily,
 } = require('../../src/viewer/families');
@@ -38,6 +38,68 @@ test('OpenAI Chat 族:区分性字段', () => {
 test('结构歧义不猜(text 块两边都用)', () => {
     const ambiguous = '{"model":"m","max_tokens":100,"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}';
     assert.strictEqual(detectFamily(ambiguous), null, '歧义必须返回 null');
+});
+
+// ---- 三族判据互不重叠（回归防线）----
+// 判据一旦互相撞上，detectFamily 就从"判不出（null，不猜）"变成"猜一个族（猜错）"——
+// usage 别名与段落类型全错，正是本特性要消灭的错误类。今天三族判据两两不撞，
+// 这条性质此前**没有任何回归防线**（改了判据不会红）——这里把它钉住。
+const FAMILY_CORPUS = [
+    // Anthropic：顶层 system / thinking / stop_sequences、tools[].input_schema、
+    // content 块类型、响应对象 type==='message'
+    { family: 'anthropic', body: { model: 'm', system: 's', messages: [{ role: 'user', content: 'hi' }] } },
+    { family: 'anthropic', body: { model: 'm', messages: [], tools: [{ name: 't', input_schema: { type: 'object' } }] } },
+    { family: 'anthropic', body: { model: 'm', thinking: { type: 'enabled' }, messages: [] } },
+    { family: 'anthropic', body: { model: 'm', stop_sequences: ['x'], messages: [] } },
+    { family: 'anthropic', body: { model: 'm', messages: [{ role: 'user', content: [{ type: 'tool_use', name: 't', input: {} }] }] } },
+    { family: 'anthropic', body: { type: 'message', content: [{ type: 'text', text: 'hi' }] } },
+    // OpenAI Chat：messages[].role==='system'、tools[].function / type==='function'、
+    // response_format / stream_options / parallel_tool_calls / max_completion_tokens / n / seed、
+    // 响应对象 object==='chat.completion'
+    { family: 'openai-chat', body: { model: 'm', messages: [{ role: 'system', content: 's' }] } },
+    { family: 'openai-chat', body: { model: 'm', messages: [], tools: [{ type: 'function', function: { name: 't' } }] } },
+    { family: 'openai-chat', body: { model: 'm', messages: [], stream_options: { include_usage: true } } },
+    { family: 'openai-chat', body: { model: 'm', messages: [], response_format: { type: 'json_object' } } },
+    { family: 'openai-chat', body: { model: 'm', messages: [], max_completion_tokens: 8, n: 1, seed: 7 } },
+    { family: 'openai-chat', body: { object: 'chat.completion', choices: [{ message: { role: 'assistant', content: 'hi' } }] } },
+    // OpenAI Responses：顶层 input（数组/字符串）、instructions、响应对象 object==='response'
+    { family: 'openai-responses', body: { model: 'm', input: [{ role: 'user', content: 'hi' }] } },
+    { family: 'openai-responses', body: { model: 'm', input: 'hi' } },
+    { family: 'openai-responses', body: { model: 'm', instructions: 'sys' } },
+    { family: 'openai-responses', body: { object: 'response', output: [] } },
+];
+
+test('三族判据互不重叠:每族的典型 body 只命中自己一族的判据', () => {
+    for (const c of FAMILY_CORPUS) {
+        const text = JSON.stringify(c.body);
+        const ev = detectEvidence(text);
+        const hit = ['openai-responses', 'anthropic', 'openai-chat'].filter(k => ev[k]);
+        assert.deepStrictEqual(hit, [c.family],
+            `body ${text} 命中的族判据应只有 ${c.family}，实际 ${JSON.stringify(hit)}`);
+        assert.strictEqual(detectFamily(text), c.family, `body ${text} 应识别为 ${c.family}`);
+    }
+});
+
+test('三族判据的顶层键集合两两不重叠', () => {
+    const d = familyDiscriminators();
+    const keys = { anthropic: d.anthropic.topKeys, chat: d.chat.topKeys, responses: d.responses.topKeys };
+    for (const [a, ka] of Object.entries(keys)) {
+        for (const [b, kb] of Object.entries(keys)) {
+            if (a === b) continue;
+            const overlap = ka.filter(k => kb.includes(k));
+            assert.deepStrictEqual(overlap, [],
+                `${a} 与 ${b} 的顶层判据键重叠：${overlap.join(',')}（撞上就会把"判不出"变成"猜错"）`);
+        }
+    }
+});
+
+test('判据真撞车时 detectFamily 返回 null(不猜族)', () => {
+    // 人工构造 Anthropic + Chat 双判据 body（system 是 Anthropic 的、response_format 是 Chat 的）：
+    // 撞车时的正确行为是"判不出"（null → 落通用 JSON + 用户手选），不是随便挑一族
+    const mixed = { model: 'm', system: 's', response_format: { type: 'json_object' }, messages: [] };
+    const ev = detectEvidence(JSON.stringify(mixed));
+    assert.ok(ev.anthropic && ev['openai-chat'], '前提：两个族的判据都命中');
+    assert.strictEqual(detectFamily(JSON.stringify(mixed)), null, '撞车必须返回 null（不猜）');
 });
 
 test('端点协议是权威信号', () => {

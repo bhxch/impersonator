@@ -1774,8 +1774,40 @@
         return parser.finish(!!(status && status.truncated));
     }
 
+    /**
+     * 族判据命中矩阵（测试钩子）：返回三族各自的证据命中情况。
+     *
+     * 用途：回归断言"三族判据互不重叠"。今天三族的判据两两不撞——任何一条新判据
+     * 撞上另一族的判据，detectFamily 就会从"判不出（null，不猜）"变成"猜一个族
+     * （猜错）"，usage 别名与段落类型全错——正是本特性要消灭的错误类。
+     */
+    function detectEvidence(text) {
+        if (!scan || typeof text !== 'string' || !text) {
+            return { 'openai-responses': false, anthropic: false, 'openai-chat': false };
+        }
+        const shape = extractShape(text);
+        return {
+            'openai-responses': hasResponsesEvidence(shape),
+            anthropic: hasAnthropicEvidence(shape),
+            'openai-chat': hasChatEvidence(shape),
+        };
+    }
+
+    /**
+     * 三族的**静态**判据集合（顶层键 + 内容块类型）：供回归断言判据键两两不重叠。
+     * 结构类判据（tools[].function vs tools[].input_schema、object/type 取值等）
+     * 由 detectEvidence 的命中矩阵覆盖。
+     */
+    function familyDiscriminators() {
+        return {
+            anthropic: { topKeys: TOP_KEYS_ANTHROPIC.slice(), blockTypes: Array.from(ANTHROPIC_BLOCK_TYPES) },
+            chat: { topKeys: TOP_KEYS_CHAT.slice(), blockTypes: [] },
+            responses: { topKeys: ['input', 'instructions'], blockTypes: [] },
+        };
+    }
+
     return {
-        FAMILIES, detectFamily, detectFamilyForSide,
+        FAMILIES, detectFamily, detectFamilyForSide, detectEvidence, familyDiscriminators,
         createIRBuilder, createRequestParser, parseRequestFamily,
         createResponseParser, parseResponseFamily,
     };
