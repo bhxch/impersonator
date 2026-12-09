@@ -1100,8 +1100,10 @@ const flattenHeaders = (obj) => {
 };
 
 // capped tee（旁路分流收集器）：src 继续走原有转发管道，tee 仅旁观收集前 maxBody 字节。
-// 收满即摘除收集监听并 resume() 持续排空（drain 不反压——SSE 长流可远超上限，tee 停读会
-// 卡死转发）；maxBody<=0 视为不截断（全量收集，内存风险自负）；src 的 end/error/aborted/
+// 收满后**继续计数、只不再收集内容**（drain 不反压——SSE 长流可远超上限，tee 停读会
+// 卡死转发）；计数与收集必须分开：截断判据是"总字节数 > 上限"，若收满即摘监听，
+// "恰好收满、之后还有数据"这种形态会漏计后面那段 → 误报未截断。
+// maxBody<=0 视为不截断（全量收集，内存风险自负）；src 的 end/error/aborted/
 // close 任一终态即以已收内容兑现，旁路绝不悬挂主链路资源。仅 capturing 时挂载
 function attachTee(src, maxBody) {
     const chunks = [];
@@ -1113,15 +1115,12 @@ function attachTee(src, maxBody) {
     const state = { truncated: false };
     const tee = new PassThrough();
     const onData = (chunk) => {
-        total += chunk.length;
-        if (maxBody > 0 && size >= maxBody) return; // 收满：仅计数（截断判定），内容丢弃
+        total += chunk.length; // 始终计数（截断判据）：收满后也要继续数，否则边界形态会误报未截断
+        if (maxBody > 0 && size >= maxBody) return; // 收满：只计数，内容丢弃
         const take = maxBody > 0 ? Math.min(maxBody - size, chunk.length) : chunk.length;
         chunks.push(take === chunk.length ? chunk : chunk.subarray(0, take));
         size += take;
-        if (maxBody > 0 && size >= maxBody) {
-            tee.removeListener('data', onData);
-            tee.resume(); // drain-only：后续数据只排空不收集
-        }
+        // 收满后不摘监听器（还要继续计数）；tee 保持 flowing 纯排空（不反压）
     };
     const settle = () => {
         if (settled) return;
@@ -1424,9 +1423,13 @@ const server = http.createServer(async (req, res) => {
                     requestBodyBytes: Buffer.byteLength(capCtx.requestBody, 'utf8'),
                     responseBodyBytes: Buffer.byteLength(capCtx.responseBody, 'utf8'),
                     upstreamRequestBodyBytes: (needsConversion && bodyData !== null) ? Buffer.byteLength(bodyData, 'utf8') : 0,
-                    // 客户端侧字节数同属元数据段（字段缺失 = 客户端字节等于上游字节）
+                    // 客户端侧的字节数与截断标记同属元数据段（字段缺失 = 客户端字节等于上游字节）：
+                    // 与另两侧的截断标记对称，归档列表据此标出"客户端侧截断"
                     ...(capCtx.clientResponseBody
-                        ? { clientResponseBodyBytes: Buffer.byteLength(capCtx.clientResponseBody, 'utf8') }
+                        ? {
+                            clientResponseBodyBytes: Buffer.byteLength(capCtx.clientResponseBody, 'utf8'),
+                            clientResponseBodyTruncated: capCtx.clientResponseBodyTruncated,
+                        }
                         : null),
                     requestHeaders: capture.maskHeaders(req.rawHeaders),
                     upstreamRequestHeaders: capture.maskHeaders(flattenHeaders(outboundHeaders)),
@@ -1437,7 +1440,6 @@ const server = http.createServer(async (req, res) => {
                 if (needsConversion && bodyData !== null) record.upstreamRequestBody = bodyData; // 仅转换时有
                 if (capCtx.clientResponseBody) { // 仅转换/改写场景有（直连未改写则整组字段不存在）
                     record.clientResponseBody = capCtx.clientResponseBody;
-                    record.clientResponseBodyTruncated = capCtx.clientResponseBodyTruncated;
                 }
                 if (extra.error) record.error = extra.error; // proxyReq error → status:0 + error
                 capture.ingest(capState, cfg, record);

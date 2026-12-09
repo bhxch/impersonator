@@ -90,11 +90,13 @@ const ENTRY_FIELDS = [
     't', 'id', 'method', 'path', 'endpoint', 'backend',
     'modelRequested', 'modelFinal', 'status', 'protocolConverted', 'stream', 'durationMs',
     'requestBodyBytes', 'responseBodyBytes', 'upstreamRequestBodyBytes', 'clientResponseBodyBytes',
-    'requestBodyTruncated', 'responseBodyTruncated',
+    'requestBodyTruncated', 'responseBodyTruncated', 'clientResponseBodyTruncated',
 ];
 
 // 快路径必须取到的字段（缺任一 → 回退整行 parse）：元数据段 + header 数组。
 // 快路径是优化不是前提：字段取不到就走全量 parse，不得静默给出缺字段的记录。
+// 注意：clientResponseBodyTruncated 刻意不在此列——它只在转换/改写记录里有（直连未改写
+// 的记录没有客户端侧），列入必取字段会让直连记录全部退化成整行 parse（快路径白做）。
 const FAST_REQUIRED = [
     't', 'id', 'method', 'path', 'endpoint', 'backend',
     'modelRequested', 'modelFinal', 'status', 'protocolConverted', 'stream', 'durationMs',

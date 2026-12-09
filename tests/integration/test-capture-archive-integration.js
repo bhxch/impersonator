@@ -1119,3 +1119,234 @@ describe('客户端侧响应字节：转换场景抓客户端字节，直连未�
         await stopCapture();
     });
 });
+
+// ---------- 抓包截断标记：上限边界（恰好到上限 vs 超过上限） ----------
+// 各侧 body 按 CAPTURE_MAX_BODY 截断并带标记。边界语义：恰好收满上限且之后没有更多
+// 数据 → 未截断（不得误报）；收满后还有数据 → 必须报截断（哪怕多的那部分只有几字节）。
+describe('抓包截断标记：恰好到上限不报截断，超上限必报截断', () => {
+    const MAX = 1024;   // CAPTURE_MAX_BODY 的配置下限（config.js: min=1024）
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'imp-trunc-'));
+    const captureDir = path.join(tmp, 'impersonator');
+    let upstream = null;
+    let child = null;
+    let baseUrl = '';
+    let port = 0;
+    let adminCookie = '';
+    let sudoCookie = '';
+
+    // mock 上游：按查询串控制响应形态
+    //   ?bytes=N   → 响应体 N 字节
+    //   ?more=M    → 首块之后再写 M 字节（独立 chunk：制造"恰好收满、之后还有数据"的边界）
+    //   ?big=1     → 回一条内容超长的合法 OpenAI 响应（转换链路的输入）
+    //   ?sse=1     → 回 OpenAI SSE chunk（流式转换链路的输入）
+    const startUpstream = () => new Promise((resolve) => {
+        const srv = http.createServer((req, res) => {
+            const chunks = [];
+            req.on('data', c => chunks.push(c));
+            req.on('end', () => {
+                const u = new URL(req.url, 'http://x');
+                const bytes = Number(u.searchParams.get('bytes') || 0);
+                const more = Number(u.searchParams.get('more') || 0);
+                const big = u.searchParams.get('big');
+                if (u.searchParams.get('sse')) {
+                    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+                    res.write(`data: ${JSON.stringify({
+                        id: 'chatcmpl-1', object: 'chat.completion.chunk', created: 1, model: 'echo',
+                        choices: [{ index: 0, delta: { role: 'assistant', content: 'z'.repeat(big ? 2000 : 10) }, finish_reason: null }],
+                    })}\n\n`);
+                    res.write('data: [DONE]\n\n');
+                    res.end();
+                    return;
+                }
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                if (big) {
+                    res.end(JSON.stringify({
+                        id: 'chatcmpl-echo', object: 'chat.completion', created: 1, model: 'echo',
+                        choices: [{ index: 0, message: { role: 'assistant', content: 'z'.repeat(2000) }, finish_reason: 'stop' }],
+                    }));
+                    return;
+                }
+                res.write('x'.repeat(bytes));
+                if (more) {
+                    // 延后写第二块 → 客户端/服务端看到的是两个独立 chunk
+                    setTimeout(() => { res.write('y'.repeat(more)); res.end(); }, 30);
+                } else {
+                    res.end();
+                }
+            });
+        });
+        srv.listen(0, '127.0.0.1', () => resolve(srv));
+    });
+
+    const readRecords = async (name) => {
+        const chunks = [];
+        await new Promise((resolve, reject) => {
+            fs.createReadStream(path.join(captureDir, name))
+                .pipe(zlib.createZstdDecompress())
+                .on('data', c => chunks.push(c))
+                .on('end', resolve)
+                .on('error', reject);
+        });
+        return Buffer.concat(chunks).toString('utf8')
+            .split('\n').filter(Boolean).map(l => JSON.parse(l));
+    };
+
+    // 分块写请求体（请求侧 tee 的边界用例）：两次 write 之间必须让前一块先落地，
+    // 否则可能被合并成一个 chunk，"恰好收满、之后还有"的边界就测不出来。
+    const postChunked = (pathname, chunks) => new Promise((resolve, reject) => {
+        const req = http.request({
+            host: '127.0.0.1', port, path: pathname, method: 'POST',
+            headers: {
+                'Content-Type': 'text/plain',
+                'Content-Length': String(chunks.reduce((n, c) => n + c.length, 0)),
+            },
+        }, (res) => { res.resume(); res.on('end', resolve); });
+        req.on('error', reject);
+        (async () => {
+            for (const c of chunks) {
+                req.write(c);
+                await new Promise(r => setTimeout(r, 60));
+            }
+            req.end();
+        })();
+    });
+
+    const post = (pathname, body) => fetch(`${baseUrl}${pathname}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+
+    const openWindow = async () => {
+        const on = await fetch(`${baseUrl}/_admin/api/capture`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: `${adminCookie}; ${sudoCookie}` },
+            body: JSON.stringify({ durationMin: 1 }),
+        });
+        assert.equal(on.status, 200, '开窗应 200');
+        // 先轮询一次 stream：建立内存惰性窗口（否则新记录不进内存缓冲，探测不到）
+        await (await fetch(`${baseUrl}/_admin/api/capture/stream?since=0`, { headers: { Cookie: adminCookie } })).json();
+    };
+    const closeWindow = () => fetch(`${baseUrl}/_admin/api/capture`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: `${adminCookie}; ${sudoCookie}` },
+        body: JSON.stringify({ enabled: false }),
+    });
+    // 等 n 条记录入队（ingest 先于 pushMem：内存里看得到 → 写队列里已有它）
+    const waitRecords = async (n) => {
+        await waitFor(async () => {
+            const s = await (await fetch(`${baseUrl}/_admin/api/capture/stream?since=0`, { headers: { Cookie: adminCookie } })).json();
+            assert.ok(s.entries.length >= n, `内存缓冲里尚无 ${n} 条记录（实得 ${s.entries.length}）`);
+        }, 5000, '抓包记录入队');
+    };
+    // 强制落盘 → 读回该文件里的全部记录
+    const flushAndRead = async () => {
+        const fr = await fetch(`${baseUrl}/_admin/api/capture/flush`, {
+            method: 'POST', headers: { Cookie: `${adminCookie}; ${sudoCookie}` },
+        });
+        assert.equal(fr.status, 200, 'flush 应 200');
+        const flushed = (await fr.json()).flushed;
+        assert.ok(flushed && flushed.name, '应有落盘文件');
+        return { name: flushed.name, recs: await readRecords(flushed.name) };
+    };
+
+    before(async () => {
+        upstream = await startUpstream();
+        fs.mkdirSync(captureDir, { recursive: true });
+        const s = await startService({
+            SUDO_PASSWORD: SUDO_PASS,
+            CAPTURE_DIR: captureDir,
+            CAPTURE_MAX_BODY: String(MAX),   // 截断上限取配置下限，便于构造边界
+            BACKENDS: JSON.stringify({ up: { target: `http://127.0.0.1:${upstream.address().port}`, protocol: 'openai' } }),
+            ENDPOINTS: JSON.stringify([
+                { path: '/plain', default_backend: 'up', protocol: 'openai' },       // 直连未改写
+                { path: '/anthropic', default_backend: 'up', protocol: 'anthropic' }, // anthropic-compat → openai
+            ]),
+        });
+        child = s.child;
+        baseUrl = s.url;
+        port = Number(new URL(baseUrl).port);
+
+        const lr = await fetch(`${baseUrl}/_admin/api/login`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: PASSWORD }),
+        });
+        assert.equal(lr.status, 200, 'login 应成功');
+        adminCookie = cookieOf(lr);
+        const sr = await fetch(`${baseUrl}/_admin/api/sudo`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: SUDO_PASS }),
+        });
+        assert.equal(sr.status, 200, 'sudo 提权应成功');
+        sudoCookie = cookieOf(sr);
+    });
+
+    after(async () => {
+        await killService(child);
+        if (upstream) await new Promise(resolve => upstream.close(resolve));
+        fs.rmSync(tmp, { recursive: true, force: true });
+    });
+
+    it('响应侧：恰好到上限不报截断；收满后还有数据必须报截断且只留上限字节', async () => {
+        await openWindow();
+        await (await post(`/plain/x?bytes=${MAX}`, { model: 'gpt-4' })).text();          // 恰好到上限
+        await (await post(`/plain/x?bytes=${MAX}&more=5`, { model: 'gpt-4' })).text(); // 收满后还有 5 字节
+        await waitRecords(2);
+        const { recs } = await flushAndRead();
+        assert.equal(recs.length, 2);
+        assert.equal(recs[0].responseBodyTruncated, false, '恰好到上限不该报截断');
+        assert.equal(Buffer.byteLength(recs[0].responseBody, 'utf8'), MAX, '恰好到上限应完整记录');
+        assert.equal(recs[1].responseBodyTruncated, true, '收满后还有数据必须报截断');
+        assert.equal(Buffer.byteLength(recs[1].responseBody, 'utf8'), MAX, '只留上限字节');
+        await closeWindow();
+    });
+
+    it('请求侧：恰好到上限不报截断；收满后还有数据必须报截断', async () => {
+        await openWindow();
+        await postChunked('/plain/y', ['a'.repeat(MAX)]);                  // 恰好到上限
+        await postChunked('/plain/y', ['a'.repeat(MAX), 'b'.repeat(5)]);   // 收满后还有 5 字节
+        await waitRecords(2);
+        const { recs } = await flushAndRead();
+        assert.equal(recs.length, 2);
+        assert.equal(recs[0].requestBodyTruncated, false, '恰好到上限不该报截断');
+        assert.equal(Buffer.byteLength(recs[0].requestBody, 'utf8'), MAX, '恰好到上限应完整记录');
+        assert.equal(recs[1].requestBodyTruncated, true, '收满后还有数据必须报截断');
+        assert.equal(Buffer.byteLength(recs[1].requestBody, 'utf8'), MAX, '只留上限字节');
+        await closeWindow();
+    });
+
+    it('客户端侧（非流式转换）：超限必须报截断且只留上限字节', async () => {
+        await openWindow();
+        const clientText = await (await post('/anthropic/v1/messages?big=1', {
+            model: 'claude-3-5-sonnet', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }],
+        })).text();
+        assert.ok(clientText.length > MAX, '客户端实收应超上限（否则测不到截断）');
+        await waitRecords(1);
+        const { name, recs } = await flushAndRead();
+        const rec = recs[0];
+        assert.equal(rec.clientResponseBodyTruncated, true, '客户端侧超限必须报截断');
+        assert.equal(Buffer.byteLength(rec.clientResponseBody, 'utf8'), MAX, '客户端侧只留上限字节');
+        assert.equal(rec.clientResponseBodyBytes, MAX, '客户端侧字节数按截断后的正文算');
+        // 上游侧各按自己的上限截，互不影响
+        assert.equal(rec.responseBodyTruncated, true, '上游侧同样超限');
+        // 归档列表条目也要标得出客户端侧截断（标记在元数据段，快路径即可取到）
+        const arch = await (await fetch(`${baseUrl}/_admin/api/capture/archive?file=${name}`,
+            { headers: { Cookie: adminCookie } })).json();
+        assert.equal(arch.entries[0].clientResponseBodyTruncated, true, '归档列表条目应带客户端侧截断标记');
+        await closeWindow();
+    });
+
+    it('客户端侧（流式转换，tee 出口）：超限必须报截断且只留上限字节', async () => {
+        await openWindow();
+        const clientText = await (await post('/anthropic/v1/messages?big=1&sse=1', {
+            model: 'claude-3-5-sonnet', max_tokens: 16, stream: true,
+            messages: [{ role: 'user', content: 'hi' }],
+        })).text();
+        assert.ok(clientText.length > MAX, '客户端实收应超上限（否则测不到截断）');
+        await waitRecords(1);
+        const { recs } = await flushAndRead();
+        const rec = recs[0];
+        assert.equal(rec.clientResponseBodyTruncated, true, '客户端侧超限必须报截断');
+        assert.equal(Buffer.byteLength(rec.clientResponseBody, 'utf8'), MAX, '客户端侧只留上限字节');
+        assert.equal(rec.clientResponseBodyBytes, MAX, '客户端侧字节数按截断后的正文算');
+        await closeWindow();
+    });
+});
