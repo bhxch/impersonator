@@ -12,18 +12,20 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 - 一台机器上不同会话可同时使用不同映射，互不干扰，无需来回切换配置
 - 模型映射与 Anthropic↔OpenAI 协议转换均在网关侧完成，客户端无感
 - 端点级 `responseModel` 选项可控制响应中的模型名透传上游真实名（默认）还是回写客户端请求名，直连与协议转换均支持
-- 内嵌管理控制台 `/_admin`：脱敏查看后端/端点配置，Playground 预览模型映射解析，可选口令保护；可选 sudo 模式解锁网页端点编辑与定时抓包，另有日志与请求流实时视图
+- 内嵌管理控制台 `/_admin`：脱敏查看后端/端点配置，Playground 预览模型映射解析，可选口令保护；可选 sudo 模式解锁网页端点编辑与定时抓包，另有日志与请求流实时视图，以及落盘抓包结果的归档浏览
 
 端点与映射的具体配置见 `impersonator.env.example`，多会话多端点的使用实践见
 [docs/multi-session-best-practices.md](docs/multi-session-best-practices.md)。
 
 ## 管理页面
 
-浏览器访问 `http://<host>:<port>/_admin`。管理页共三个入口：
+浏览器访问 `http://<host>:<port>/_admin`。管理页共五个页面入口：
 
 - **`/_admin` — 配置管理**：脱敏查看 + 网页编辑，顶栏含提权/抓包/Playground 入口（见下）
 - **`/_admin/log` — 日志实时流**：管理页运行日志的滚动视图，支持搜索与按类过滤
 - **`/_admin/capture` — 请求流**：抓包记录的只读观测页
+- **`/_admin/archive` — 归档浏览**：浏览落盘的抓包文件（选文件 → 浏览记录 → 筛选/搜索 → 看详情 → 导出单条）
+- **`/_admin/capture/body` — 大 body 独立页**：被截断或超 2MB 的 body 在独立页用虚拟滚动看（`?id=&file=&side=`，正文取数需 sudo 提权）
 
 **配置管理**（`/_admin`）：
 
@@ -31,7 +33,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 - **Playground**：选择端点、输入模型名，预览映射解析结果（命中的 pattern、目标后端、最终模型名、是否协议转换），不发真实请求，解析逻辑与代理行为一致
 - **访问保护**：`ADMIN_PASSWORD`（可选）——配置后所有管理 API 需口令登录，JWT 会话（7 天，HttpOnly Cookie，作用域 `Path=/_admin`）；不配置则页面完全开放，**仅建议纯内网使用，经反向代理对外暴露时务必配置强口令**。登录失败有限流（同源 15 分钟内连败 5 次锁 5 分钟）。`ADMIN_COOKIE_SECURE=true` 可为会话 Cookie 加 `Secure` 标志（前置 TLS 反代时）
 
-注意：`public/admin.html` 是运行期必须的页面文件，需随 `src/` 一并部署（主程序从自身所在 `src/` 的同级 `public/` 读取）；文件缺失时管理页面不可用（启动与访问时有日志提示），代理功能不受影响。端点 `path` 以 `/_admin` 开头会与管理页面冲突，属配置错误。
+注意：运行期必须随 `src/` 一并部署的有两处——`public/admin.html`（页面本体，主程序从自身所在 `src/` 的同级 `public/` 读取；缺失时管理页面不可用，启动与访问时有日志提示，代理功能不受影响）与 `src/viewer/`（浏览器与 node **共用**的纯逻辑模块：JSON 增量扫描器 / SSE 组装器 / 族解析器，管理台经 `/_admin/viewer/<name>.js` 加载；缺失时页面的族专用视图、SSE 组装与大 body 增量扫描不可用）。管理台 CSP 相应放宽一档为 `script-src 'unsafe-inline' 'self'`——`'self'` 只放行本服务自己提供的同源模块，页面仍不引用任何外部 CDN。端点 `path` 以 `/_admin` 开头会与管理页面冲突，属配置错误。
 
 ### sudo 模式（端点网页编辑与抓包）
 
@@ -82,26 +84,50 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 管理页面提供两个实时流视图：
 
 - **日志**：进程日志环形缓冲（`LOG_BUFFER_SIZE`，默认 1000 条）增量拉取，按级别（info / warn / error）与类型（模型映射 / 协议转换 / 限流 / 端点变更 / 鉴权变更 / 配置重载 / 抓包 / 审计 / 其他）筛选，页面本地保留最近 5000 条，支持自动滚底 / 暂停 / 清屏；完整日志仍以 `journalctl -u impersonator` 为准
-- **请求流**：抓包开启时的请求元数据实时流（方法 / 路径 / 端点 / 后端 / 模型名 / 状态 / 耗时，不含 headers 与 body，仅需登录无需 sudo），从打开页面开始，本地最多保留 200 条；点击条目懒加载详情（需 sudo），大体量 JSON 虚拟滚动查看、超限改走下载
+- **请求流**：抓包开启时的请求元数据实时流（方法 / 路径 / 端点 / 后端 / 模型名 / 状态 / 耗时，不含 headers 与 body，仅需登录无需 sudo），从打开页面开始，本地最多保留 200 条；点击条目懒加载详情（需 sudo），body 段按体量自动选呈现方式（小体量内联高亮、大体量虚拟滚动、极大体量给"在新页面查看"入口），每段可切 `结构化` / `JSON` / `原文` 三档视图（见下）
 
 注意：配置热重载（`systemctl reload` / 网页保存成功）也会清空该环形缓冲，网页日志从头累计（序号保持单调，不影响增量拉取）；完整历史始终以 journald 为准。
+
+### 抓包观测页（`/_admin/capture`）
+
+即上面的「请求流」页。点开一条记录，body 段按体量自动选呈现方式：小体量内联语法高亮、大体量虚拟滚动、极大体量给「在新页面查看」入口（被截断或超过 2MB 的 body 在独立页 `/_admin/capture/body?id=&file=&side=` 用虚拟滚动看，与下载并存）。
+
+每个 body 段有三档视图可切：
+
+- **结构化**：**族专用视图**——见下
+- **JSON**：JSON 形态；响应体是 SSE 时给的是**组装结果**（见下）
+- **原文**：抓到的原始字节（所见即所抓），SSE 响应体在这里是原始事件流
+
+**族专用查看器**共八种：Anthropic Messages / OpenAI Chat / OpenAI Responses 三族 × 请求体/响应体（结构化档给族专用时间线），加通用 JSON 与纯文本两种兜底（对应 `JSON` 档与 `原文` 档）——大体相同、略有差异，且有别于普通 JSON 和普通文本。族**自动识别**；识别不出时不猜，改为在页面上给族选择器手动选。
+
+**SSE 组装结果**：把事件流按协议组装成「客户端最终会收到的那个对象」（含 usage、结束原因），可与原始事件流对照看。组装器不认的事件不会被静默丢弃，页面上明示「未纳入组装」。
 
 ### 抓包
 
 抓包用于排查线上问题：定时窗口内记录经过代理的请求/响应报文。需配置 `CAPTURE_DIR` 并 sudo 提权后经管理页面开启：
 
 - **定时窗口**：默认 15 分钟（可改任意正整数分钟），到时自动停止，可续期或立即停止；开关即时生效不等 reload，服务重启后默认关闭
-- **落盘**：zstd 压缩滚动写入 `<CAPTURE_DIR>/capture-YYYYMMDD-NNN.zst`（单文件默认 100MB 滚动、跨天亦滚动），`CAPTURE_KEEP_DAYS`（默认 7 天）过期自动清理；`CAPTURE_MAX_BODY`（默认 1MB）截断单侧报文
+- **落盘**：zstd 压缩滚动写入 `<CAPTURE_DIR>/capture-YYYYMMDD-NNN.zst`（单文件默认 100MB 滚动、跨天亦滚动），`CAPTURE_KEEP_DAYS`（默认 7 天）过期自动清理；`CAPTURE_MAX_BODY`（默认 1MB）截断单侧报文。落盘文件要在归档浏览页看，且**正在写的那个文件读不出内容**（压缩帧未收尾，详见下方「归档浏览页」一节）
 - **内存上界**：落盘写队列最多暂存 64 条未落盘记录（超限丢新记录并告警一次）；单条记录的请求/响应两侧各截断至 `CAPTURE_MAX_BODY`，故最坏内存占用 ≈ 64 × 2 × `CAPTURE_MAX_BODY`（默认 1MB 时约 128MB；调到 100MB 时理论上界约 12.8GB，调大前先掂量内存预算）
 - **目录**：`CAPTURE_DIR` 建议默认 `/var/tmp/impersonator`；路径尾段恰为 `impersonator` 即视为专属目录直接使用，否则视为共享父目录、自动使用其下 `impersonator/` 子目录；目录不存在时自动创建（权限 0700）
+- **记录内容**：每条记录带 `captureFile`（落盘文件名，归档页按它定位）与三侧 body（请求体 / 上游请求体 / 响应体）。协议转换（Anthropic↔OpenAI）或模型名改写时**额外记录一份客户端实际收到的响应体** `clientResponseBody`，在归档页的记录详情里作为独立 body 段列出，可与上游原始字节上下对照，看出转换改了什么；直连未改写时不重复记录（客户端字节 == 上游字节）
 - ⚠️ **隐私警告**：抓包含完整对话报文与 header（`authorization` / `cookie` 等凭据类值已掩码，报文正文原样落盘），目录权限 700 root 属主——仅 root 可读，排查完及时停止窗口并清理文件
+
+### 归档浏览页（`/_admin/archive`）
+
+浏览已落盘的抓包文件：选文件 → 浏览其中的记录（虚拟滚动列表）→ 筛选（状态码 / 时间范围 / 只看截断）→ **正文关键词搜索** → 看单条详情 → **导出单条记录**（按盘上原文，不重新序列化）。
+
+门禁：文件列表与记录元数据只需登录；**记录详情 / 搜索 / 正文取数 / 强制落盘需 sudo 提权**（与开启抓包同一把钥匙）。
+
+⚠️ **落盘文件要"收尾"才可读**：抓包文件是"一条 zstd 流"，压缩器**不 flush**，只有窗口停止或文件滚动时才把整帧落盘 → **抓包进行中，当前那个文件在盘上是 0 字节、读不出内容**。所以列表里正在写的文件会标"写入中"（打开时提示"该文件仍在写入"），并给一个**「落盘」按钮**（`POST /_admin/api/capture/flush`，需 sudo 提权）——点一下强制收尾，之后就能读了；收尾后抓包继续写**新文件**（旧文件不追加）。
 
 端点与映射的具体配置见 `impersonator.env.example`，多会话多端点的使用实践见
 [docs/multi-session-best-practices.md](docs/multi-session-best-practices.md)。
 
 ## 部署信息
 
-- 运行时：Bun
+- 运行时：Bun（`deploy/impersonator.service` 的 `ExecStart=/usr/local/bin/bun ...`）
+- Node 版本：生产跑 Bun；若要用 Node 跑测试需 **Node ≥ 22.15**（归档检索用到 `zlib.createZstdDecompress()`，该 API 在 Node 22.15 才有；`package.json` 里的 `engines.node >= 18` 是既有的历史声明，本次未改）
 - 管理：systemd (`systemctl restart/stop/status/reload impersonator`;`reload` 热重载配置,不中断在途请求)
 - 日志:`journalctl -u impersonator`(重载审计日志——端点增删、鉴权变更——也在这里审查)
 
@@ -142,7 +168,9 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 | `src/endpoints-store.js` | 端点配置写侧（凭据合并 / 重复校验 / 0600 原子写 / 保存串行链） |
 | `src/logbuf.js` | 日志环形缓冲（管理页面日志视图数据源） |
 | `src/capture.js` | 抓包模块（目录探测 / 窗口状态机 / zstd 落盘流水线 / 过期清理） |
-| `public/admin.html` | 管理控制台页面（配置查看 / 端点编辑 / 日志 / 请求流；运行期必须，随 `src/` 部署于 `public/`） |
+| `src/capture-archive.js` | 抓包归档读取模块（文件枚举 / 异步分片扫描建索引 / 记录取数 / 正文搜索） |
+| `src/viewer/` | 浏览器与 node 共用的纯逻辑模块（JSON 增量扫描器 / SSE 组装器 / 族解析器）；**须随 `src/` 一并部署**，管理台经 `/_admin/viewer/<name>.js` 加载 |
+| `public/admin.html` | 管理控制台页面（配置查看 / 端点编辑 / 日志 / 请求流 / 归档浏览 / 大 body 独立页；运行期必须，随 `src/` 部署于 `public/`） |
 | `tools/mock-backend.js` | 可预置响应的 mock 上游服务（测试 / 排障用） |
 | `deploy/impersonator.service` | systemd 服务单元文件 |
 | `impersonator.env.example` | 配置示例（含注释说明） |
@@ -154,9 +182,15 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 | `tests/unit/test-endpoints-store.js` | 端点写侧单元测试 |
 | `tests/unit/test-logbuf.js` | 日志环形缓冲单元测试 |
 | `tests/unit/test-capture.js` | 抓包模块单元测试 |
+| `tests/unit/test-capture-archive.js` | 抓包归档模块单元测试 |
+| `tests/unit/test-json-scan.js` | 增量 JSON 扫描器单元测试 |
+| `tests/unit/test-viewer-families.js` | 族描述表 / 族识别 / 族解析器单元测试 |
+| `tests/unit/test-viewer-sse.js` | SSE 事件解析与组装单元测试 |
 | `tests/integration/test-peak-integration.js` | 高峰闸门与赦免路由集成测试（spawn 真实服务） |
 | `tests/integration/test-admin-integration.js` | 管理页面集成测试（spawn 真实服务） |
 | `tests/integration/test-reload-integration.js` | 配置热重载集成测试（spawn 真实服务 + SIGHUP） |
+| `tests/integration/test-capture-archive-integration.js` | 抓包归档 API 集成测试（spawn 真实服务） |
+| `tests/integration/test-viewer-modules-integration.js` | 浏览器共享模块静态路由与 CSP 集成测试（spawn 真实服务） |
 | `tests/e2e/` | Playwright 端到端测试（自带 package.json，详见其 README） |
 | `docs/` | 设计文档与历史计划 |
 

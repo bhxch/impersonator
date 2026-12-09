@@ -12,17 +12,19 @@ Unlike switcher tools such as cc-switch or magpie — where only one endpoint co
 - Different sessions on the same machine can run different mappings at the same time — no interference, no toggling configs back and forth
 - Model mapping and Anthropic↔OpenAI protocol conversion all happen at the gateway, transparent to clients
 - The per-endpoint `responseModel` option controls whether the model name in responses passes through the upstream name (default) or is rewritten to the name the client requested; supported for both direct passthrough and protocol conversion
-- Built-in admin console at `/_admin`: inspect backend/endpoint configs with tokens masked, preview model mapping resolution in a Playground, optional password protection; an optional sudo mode unlocks web-based endpoint editing and timed traffic capture, plus live log and request-stream views
+- Built-in admin console at `/_admin`: inspect backend/endpoint configs with tokens masked, preview model mapping resolution in a Playground, optional password protection; an optional sudo mode unlocks web-based endpoint editing and timed traffic capture, plus live log and request-stream views and an archive browser for the capture files already written to disk
 
 For concrete endpoint and mapping configuration, see `impersonator.env.example`. For a multi-session, multi-endpoint walkthrough, see [docs/multi-session-best-practices.en.md](docs/multi-session-best-practices.en.md).
 
 ## Admin Page
 
-Open `http://<host>:<port>/_admin` in a browser. The console has three entries:
+Open `http://<host>:<port>/_admin` in a browser. The console has five page entries:
 
 - **`/_admin` — configuration management**: masked inspection plus web editing, with escalation / capture / Playground in the top bar (see below)
 - **`/_admin/log` — live log stream**: a scrolling view of admin runtime logs with search and per-category filters
 - **`/_admin/capture` — request stream**: a read-only observation page for capture records
+- **`/_admin/archive` — archive browser**: browse the capture files already written to disk (pick a file → browse its records → filter / search → inspect one record → export it)
+- **`/_admin/capture/body` — large-body page**: truncated or over-2MB bodies are read with virtual scrolling on their own page (`?id=&file=&side=`; fetching the body requires sudo escalation)
 
 **Configuration management** (`/_admin`):
 
@@ -30,7 +32,7 @@ Open `http://<host>:<port>/_admin` in a browser. The console has three entries:
 - **Playground**: pick an endpoint, type a model name, and preview the mapping resolution (matched pattern, target backend, final model name, protocol conversion) without sending real requests — resolution mirrors proxy behavior
 - **Access protection**: `ADMIN_PASSWORD` (optional) — when set, all admin APIs require password login (JWT session, 7 days, HttpOnly cookie scoped to `Path=/_admin`); when unset the page is fully open — **intranet use only; always set a strong password when exposing the service through a reverse proxy**. Login failures are rate-limited (5 consecutive failures in 15 minutes → 5-minute lockout per source). `ADMIN_COOKIE_SECURE=true` adds the `Secure` flag to the session cookie (for TLS-terminating reverse proxies)
 
-Note: `public/admin.html` is a runtime-required page file and must be deployed alongside `src/` (the main program reads it from `public/`, a sibling of its own `src/` directory); if missing, the admin page becomes unavailable (logged at startup and on access) while proxying is unaffected. Endpoint `path` values starting with `/_admin` conflict with the admin page — such configuration is an error.
+Note: two things must be deployed alongside `src/`. First, `public/admin.html` (the page itself; the main program reads it from `public/`, a sibling of its own `src/` directory — if missing, the admin page becomes unavailable, logged at startup and on access, while proxying is unaffected). Second, `src/viewer/` — the pure-logic modules **shared by browser and node** (incremental JSON scanner / SSE assembler / family parsers), which the admin page loads via `/_admin/viewer/<name>.js`; without them the family-specific views, SSE assembly and large-body incremental scanning are unavailable. The admin console's CSP is correspondingly relaxed by one notch to `script-src 'unsafe-inline' 'self'` — `'self'` only permits the same-origin modules this service itself serves, and the page still references no external CDN. Endpoint `path` values starting with `/_admin` conflict with the admin page — such configuration is an error.
 
 ### Sudo mode (web endpoint editing & capture)
 
@@ -67,25 +69,49 @@ Note: `BACKEND_PEAKS` is a reserved key, injected only by the service when loadi
 The admin console provides two live stream views:
 
 - **Logs**: incremental fetch from the in-process log ring buffer (`LOG_BUFFER_SIZE`, 1000 entries by default), filterable by level (info / warn / error) and type (model mapping / protocol conversion / rate limit / endpoint changes / auth changes / config reload / capture / audit / other); the page keeps the most recent 5000 entries locally, with auto-scroll / pause / clear. The full log of record remains `journalctl -u impersonator`
-- **Request stream**: a live stream of request metadata while capture is on (method / path / endpoint / backend / model names / status / duration — no headers or bodies; login suffices, no sudo), starting from when the page is opened, keeping at most 200 entries locally; click an entry to lazily load its detail (sudo required), with virtual scrolling for large JSON and a download path beyond limits
+- **Request stream**: a live stream of request metadata while capture is on (method / path / endpoint / backend / model names / status / duration — no headers or bodies; login suffices, no sudo), starting from when the page is opened, keeping at most 200 entries locally; click an entry to lazily load its detail (sudo required) — body sections pick their rendering by size (small bodies inline with syntax highlighting, large ones with virtual scrolling, oversized ones get a "view on its own page" entry), and each section can be switched between three views (see below)
 
 Note: a successful config reload (`systemctl reload` / an admin-page save) also clears the ring buffer, so the web log view starts over (sequence numbers stay monotonic, so incremental polling is unaffected); the full history of record remains journald.
+
+### Capture observation page (`/_admin/capture`)
+
+This is the "request stream" page described above. Opening a record renders each body section by size: small bodies inline with syntax highlighting, large ones with virtual scrolling, and oversized ones get a "view on its own page" entry — truncated or over-2MB bodies are read with virtual scrolling on the standalone page `/_admin/capture/body?id=&file=&side=`, alongside a download path.
+
+Each body section has three switchable views:
+
+- **Structured**: a **family-specific view** — see below
+- **JSON**: the JSON shape; for an SSE response body this is the **assembled result** (see below)
+- **Raw**: the captured bytes as-is (what you see is what was captured); for an SSE response body this is the original event stream
+
+There are **eight family-specific viewers**: Anthropic Messages / OpenAI Chat / OpenAI Responses × request body / response body (the structured tab renders a family-specific timeline), plus generic JSON and plain text as the two fallbacks (the `JSON` and `Raw` tabs) — broadly alike with small differences, and distinct from ordinary JSON and ordinary text. The family is **detected automatically**; when it cannot be determined nothing is guessed, and the page instead offers a family selector for manual choice.
+
+**SSE assembly result**: the event stream is assembled per protocol into "the object the client eventually receives" (including usage and the stop reason), so it can be compared against the original event stream. Events the assembler does not recognize are never silently dropped — the page states that they were "not included in the assembly".
 
 ### Capture
 
 Capture is for live troubleshooting: within a timed window it records request/response traffic passing through the proxy. It requires `CAPTURE_DIR` and is toggled from the admin console after sudo escalation:
 
 - **Timed window**: 15 minutes by default (any positive integer of minutes allowed); it stops automatically on expiry and can be renewed or stopped immediately; the toggle takes effect immediately without reload, and the service starts with capture off after a restart
-- **On disk**: records are zstd-compressed into rolling files `<CAPTURE_DIR>/capture-YYYYMMDD-NNN.zst` (per-file rotation at 100MB by default, plus day rollover); `CAPTURE_KEEP_DAYS` (7 by default) prunes expired files; `CAPTURE_MAX_BODY` (1MB by default) truncates each side of a record
+- **On disk**: records are zstd-compressed into rolling files `<CAPTURE_DIR>/capture-YYYYMMDD-NNN.zst` (per-file rotation at 100MB by default, plus day rollover); `CAPTURE_KEEP_DAYS` (7 by default) prunes expired files; `CAPTURE_MAX_BODY` (1MB by default) truncates each side of a record. On-disk files are read from the archive browser, and **the file currently being written cannot be read** (its compressed frame is not finalized — see the "Archive browser" section below)
 - **Memory bound**: the disk write queue holds at most 64 pending records (once full, new records are dropped with a one-time warning); each record's request and response sides are each truncated to `CAPTURE_MAX_BODY`, so worst-case memory ≈ 64 × 2 × `CAPTURE_MAX_BODY` (~128MB with the 1MB default; ~12.8GB if raised to 100MB — budget memory before raising it)
 - **Directory**: `CAPTURE_DIR` should default to `/var/tmp/impersonator`; if the path's last segment is exactly `impersonator` it is used as the dedicated directory, otherwise it is treated as a shared parent and an `impersonator/` subdirectory inside it is used; missing directories are created automatically (mode 0700)
+- **Record contents**: every record carries `captureFile` (the on-disk file name, used by the archive browser to locate it) and three body sides (request body / upstream request body / response body). When protocol conversion (Anthropic↔OpenAI) or model-name rewriting applies, **one extra copy of the response body the client actually received** is recorded as `clientResponseBody`; the archive browser lists it as its own body section in a record's detail, so it can be read against the raw upstream bytes to see what the conversion changed. On a direct connection with no rewriting it is not recorded twice (client bytes == upstream bytes)
 - ⚠️ **Privacy warning**: captures contain full conversation payloads and headers (credential-type values such as `authorization` / `cookie` are masked; message bodies land on disk verbatim) in a directory with mode 700 owned by root — readable by root only; stop the window and clean up the files when done investigating
+
+### Archive browser (`/_admin/archive`)
+
+Browse the capture files already written to disk: pick a file → browse its records (virtual scrolling list) → filter (status code / time range / truncated only) → **search the body text by keyword** → inspect a single record → **export a single record** (verbatim from disk, not re-serialized).
+
+Gating: the file list and record metadata need only a login session; **record details / search / body retrieval / force-flush need sudo escalation** (the same key as starting a capture).
+
+⚠️ **On-disk files must be "finalized" before they can be read**: a capture file is "one zstd stream" and the compressor **never flushes** — the whole frame only lands on disk when the window stops or the file rolls over → **while capture is running, the current file is 0 bytes on disk and its contents cannot be read**. The file currently being written is therefore marked "writing" in the list (opening it says "this file is still being written"), and gets a **"Flush" button** (`POST /_admin/api/capture/flush`, sudo escalation required) — one click finalizes it, after which it can be read; capture then continues into a **new file** (the old one is not appended to).
 
 For concrete endpoint and mapping configuration, see `impersonator.env.example`. For a multi-session, multi-endpoint walkthrough, see [docs/multi-session-best-practices.en.md](docs/multi-session-best-practices.en.md).
 
 ## Deployment
 
-- Runtime: Bun
+- Runtime: Bun (`deploy/impersonator.service` uses `ExecStart=/usr/local/bin/bun ...`)
+- Node version: production runs Bun; to run the tests under Node you need **Node ≥ 22.15** (archive retrieval uses `zlib.createZstdDecompress()`, an API that only exists from Node 22.15; the `engines.node >= 18` in `package.json` is a pre-existing declaration and was not changed here)
 - Management: systemd (`systemctl restart/stop/status/reload impersonator`; `reload` hot-reloads config without dropping in-flight requests)
 - Logs: `journalctl -u impersonator` (the reload audit log — endpoint add/remove, auth changes — lands here too)
 
@@ -126,7 +152,9 @@ Note: with `User=` set in the unit, the service user needs read access to **ever
 | `src/endpoints-store.js` | Endpoint config write side (credential merge / duplicate validation / atomic 0600 write / serialized save chain) |
 | `src/logbuf.js` | Log ring buffer (data source for the admin log view) |
 | `src/capture.js` | Capture module (directory probing / window state machine / zstd write pipeline / expiry pruning) |
-| `public/admin.html` | Admin console page (config inspection / endpoint editing / logs / request stream; runtime-required, deployed to `public/` alongside `src/`) |
+| `src/capture-archive.js` | Capture archive reading module (file enumeration / async chunked scanning into an index / record retrieval / body search) |
+| `src/viewer/` | Pure-logic modules shared by browser and node (incremental JSON scanner / SSE assembler / family parsers); **must be deployed alongside `src/`** — the admin page loads them via `/_admin/viewer/<name>.js` |
+| `public/admin.html` | Admin console page (config inspection / endpoint editing / logs / request stream / archive browser / large-body page; runtime-required, deployed to `public/` alongside `src/`) |
 | `tools/mock-backend.js` | Mock upstream server with programmable responses (for tests / troubleshooting) |
 | `deploy/impersonator.service` | systemd service unit file |
 | `impersonator.env.example` | Configuration example (annotated) |
@@ -138,9 +166,15 @@ Note: with `User=` set in the unit, the service user needs read access to **ever
 | `tests/unit/test-endpoints-store.js` | Endpoint write-side unit tests |
 | `tests/unit/test-logbuf.js` | Log ring buffer unit tests |
 | `tests/unit/test-capture.js` | Capture module unit tests |
+| `tests/unit/test-capture-archive.js` | Capture archive module unit tests |
+| `tests/unit/test-json-scan.js` | Incremental JSON scanner unit tests |
+| `tests/unit/test-viewer-families.js` | Family table / family detection / family parsers unit tests |
+| `tests/unit/test-viewer-sse.js` | SSE event parsing and assembly unit tests |
 | `tests/integration/test-peak-integration.js` | Peak gate & exemption route integration tests (spawns the real service) |
 | `tests/integration/test-admin-integration.js` | Admin page integration tests (spawns the real service) |
 | `tests/integration/test-reload-integration.js` | Config hot-reload integration tests (spawns the real service + SIGHUP) |
+| `tests/integration/test-capture-archive-integration.js` | Capture archive API integration tests (spawns the real service) |
+| `tests/integration/test-viewer-modules-integration.js` | Browser shared-module static route and CSP integration tests (spawns the real service) |
 | `tests/e2e/` | Playwright end-to-end tests (own package.json, see its README) |
 | `docs/` | Design documents and historical plans |
 
