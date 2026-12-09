@@ -22,6 +22,11 @@ const endpointsFile = path.join(tmp, 'endpoints.json');
 fs.writeFileSync(endpointsFile, JSON.stringify([
     { path: '/mock/v1', protocol: 'openai', default_backend: 'mock',
       mappings: [{ pattern: '^claude-', target_backend: 'mock', target_model: 'mock-model' }] },
+    // anthropic-compat 端点(protocol:'anthropic' 经 PROTOCOL_ALIASES 归一为 anthropic-compat)
+    // + openai 后端 = 协议转换部署:客户端发 Anthropic 形态、上游收 OpenAI 形态。
+    // 客户端侧响应字节(转换后的形态)只有这种部署下才存在。
+    { path: '/mock/anthropic', protocol: 'anthropic', default_backend: 'mock',
+      mappings: [{ pattern: '^claude-', target_backend: 'mock', target_model: 'mock-model' }] },
     { path: '/mock/peak', protocol: 'openai', default_backend: 'mock',
       peak: { tz: 'UTC', windows: [{ start: '00:00', end: '12:00' }, { start: '12:00', end: '00:00' }] } },
 ], null, 2));

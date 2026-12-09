@@ -233,7 +233,7 @@ test('Playground 模态:打开现拉端点、解析映射生效', async ({ page 
     await loginAndSudo(page, creds);
     await page.locator('#btn-playground').click();
     await expect(page.locator('#playground-modal')).toBeVisible();
-    await expect(page.locator('#pg-endpoint option')).toHaveCount(3);   // /mock/v1 + /mock/peak（初始 fixture）+ /mock/e2e（serial 前段 UI 新增）
+    await expect(page.locator('#pg-endpoint option')).toHaveCount(4);   // /mock/v1 + /mock/anthropic + /mock/peak（初始 fixture）+ /mock/e2e（serial 前段 UI 新增）
     await page.locator('#pg-model').fill('claude-x');
     await page.locator('#pg-resolve').click();
     // 期望 renamed-model 而非初始 fixture 的 mock-model：serial 前段「批量文本换名」已把
