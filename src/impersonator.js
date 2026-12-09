@@ -380,7 +380,7 @@ const isCaptureFileName = (name) =>
     typeof name === 'string' && /^capture-\d{8}-\d{3,}\.zst$/.test(name);
 
 // body 的四侧：侧别 → 记录里的正文字段名 + 该侧的截断标记字段名
-// （clientResponseBody 尚未落地（T15）：字段缺失时该侧自然取不到正文）
+// （clientResponseBody 仅转换/改写场景有：直连未改写时字段缺失，该侧自然取不到正文）
 const BODY_SIDE_FIELDS = {
     request: { body: 'requestBody', truncated: 'requestBodyTruncated' },
     upstreamRequest: { body: 'upstreamRequestBody', truncated: 'upstreamRequestBodyTruncated' },
@@ -1170,9 +1170,12 @@ const server = http.createServer(async (req, res) => {
         proxyRes: null,
         reqTee: null,
         resP: null, // 响应侧 tee 回填 promise（缓冲出口同步回填，保持 null）
+        clientP: null, // 客户端侧 tee 回填 promise（缓冲出口同步回填，保持 null）
         resBuffering: false, // 缓冲出口收集进行中（客户端中途断连时兜底组装据此标 truncated）
         requestBody: '', requestBodyTruncated: false,
         responseBody: '', responseBodyTruncated: false,
+        // 客户端侧响应体（仅转换/改写场景有）：直连未改写时客户端字节 == 上游字节，不重复抓
+        clientResponseBody: '', clientResponseBodyTruncated: false,
     } : null;
 
     // [A] 构建出口 Header 并保留原始大小写与顺序
@@ -1392,6 +1395,9 @@ const server = http.createServer(async (req, res) => {
                     capCtx.requestBodyTruncated = capCtx.reqTee.state.truncated;
                 }
                 if (capCtx.resP) await capCtx.resP; // 响应侧 tee 回填完成（缓冲出口为同步回填，无 resP）
+                // 客户端侧 tee 结算晚于上游侧（转换流在代理流之后才结束）→ 必须等它回填，
+                // 否则组装出的记录会缺客户端侧字节（字段不存在 ≠ 直连未改写）
+                if (capCtx.clientP) await capCtx.clientP; // 客户端侧 tee 回填完成（缓冲出口同步回填，无 clientP）
                 // 兜底组装先于缓冲出口 'end'（客户端中途断连）时收集未完成，空体+truncated=false
                 // 自相矛盾——统一标 truncated 表达"记录侧不完整"（tee 出口由 settle 的
                 // total>maxBody 语义覆盖，不受此影响）
@@ -1410,15 +1416,29 @@ const server = http.createServer(async (req, res) => {
                     protocolConverted: needsConversion,
                     stream: capCtx.stream,
                     durationMs: Date.now() - capCtx.t0,
+                    // 元数据段：截断标记 + 各侧字节数（排在 header 数组之前）。
+                    // 归档扫描器的快路径切在 body 字段组起点——字节数落在元数据段才取得到，
+                    // 否则只能退化成整行 parse（含上兆 body）
+                    requestBodyTruncated: capCtx.requestBodyTruncated,
+                    responseBodyTruncated: capCtx.responseBodyTruncated,
+                    requestBodyBytes: Buffer.byteLength(capCtx.requestBody, 'utf8'),
+                    responseBodyBytes: Buffer.byteLength(capCtx.responseBody, 'utf8'),
+                    upstreamRequestBodyBytes: (needsConversion && bodyData !== null) ? Buffer.byteLength(bodyData, 'utf8') : 0,
+                    // 客户端侧字节数同属元数据段（字段缺失 = 客户端字节等于上游字节）
+                    ...(capCtx.clientResponseBody
+                        ? { clientResponseBodyBytes: Buffer.byteLength(capCtx.clientResponseBody, 'utf8') }
+                        : null),
                     requestHeaders: capture.maskHeaders(req.rawHeaders),
                     upstreamRequestHeaders: capture.maskHeaders(flattenHeaders(outboundHeaders)),
                     responseHeaders: capCtx.proxyRes ? capture.maskHeaders(capCtx.proxyRes.rawHeaders) : [],
-                    requestBodyTruncated: capCtx.requestBodyTruncated,
-                    responseBodyTruncated: capCtx.responseBodyTruncated,
                     requestBody: capCtx.requestBody,
                     responseBody: capCtx.responseBody,
                 };
                 if (needsConversion && bodyData !== null) record.upstreamRequestBody = bodyData; // 仅转换时有
+                if (capCtx.clientResponseBody) { // 仅转换/改写场景有（直连未改写则整组字段不存在）
+                    record.clientResponseBody = capCtx.clientResponseBody;
+                    record.clientResponseBodyTruncated = capCtx.clientResponseBodyTruncated;
+                }
                 if (extra.error) record.error = extra.error; // proxyReq error → status:0 + error
                 capture.ingest(capState, cfg, record);
                 capture.pushMem(capState, record);
@@ -1506,6 +1526,25 @@ const server = http.createServer(async (req, res) => {
                 : buf).toString('utf8');
             finalizeCapture();
         } : null;
+        // 客户端侧响应体采集（仅转换/改写场景）：直连未改写时客户端字节 == 上游字节，
+        // 不重复抓（否则响应侧体积白白翻倍）。截断上限与另两侧同口径（CAPTURE_MAX_BODY）。
+        // truncated 缺省 → 按 buf 长度与上限现算（缓冲出口：全量在手，切片即可）；
+        // 流式出口传 tee.state.truncated —— tee 已按上限截断，buf 长度不再反映原始长度。
+        const captureClientBody = (capCtx && (needsConversion || rewriteModel)) ? (buf, truncated) => {
+            const max = cfg.capture.maxBody;
+            const cut = truncated === undefined ? (max > 0 && buf.length > max) : !!truncated;
+            capCtx.clientResponseBodyTruncated = cut;
+            capCtx.clientResponseBody = (cut && max > 0 ? buf.subarray(0, max) : buf).toString('utf8');
+        } : null;
+        // 客户端侧流式采集：在转换/改写流的输出上再挂一道 capped tee（与上游侧同款双出口：
+        // 主链路 src.pipe(res) 不变，attachTee 内部再挂一路旁路收集）。回填经 clientP 暴露给
+        // finalizeCapture：上游侧先结算不代表客户端侧已收齐，必须等它回填再组装记录。
+        const wireClientTee = captureClientBody ? (src) => {
+            const tee = attachTee(src, cfg.capture.maxBody);
+            capCtx.clientP = tee.done.then((buf) => {
+                captureClientBody(buf, tee.state.truncated);
+            });
+        } : null;
 
         if (!needsConversion) {
             if (rewriteModel) {
@@ -1514,7 +1553,9 @@ const server = http.createServer(async (req, res) => {
                 if (contentType.includes('text/event-stream')) {
                     delete responseHeaders['content-length'];
                     res.writeHead(proxyRes.statusCode, responseHeaders);
-                    proxyRes.pipe(converter.createModelRewriteStream(requestedModel)).pipe(res);
+                    const rewriteStream = converter.createModelRewriteStream(requestedModel);
+                    if (wireClientTee) wireClientTee(rewriteStream); // 客户端侧字节 = 改写后的 SSE 流
+                    proxyRes.pipe(rewriteStream).pipe(res);
                     if (wireResTee) wireResTee(true);
                     return;
                 }
@@ -1537,6 +1578,7 @@ const server = http.createServer(async (req, res) => {
                         delete responseHeaders['transfer-encoding'];
                         responseHeaders['content-length'] = out.length;
                         res.writeHead(proxyRes.statusCode, responseHeaders);
+                        if (captureClientBody) captureClientBody(out); // 客户端侧字节 = 改写后的产物
                         res.end(out);
                         if (captureBufferedBody) captureBufferedBody(rawBody); // 抓原始上游响应体，非改写产物
                     });
@@ -1565,6 +1607,7 @@ const server = http.createServer(async (req, res) => {
                 rewriteModel ? requestedModel : null,
                 anthropicInputTokens
             );
+            if (wireClientTee) wireClientTee(transformer); // 客户端侧字节 = 转换后的 SSE 流
             proxyRes.pipe(transformer).pipe(res);
             if (wireResTee) wireResTee(true);
         } else {
@@ -1590,9 +1633,11 @@ const server = http.createServer(async (req, res) => {
                     delete responseHeaders['content-length'];
                     responseHeaders['content-type'] = 'application/json';
                     res.writeHead(proxyRes.statusCode, responseHeaders);
+                    if (captureClientBody) captureClientBody(Buffer.from(responseStr)); // 客户端侧字节 = 转换产物
                     res.end(responseStr);
                 } catch {
                     res.writeHead(proxyRes.statusCode, responseHeaders);
+                    if (captureClientBody) captureClientBody(Buffer.from(rawBody)); // 转换失败：客户端收到上游原文
                     res.end(rawBody);
                 }
                 if (captureBufferedBody) captureBufferedBody(rawBuf); // 抓原始上游响应体，非转换产物

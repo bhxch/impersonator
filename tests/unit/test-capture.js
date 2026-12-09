@@ -361,6 +361,34 @@ describe('写盘链', () => {
         } finally { capture.disable(s); }
     });
 
+    it('ingest 回填字节数不改键位（元数据段在 body 之前 → 归档前缀快路径可取）', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cap-order-'));
+        const s = capture.createState();
+        capture.enable(s, 10);
+        s.dirResolved = dir;
+        try {
+            // 生产形态：字节数在记录字面量里已位于 body 之前（impersonator.js 的记录字面量）
+            capture.ingest(s, { capture: { dir, maxFileSize: 0, keepDays: 7 } }, {
+                v: 1, t: 'T1', id: 1, method: 'POST', path: '/x',
+                requestBodyBytes: 0, responseBodyBytes: 0, upstreamRequestBodyBytes: 0,
+                requestHeaders: [], upstreamRequestHeaders: [], responseHeaders: [],
+                requestBody: 'ab', responseBody: 'cde',
+            });
+            await capture.closeCurrent(s);                       // 排空写队列再读盘
+            const files = fs.readdirSync(dir).filter(n => n.endsWith('.zst'));
+            assert.equal(files.length, 1);
+            const line = (await readZst(path.join(dir, files[0]))).split('\n').filter(Boolean)[0];
+            // 键位以字面量首次插入为准：ingest 回填同值不挪位置 → 字节数仍在 body 之前
+            assert.ok(line.indexOf('"requestBodyBytes"') < line.indexOf('"requestBody":'),
+                '字节数必须落在 body 字段组之前（归档快路径的切点在 body 起点）');
+            assert.ok(line.indexOf('"requestBodyBytes"') < line.indexOf('"requestHeaders"'),
+                '字节数必须落在 header 数组之前（元数据段）');
+            const rec = JSON.parse(line);
+            assert.equal(rec.requestBodyBytes, 2);                // 回填的是实际字节数
+            assert.equal(rec.responseBodyBytes, 3);
+        } finally { capture.disable(s); }
+    });
+
     it('ingest: captureFile 与所在文件一致(同文件多条相同, 滚动后变更)', async () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cap-file-'));
         const s = capture.createState();

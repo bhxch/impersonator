@@ -37,6 +37,8 @@ const GARBAGE_NAME = 'capture-20261206-005.zst';
 const SENTINEL = 'SENTINEL-DO-NOT-LEAK';
 
 // 记录形态与生产方一致(impersonator.js 的记录字面量 + capture.js 回填)
+// 字段序 = 生产形态:元数据段(截断标记 + 各侧字节数) → header 数组 → body → captureFile
+// （字节数在元数据段是归档扫描器前缀快路径成立的前提——切点取 body 字段组起点）
 const REC = (i, over = {}) => Object.assign({
     v: 1,
     t: `2026-12-06T00:00:0${i}.000Z`,
@@ -51,17 +53,17 @@ const REC = (i, over = {}) => Object.assign({
     protocolConverted: false,
     stream: false,
     durationMs: 12,
-    requestHeaders: ['content-type', 'application/json'],
-    upstreamRequestHeaders: ['content-type', 'application/json'],
-    responseHeaders: ['content-type', 'application/json'],
     requestBodyTruncated: false,
     responseBodyTruncated: false,
-    requestBody: `{"model":"gpt-4","messages":[],"n":${i}}`,
-    responseBody: `resp-body-${['alpha', 'beta', 'gamma'][i - 1]}`,
-    captureFile: FIXTURE_NAME,
     requestBodyBytes: 30,
     responseBodyBytes: 14,
     upstreamRequestBodyBytes: 0,
+    requestHeaders: ['content-type', 'application/json'],
+    upstreamRequestHeaders: ['content-type', 'application/json'],
+    responseHeaders: ['content-type', 'application/json'],
+    requestBody: `{"model":"gpt-4","messages":[],"n":${i}}`,
+    responseBody: `resp-body-${['alpha', 'beta', 'gamma'][i - 1]}`,
+    captureFile: FIXTURE_NAME,
 }, over);
 
 // 写一个已收尾的抓包文件（zstd 单帧，行分隔 JSON）
@@ -942,5 +944,178 @@ describe('归档 API：抓包目录不可读（EACCES）', () => {
         const body = JSON.parse(text);
         assert.match(body.error, /抓包目录读取失败/, `应是中文原因（实得 ${body.error}）`);
         assert.equal(body.detail, 'EACCES', 'detail 只应是 errno 码');
+    });
+});
+
+// ---------- 客户端侧响应字节（写路径 tee） ----------
+// 转换部署(anthropic-compat → openai)下客户端收到的是 Anthropic 形态，
+// 而抓包记的是上游原始字节(OpenAI 形态)→ 客户端真正收到的对象必须在抓包里。
+describe('客户端侧响应字节：转换场景抓客户端字节，直连未改写不抓', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'imp-client-'));
+    const captureDir = path.join(tmp, 'impersonator'); // 尾段恰为 impersonator → 专属目录
+    let upstream = null;
+    let child = null;
+    let baseUrl = '';
+    let adminCookie = '';
+    let sudoCookie = '';
+
+    // mock 上游：非流式回最小合法 OpenAI chat completion，流式回 OpenAI SSE chunk
+    // （转换链路的输入形态；客户端侧字节 = 转换后的 Anthropic 形态）
+    const startUpstream = () => new Promise((resolve) => {
+        const srv = http.createServer((req, res) => {
+            const chunks = [];
+            req.on('data', c => chunks.push(c));
+            req.on('end', () => {
+                const body = Buffer.concat(chunks).toString('utf8');
+                if (body.includes('"stream":true')) {
+                    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+                    res.end([
+                        'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"echo","choices":[{"index":0,"delta":{"role":"assistant","content":"echo"},"finish_reason":null}]}',
+                        '',
+                        'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"echo","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}',
+                        '',
+                        'data: [DONE]',
+                        '',
+                        '',
+                    ].join('\n'));
+                    return;
+                }
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({
+                    id: 'chatcmpl-echo', object: 'chat.completion', created: 1, model: 'echo',
+                    choices: [{ index: 0, message: { role: 'assistant', content: 'echo' }, finish_reason: 'stop' }],
+                }));
+            });
+        });
+        srv.listen(0, '127.0.0.1', () => resolve(srv));
+    });
+
+    // 读一个已收尾抓包文件里的全部记录（zstd 单帧 → JSON 行）
+    const readRecords = async (name) => {
+        const chunks = [];
+        await new Promise((resolve, reject) => {
+            fs.createReadStream(path.join(captureDir, name))
+                .pipe(zlib.createZstdDecompress())
+                .on('data', c => chunks.push(c))
+                .on('end', resolve)
+                .on('error', reject);
+        });
+        return Buffer.concat(chunks).toString('utf8')
+            .split('\n').filter(Boolean).map(l => JSON.parse(l));
+    };
+
+    // 开窗 → 打一个请求 → 等记录入队 → 强制落盘 → 读回该条记录
+    const captureOne = async (pathname, body) => {
+        const on = await fetch(`${baseUrl}/_admin/api/capture`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: `${adminCookie}; ${sudoCookie}` },
+            body: JSON.stringify({ durationMin: 1 }),
+        });
+        assert.equal(on.status, 200, '开窗应 200');
+        // 先轮询一次 stream：建立内存惰性窗口（否则新记录不进内存缓冲，探测不到）
+        await (await fetch(`${baseUrl}/_admin/api/capture/stream?since=0`, { headers: { Cookie: adminCookie } })).json();
+
+        const pr = await fetch(`${baseUrl}${pathname}`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        });
+        assert.equal(pr.status, 200, '代理请求应被转发');
+        const clientText = await pr.text();
+
+        // 等记录真的入队：ingest 先于 pushMem，内存里看得到 → 写队列里已有它
+        await waitFor(async () => {
+            const s = await (await fetch(`${baseUrl}/_admin/api/capture/stream?since=0`, { headers: { Cookie: adminCookie } })).json();
+            assert.ok(s.entries.some(e => e.modelRequested === body.model), '内存缓冲里尚无该记录');
+        }, 5000, '抓包记录入队');
+
+        // 强制落盘：收尾压缩帧 → 该文件变成可读的"已收尾"文件
+        const fr = await fetch(`${baseUrl}/_admin/api/capture/flush`, {
+            method: 'POST', headers: { Cookie: `${adminCookie}; ${sudoCookie}` },
+        });
+        assert.equal(fr.status, 200, 'flush 应 200');
+        const flushed = (await fr.json()).flushed;
+        assert.ok(flushed && flushed.name, '应有落盘文件');
+        const recs = await readRecords(flushed.name);
+        assert.equal(recs.length, 1, '该文件里应只有这一条记录');
+        return { clientText, rec: recs[0] };
+    };
+
+    const stopCapture = () => fetch(`${baseUrl}/_admin/api/capture`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: `${adminCookie}; ${sudoCookie}` },
+        body: JSON.stringify({ enabled: false }),
+    });
+
+    before(async () => {
+        upstream = await startUpstream();
+        fs.mkdirSync(captureDir, { recursive: true });
+        const s = await startService({
+            SUDO_PASSWORD: SUDO_PASS,
+            CAPTURE_DIR: captureDir,
+            BACKENDS: JSON.stringify({ up: { target: `http://127.0.0.1:${upstream.address().port}`, protocol: 'openai' } }),
+            ENDPOINTS: JSON.stringify([
+                { path: '/plain', default_backend: 'up', protocol: 'openai' },       // 直连未改写
+                { path: '/anthropic', default_backend: 'up', protocol: 'anthropic' }, // anthropic-compat → openai
+            ]),
+        });
+        child = s.child;
+        baseUrl = s.url;
+
+        const lr = await fetch(`${baseUrl}/_admin/api/login`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: PASSWORD }),
+        });
+        assert.equal(lr.status, 200, 'login 应成功');
+        adminCookie = cookieOf(lr);
+        const sr = await fetch(`${baseUrl}/_admin/api/sudo`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: SUDO_PASS }),
+        });
+        assert.equal(sr.status, 200, 'sudo 提权应成功');
+        sudoCookie = cookieOf(sr);
+    });
+
+    after(async () => {
+        await killService(child);
+        if (upstream) await new Promise(resolve => upstream.close(resolve));
+        fs.rmSync(tmp, { recursive: true, force: true });
+    });
+
+    it('转换场景：记录里同时有上游响应体与客户端响应体（形态不同）', async () => {
+        const { clientText, rec } = await captureOne('/anthropic/v1/messages', {
+            model: 'claude-3-5-sonnet', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }],
+        });
+        // 客户端真正收到的是 Anthropic 形态
+        assert.equal(JSON.parse(clientText).type, 'message', '客户端应收到 Anthropic 形态');
+        // 上游侧记的是上游原始字节（OpenAI 形态）
+        assert.match(rec.responseBody, /"object":"chat\.completion"/, '上游响应体应是 OpenAI 形态');
+        // 客户端侧记的是实际下发给客户端的字节（Anthropic 形态）
+        assert.match(rec.clientResponseBody, /"type":"message"/, '客户端响应体应是 Anthropic 形态');
+        assert.ok(rec.clientResponseBodyBytes > 0, '客户端响应体字节数应 > 0');
+        assert.equal(rec.clientResponseBodyTruncated, false, '小响应不该截断');
+        assert.notEqual(rec.clientResponseBody, rec.responseBody, '两侧字节应不同');
+        await stopCapture();
+    });
+
+    it('直连未改写：不产生 clientResponseBody 字段（客户端字节 == 上游字节）', async () => {
+        const { rec } = await captureOne('/plain/v1/chat/completions', {
+            model: 'gpt-4', messages: [{ role: 'user', content: 'hi' }],
+        });
+        assert.equal(rec.clientResponseBody, undefined, '直连未改写不得有客户端响应体');
+        assert.equal(rec.clientResponseBodyBytes, undefined, '直连未改写不得有客户端响应体字节数');
+        assert.ok(rec.responseBody, '上游响应体照常记录');
+        await stopCapture();
+    });
+
+    it('流式转换场景：客户端侧记的是转换后的事件流（上游侧仍是原始 chunk）', async () => {
+        const { clientText, rec } = await captureOne('/anthropic/v1/messages', {
+            model: 'claude-3-5-sonnet', max_tokens: 16, stream: true,
+            messages: [{ role: 'user', content: 'hi' }],
+        });
+        assert.match(clientText, /event: message_start/, '客户端应收到 Anthropic 事件流');
+        assert.match(rec.responseBody, /chat\.completion\.chunk/, '上游响应体应是 OpenAI 事件流');
+        assert.match(rec.clientResponseBody, /event: message_start/, '客户端响应体应是 Anthropic 事件流');
+        assert.ok(rec.clientResponseBodyBytes > 0, '客户端响应体字节数应 > 0');
+        assert.equal(rec.clientResponseBodyTruncated, false, '小响应不该截断');
+        await stopCapture();
     });
 });
