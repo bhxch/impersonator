@@ -129,7 +129,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 ## 部署信息
 
 - 运行时：Bun（`deploy/impersonator.service` 的 `ExecStart=/usr/local/bin/bun ...`）
-- Node 版本：生产跑 Bun；若要用 Node 跑测试需 **Node ≥ 22.15**（归档检索用到 `zlib.createZstdDecompress()`，该 API 在 Node 22.15 才有；`package.json` 里的 `engines.node >= 18` 是既有的历史声明，本次未改）
+- Node 版本：生产跑 Bun；若要用 Node 跑测试需 **Node ≥ 22.15**（归档检索用到 `zlib.createZstdDecompress()`，该 API 在 Node 22.15 才有；`package.json` 的 `engines.node` 已同步为 `>=22.15`）
 - 管理：systemd (`systemctl restart/stop/status/reload impersonator`;`reload` 热重载配置,不中断在途请求)
 - 日志:`journalctl -u impersonator`(重载审计日志——端点增删、鉴权变更——也在这里审查)
 

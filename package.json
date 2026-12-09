@@ -12,6 +12,6 @@
     "test:e2e": "cd tests/e2e && npx playwright test"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22.15"
   }
 }

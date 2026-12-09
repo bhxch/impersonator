@@ -113,7 +113,7 @@ For concrete endpoint and mapping configuration, see `impersonator.env.example`.
 ## Deployment
 
 - Runtime: Bun (`deploy/impersonator.service` uses `ExecStart=/usr/local/bin/bun ...`)
-- Node version: production runs Bun; to run the tests under Node you need **Node ≥ 22.15** (archive retrieval uses `zlib.createZstdDecompress()`, an API that only exists from Node 22.15; the `engines.node >= 18` in `package.json` is a pre-existing declaration and was not changed here)
+- Node version: production runs Bun; to run the tests under Node you need **Node ≥ 22.15** (archive retrieval uses `zlib.createZstdDecompress()`, an API that only exists from Node 22.15; `package.json`'s `engines.node` now says `>=22.15` to match)
 - Management: systemd (`systemctl restart/stop/status/reload impersonator`; `reload` hot-reloads config without dropping in-flight requests)
 - Logs: `journalctl -u impersonator` (the reload audit log — endpoint add/remove, auth changes — lands here too)
 
