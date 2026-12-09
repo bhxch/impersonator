@@ -45,9 +45,24 @@ function writeCapture(dir, name, records) {
 }
 
 // 生产者的真实落盘形态（src/impersonator.js 记录字面量 + src/capture.js 回填）：
-// 元数据 → header 数组 → 截断标记 → body → captureFile → 三侧字节数（追加在末尾）。
-// 注意：三侧字节数当前在 body 之后 → 前缀快路径取不到 → 扫描器必须回退整行 parse。
+// 元数据段(截断标记 + 各侧字节数) → header 数组 → body → captureFile。
+// 字节数在元数据段是前缀快路径成立的前提（切点取 body 字段组起点）——
+// 快路径命中时 body 一字节不 parse。
 const REC = (i, over = {}) => Object.assign({
+    v: 1, t: `2026-12-06T00:00:0${i}.000Z`, id: i, method: 'POST', path: `/p${i}`,
+    endpoint: '/e', backend: 'b', modelRequested: 'm1', modelFinal: 'm2',
+    status: 200, protocolConverted: false, stream: false, durationMs: 10,
+    requestBodyTruncated: false, responseBodyTruncated: false,
+    requestBodyBytes: 2, responseBodyBytes: 3, upstreamRequestBodyBytes: 0,
+    requestHeaders: ['content-type', 'application/json'],
+    upstreamRequestHeaders: [],
+    responseHeaders: ['content-type', 'text/event-stream'],
+    requestBody: 'ab', responseBody: 'cde', captureFile: 'capture-20261206-001.zst',
+}, over);
+
+// 旧格式记录（字段序重排前落盘的：三侧字节数追加在 body 之后）→ 前缀快路径取不到
+// 字节数 → 扫描器必须回退整行 parse。旧文件仍在盘上，这条回退路径不能丢。
+const REC_LEGACY = (i, over = {}) => Object.assign({
     v: 1, t: `2026-12-06T00:00:0${i}.000Z`, id: i, method: 'POST', path: `/p${i}`,
     endpoint: '/e', backend: 'b', modelRequested: 'm1', modelFinal: 'm2',
     status: 200, protocolConverted: false, stream: false, durationMs: 10,
@@ -60,17 +75,21 @@ const REC = (i, over = {}) => Object.assign({
     requestBodyBytes: 2, responseBodyBytes: 3, upstreamRequestBodyBytes: 0,
 }, over);
 
-// T15 记录字面量重排后的形态：三侧字节数与截断标记移进元数据段（body 之前）。
-// 生产者要到 T15 才产出此形态——前缀快路径正是为它准备的。
-const REC_T15 = (i, over = {}) => Object.assign({
+// 转换/改写场景的生产形态：客户端侧的字节数与截断标记同在元数据段（与另两侧对称），
+// 客户端侧正文在 body 组。
+const REC_CLIENT = (i, over = {}) => Object.assign({
     v: 1, t: `2026-12-06T00:00:0${i}.000Z`, id: i, method: 'POST', path: `/p${i}`,
     endpoint: '/e', backend: 'b', modelRequested: 'm1', modelFinal: 'm2',
-    status: 200, protocolConverted: false, stream: false, durationMs: 10,
+    status: 200, protocolConverted: true, stream: false, durationMs: 10,
     requestBodyTruncated: false, responseBodyTruncated: false,
     requestBodyBytes: 2, responseBodyBytes: 3, upstreamRequestBodyBytes: 0,
+    clientResponseBodyBytes: 18, clientResponseBodyTruncated: false,
     requestHeaders: ['content-type', 'application/json'],
-    upstreamRequestHeaders: [], responseHeaders: ['Content-Type', 'text/event-stream'],
-    requestBody: 'ab', responseBody: 'cde', captureFile: 'capture-20261206-001.zst',
+    upstreamRequestHeaders: [],
+    responseHeaders: ['content-type', 'application/json'],
+    requestBody: 'ab', responseBody: 'cde',
+    clientResponseBody: '{"type":"message"}',
+    captureFile: 'capture-20261206-001.zst',
 }, over);
 
 test('openArchive 扫出全部记录的轻量元数据', async () => {
@@ -201,9 +220,9 @@ test('活动文件 state 为 active', async () => {
     assert.strictEqual(r.state, 'active');
 });
 
-test('元数据前缀快路径: T15 重排后的字段序下只解析行首, 不整行 parse', async () => {
+test('元数据前缀快路径: 生产字段序（字节数在元数据段）下只解析行首, 不整行 parse', async () => {
     const dir = mkDir();
-    await writeCapture(dir, 'capture-20261206-001.zst', [REC_T15(1)]);
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1)]);
     const origParse = JSON.parse;
     let wholeLine = 0;
     JSON.parse = function (text, ...rest) {
@@ -224,9 +243,10 @@ test('元数据前缀快路径: T15 重排后的字段序下只解析行首, 不
     assert.strictEqual(r.entries[0].responseContentType, 'text/event-stream');
 });
 
-test('生产者的真实字段序（字节数在 body 之后）回退整行 parse, 结果仍然正确', async () => {
+test('旧格式记录（字节数在 body 之后）回退整行 parse, 结果仍然正确', async () => {
+    // 字段序重排前落盘的旧文件仍在盘上 → 快路径取不到字节数 → 必须回退整行 parse
     const dir = mkDir();
-    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1)]);
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC_LEGACY(1)]);
     const origParse = JSON.parse;
     let wholeLine = 0;
     JSON.parse = function (text, ...rest) {
@@ -242,6 +262,34 @@ test('生产者的真实字段序（字节数在 body 之后）回退整行 pars
     assert.strictEqual(wholeLine, 1, '取不到元数据段字段时必须回退整行 parse');
     assert.strictEqual(r.entries[0].requestBodyBytes, 2);
     assert.strictEqual(r.entries[0].responseContentType, 'text/event-stream');
+});
+
+test('客户端侧截断标记进元数据段: 快路径也能取到（列表标得出客户端侧截断）', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [
+        REC_CLIENT(1, { clientResponseBodyTruncated: true }),
+    ]);
+    const origParse = JSON.parse;
+    let wholeLine = 0;
+    JSON.parse = function (text, ...rest) {
+        if (typeof text === 'string' && text.includes(',"requestBody":')) wholeLine += 1;
+        return origParse.call(JSON, text, ...rest);
+    };
+    let r;
+    try {
+        r = await archive.openArchive(dir, 'capture-20261206-001.zst', {});
+    } finally {
+        JSON.parse = origParse;
+    }
+    assert.strictEqual(wholeLine, 0, '快路径命中时不应整行 parse');
+    assert.strictEqual(r.entries[0].clientResponseBodyTruncated, true, '条目应带客户端侧截断标记');
+    assert.strictEqual(r.entries[0].clientResponseBodyBytes, 18, '条目应带客户端侧字节数');
+    // 直连未改写的记录没有客户端侧 → 条目也不带该标记（不得凭空补 false）
+    const dir2 = mkDir();
+    await writeCapture(dir2, 'capture-20261206-001.zst', [REC(1)]);
+    const r2 = await archive.openArchive(dir2, 'capture-20261206-001.zst', {});
+    assert.strictEqual(r2.entries[0].clientResponseBodyTruncated, undefined,
+        '无客户端侧的记录不得带该标记');
 });
 
 test('索引缓存: 文件未变命中缓存, 文件改动后失效', async () => {
@@ -271,24 +319,18 @@ test('同名文件在不同目录不串缓存', async () => {
 test('同文件并发扫描去重: 两个并发请求只扫一次', async () => {
     const dir = mkDir();
     await writeCapture(dir, 'capture-20261206-001.zst', [REC(1), REC(2)]);
-    const origParse = JSON.parse;
-    let wholeLine = 0;
-    JSON.parse = function (text, ...rest) {
-        if (typeof text === 'string' && text.includes(',"requestBody":')) wholeLine += 1;
-        return origParse.call(JSON, text, ...rest);
-    };
+    // 代理指标用「读盘次数」而非 parse 次数：生产字段序下快路径命中（不整行 parse），
+    // parse 次数不再是「扫了几遍」的可靠信号；读盘次数与字段序无关。
     let a, b;
-    try {
+    const reads = await withReadCount(async () => {
         [a, b] = await Promise.all([
             archive.openArchive(dir, 'capture-20261206-001.zst', {}),
             archive.openArchive(dir, 'capture-20261206-001.zst', {}),
         ]);
-    } finally {
-        JSON.parse = origParse;
-    }
+    });
     assert.strictEqual(a.entries.length, 2);
     assert.strictEqual(b.entries.length, 2);
-    assert.strictEqual(wholeLine, 2, '并发请求应共用同一次扫描（不重复扫）');
+    assert.strictEqual(reads, 1, '并发请求应共用同一次扫描（不重复扫盘）');
 });
 
 test('maxIndexEntries 超限只索引前 N 条并标 truncated', async () => {
@@ -379,7 +421,7 @@ test('非法目录参数抛中文错误', async () => {
 test('扫描分片让出事件循环, 不得整体阻塞', async () => {
     const dir = mkDir();
     const records = [];
-    for (let i = 1; i <= 1000; i++) records.push(REC_T15(i));
+    for (let i = 1; i <= 1000; i++) records.push(REC(i));
     await writeCapture(dir, 'capture-20261206-001.zst', records);
     const origImmediate = globalThis.setImmediate;
     let yields = 0;
@@ -589,7 +631,7 @@ test('重扫只解析目标行：前面的行不 JSON.parse', async () => {
 test('重扫分片让出事件循环, 不得整体阻塞', async () => {
     const dir = mkDir();
     const records = [];
-    for (let i = 1; i <= 1000; i++) records.push(REC_T15(i));
+    for (let i = 1; i <= 1000; i++) records.push(REC(i));
     await writeCapture(dir, 'capture-20261206-001.zst', records);
     const origImmediate = globalThis.setImmediate;
     let yields = 0;
@@ -644,13 +686,13 @@ test('缓冲的文件数上限生效（最久未用的文件缓冲被逐出）',
 });
 
 test('扫描器与取记录口径一致：整行残缺的行点开不得 404', async () => {
-    // T15 字段序（字节数在 body 之前）下，快路径会成功——但整行可能已被截断。
+    // 生产字段序（字节数在元数据段）下，快路径会成功——但整行可能已被截断。
     // 扫描器会把它索引进列表；取行也必须给得出内容，
     // 否则归档列表里有一行，点开却是 404（列表与详情口径不一致）。
     const dir = mkDir();
     const name = 'capture-20261206-001.zst';
-    const good = JSON.stringify(REC_T15(1)) + '\n';
-    const broken = JSON.stringify(REC_T15(2)).slice(0, -30) + '\n';   // 尾部截掉 30 字节
+    const good = JSON.stringify(REC(1)) + '\n';
+    const broken = JSON.stringify(REC(2)).slice(0, -30) + '\n';   // 尾部截掉 30 字节
     await writeRaw(dir, name, good + broken);
     const r = await archive.openArchive(dir, name, {});
     assert.strictEqual(r.indexed, 2, '快路径成功 → 该行仍入索引');
@@ -754,7 +796,7 @@ test('四侧各自可搜,缺失的侧不影响其他侧', async () => {
         assert.strictEqual(r.hits[0].side, side);
         assert.ok(r.hits[0].snippet.includes(mark));
     }
-    // 记录里没有 clientResponseBody（T15 未落地）→ 该侧无命中,其它侧照常
+    // 记录里没有 clientResponseBody（直连未改写场景该字段不存在）→ 该侧无命中,其它侧照常
     await writeCapture(dir, name, [REC(1, { requestBody: 'rq-NEEDLE' })]);
     const r2 = await archive.searchArchive(dir, name, 'needle', { side: 'both' });
     assert.strictEqual(r2.hits.length, 1);
@@ -1147,10 +1189,10 @@ test('关键词按字面量匹配（正则元字符不得当模式）', async ()
     assert.strictEqual(r2.hits.length, 0);
 });
 
-test('T15 字段序（字节数在 body 之前）下搜索同样可用', async () => {
+test('生产字段序（字节数在元数据段）下搜索同样可用', async () => {
     const dir = mkDir();
     await writeCapture(dir, 'capture-20261206-001.zst', [
-        REC_T15(1, { requestBody: 'rq-NEEDLE', responseBody: 'rs-NEEDLE' }),
+        REC(1, { requestBody: 'rq-NEEDLE', responseBody: 'rs-NEEDLE' }),
     ]);
     const r = await archive.searchArchive(dir, 'capture-20261206-001.zst', 'needle', { side: 'both' });
     assert.strictEqual(r.hits.length, 2);
@@ -1208,16 +1250,16 @@ test('粗筛无前缀歧义：连续反斜杠关键词不得指数回溯', async
 });
 
 test('坏行口径与扫描器同源：扫描器认作有效的行，搜索也得认（且不漏命中）', async () => {
-    // T15 字段序（字节数在 body 之前）下，扫描器的快路径会成功 →
+    // 生产字段序（字节数在元数据段）下，扫描器的快路径会成功 →
     // 即使尾部被截断，那一行仍是**有效记录**（扫描器把它索引进列表）。
     // 搜索若按"行首尾必须是 {...}"判坏行，就会与扫描器打架（一个算有效一个算坏），
     // 且那行里的命中取不到（漏报）。
     const dir = mkDir();
     const name = 'capture-20261206-001.zst';
-    const rec = JSON.stringify(REC_T15(2));
+    const rec = JSON.stringify(REC(2));
     const cut = rec.indexOf('"responseBody"');
     const broken = rec.slice(0, cut) + '"responseBody":"needle-in-truncated';   // 行在 body 里被截断
-    await writeRaw(dir, name, JSON.stringify(REC_T15(1)) + '\n' + broken + '\n');
+    await writeRaw(dir, name, JSON.stringify(REC(1)) + '\n' + broken + '\n');
     const idx = await archive.openArchive(dir, name, {});
     assert.strictEqual(idx.entries.length, 2, '扫描器: 该行有效 → 进索引');
     assert.strictEqual(idx.badLines, 0, '扫描器: 该行不是坏行');
@@ -1232,9 +1274,9 @@ test('坏行口径与扫描器同源：同一文件的坏行数两处一致', as
     const dir = mkDir();
     const name = 'capture-20261206-001.zst';
     const raw = [
-        JSON.stringify(REC_T15(1)),
+        JSON.stringify(REC(1)),
         '{"v":1,"id":2,"requestBody":"truncated',     // 坏行：快路径不成立 + 整行不是合法 JSON
-        JSON.stringify(REC_T15(3)),
+        JSON.stringify(REC(3)),
         '',                                            // 空行：两处都不算坏行
     ].join('\n') + '\n';
     await writeRaw(dir, name, raw);
@@ -1252,7 +1294,7 @@ test('坏行口径与扫描器同源：随机损坏的行下两处计数一致�
     const dir = mkDir();
     const name = 'capture-20261206-001.zst';
     const lines = [];
-    for (const mk of [REC, REC_T15]) {
+    for (const mk of [REC, REC_LEGACY]) {
         for (let i = 1; i <= 40; i++) {
             const good = JSON.stringify(mk(i, { requestBody: 'body-"x"\\y', responseBody: 'resp' }));
             lines.push(good);
