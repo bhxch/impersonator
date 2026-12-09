@@ -675,3 +675,30 @@ test('大 body 独立页:超 64MB 二次确认(取消不加载正文 / 确认照
     await expect(page.locator('.body-tab')).toHaveCount(3);
     await expect(page.locator('#body-empty')).toBeHidden();
 });
+
+// 族解析器内部抛错时，结构化档必须降级为可见告警（不得整块空白、不得只进控制台）：
+// families.js 对未知族是"内部处理"的，但对畸形正文仍可能抛——IR 的 notices 覆盖不到这一路。
+test('族解析器抛错:结构化档给明确告警(不空白、不吞异常)', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const flushed = await seedOneRecord(page, '/mock/anthropic', {
+        model: 'claude-parse-boom', max_tokens: 64, system: 's',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    });
+    const errs = [];
+    page.on('pageerror', (e) => errs.push(String(e && e.message)));
+
+    await page.goto('/_admin/archive');
+    await page.locator('#archive-files .arc-file', { hasText: flushed.name })
+        .locator('.arc-file-name').click();
+    await expect(page.locator('#archive-entries .jv-line:visible')).toHaveCount(1);
+    // 让族解析器抛错（模拟解析器内部异常）
+    await page.evaluate(() => {
+        window.ViewerFamilies.parseRequestFamily = function () { throw new Error('模拟解析器内部异常'); };
+    });
+    await page.locator('#archive-entries .jv-line:visible').first().click();
+
+    const sec = page.locator('#archive-detail .cap-sec').filter({ hasText: '请求体 requestBody' });
+    await expect(sec.locator('.fam-notice')).toContainText('解析失败', { timeout: 15_000 });
+    await expect(sec.locator('.fam-notice')).toContainText('模拟解析器内部异常');
+    expect(errs, '解析失败不得冒泡成未捕获异常').toEqual([]);
+});

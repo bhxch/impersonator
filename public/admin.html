@@ -5136,9 +5136,18 @@ try {
                 p.appendChild(buildFamilySelect());
                 return;
             }
-            var ir = (side === 'request' || side === 'upstreamRequest')
-                ? F.parseRequestFamily(fam, text)
-                : F.parseResponseFamily(fam, text);
+            // 族解析器可能内部抛错（IR 的 notices 只覆盖"解析告警"，覆盖不到"抛异常"这一路）：
+            // 不接住的话整块结构化档会空白，且错误只进控制台——用户只看到"什么都没有"
+            var ir = null;
+            try {
+                ir = (side === 'request' || side === 'upstreamRequest')
+                    ? F.parseRequestFamily(fam, text)
+                    : F.parseResponseFamily(fam, text);
+            } catch (errP) {
+                p.appendChild(el('p', 'fam-notice',
+                    '协议族解析失败（' + String(errP && errP.message ? errP.message : errP) + '）：本档暂不可用'));
+                return;
+            }
             renderFamilyTimeline(p, ir, { onShowRaw: function () { activate('raw'); } });
         }
 
