@@ -137,6 +137,8 @@ body:not([data-mode="config"]) #page-content { display: none !important; }
 body:not([data-mode="log"]) #log-block { display: none !important; }
 body:not([data-mode="capture"]) #cap-block { display: none !important; }
 body:not([data-mode="archive"]) #archive-block { display: none !important; }
+/* 大 body 独立页（Task 17）：仅 body 模式显示（页面本体路由已在服务端放行） */
+body:not([data-mode="body"]) #body-block { display: none !important; }
 /* #btn-playground 活在 header（三模式共享），但 Playground 依赖 config 模式拉到的端点数据
    （openPlayground → serverEndpoints），故除 config 外一律藏（Task 7） */
 body:not([data-mode="config"]) #btn-playground { display: none !important; }
@@ -219,6 +221,12 @@ button:disabled { opacity: 0.6; cursor: default; }
 .warn-banner { color: var(--warn-fg); font-size: 13px; margin: 10px 0 0; }
 .flex-spacer { flex: 1 1 auto; }
 .btn-sm { padding: 3px 10px; font-size: 12px; border-radius: 6px; min-height: 28px; } /* min-height:纯图标钮（↑/↓）触控命中区保底 */
+/* 「在新页面查看」是链接但要长得像按钮：button 选择器不覆盖 <a>，这里补齐同款外观 */
+a.btn-sm {
+    display: inline-block; text-decoration: none; cursor: pointer;
+    background: var(--accent-bg); color: var(--accent-fg);
+    border: 1px solid transparent; font-family: inherit;
+}
 .btn-danger { background: transparent; color: var(--danger-fg); border: 1px solid var(--danger-fg); }
 .btn-plain { background: var(--badge-bg); color: var(--badge-fg); }
 input[type="checkbox"], input[type="radio"] {
@@ -406,6 +414,66 @@ body[data-mode="archive"] .container { max-width: 1400px; }
 .arc-hit-snip { word-break: break-all; }
 .arc-detail-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
 .arc-detail-title { font-size: 13px; font-weight: 600; }
+/* body 段三档 tab（Task 17）：结构化 | JSON | 原文 */
+.body-tabs { margin-top: 6px; }
+.body-tab-bar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 6px; }
+.body-tab {
+    padding: 2px 10px; font-size: 12px; border-radius: 6px;
+    background: var(--badge-bg); color: var(--badge-fg); border: 1px solid var(--border);
+}
+.body-tab.is-active { background: var(--accent-bg); color: var(--accent-fg); border-color: var(--accent-fg); }
+.body-tab-panel { min-width: 0; }
+.body-tab-panel[hidden] { display: none; }
+.body-tab-note { font-size: 12px; color: var(--muted); }
+/* 族专用时间线（IR → DOM） */
+.fam-timeline { font-size: 13px; }
+.fam-summary { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.fam-summary .badge { font-weight: 500; }
+.fam-block { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px; overflow: hidden; }
+.fam-role {
+    display: inline-block; padding: 2px 10px; font-size: 12px; font-weight: 600;
+    border-bottom: 1px solid var(--border); background: var(--bg);
+}
+.fam-role-system { color: var(--muted); }
+.fam-role-user { color: var(--accent-fg); }
+.fam-role-assistant { color: var(--ok-fg); }
+.fam-role-tool { color: var(--warn-fg); }
+.fam-segs { padding: 8px 10px; }
+.fam-seg { margin-bottom: 8px; }
+.fam-seg:last-child { margin-bottom: 0; }
+.fam-seg-text { white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+.fam-seg-label { font-size: 11px; color: var(--muted); margin-right: 6px; }
+details.fam-fold { border: 1px dashed var(--border); border-radius: 6px; padding: 4px 8px; }
+details.fam-fold > summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+details.fam-fold > summary:hover { color: var(--accent-fg); }
+.fam-tools { border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; margin-top: 8px; }
+.fam-tool-item { border-bottom: 1px dashed var(--border); padding: 4px 0; font-size: 12px; }
+.fam-tool-item:last-child { border-bottom: none; }
+.fam-truncated { color: var(--warn-fg); font-size: 12px; margin-top: 8px; }
+.fam-notice { color: var(--danger-fg); font-size: 12px; margin: 4px 0; }
+.fam-family-pick { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0; font-size: 13px; }
+.fam-family-select { font-size: 13px; padding: 2px 6px; }
+/* 时间线里的 JSON 片段与原文片段：独立类名（fam-json / fam-raw），
+   不复用抓包页 body 段的 cap-pre——后者被 e2e 按类名精确定位，重复会命中多元素 */
+.fam-json, .fam-raw {
+    margin: 4px 0 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px;
+    background: var(--code-bg, var(--card-bg)); font-size: 12px; line-height: 1.5;
+    white-space: pre-wrap; word-break: break-word; overflow-x: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.fam-tool { border: 1px dashed var(--border); border-radius: 6px; padding: 6px 8px; }
+.fam-tool-name { font-size: 12px; font-weight: 600; margin-right: 6px; }
+.fam-tool-desc { font-size: 12px; color: var(--muted); }
+.fam-tool-id { font-size: 11px; color: var(--muted); margin-left: 6px; word-break: break-all; }
+.fam-events { margin-top: 8px; font-size: 12px; }
+.fam-event { border-bottom: 1px dashed var(--border); padding: 2px 0; }
+.fam-event-name { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+/* 大 body 独立页（Task 17） */
+#body-block .card { margin-top: 8px; }
+.body-head { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin-bottom: 8px; }
+.body-source { font-size: 12px; color: var(--muted); word-break: break-all; }
+.body-back { font-size: 12px; }
+body[data-mode="body"] .container { padding-bottom: 16px; }
 </style>
 <script>
 /* 主题预载（防闪）：手动挡先于首帧落到 <html data-theme>；自动挡不设属性走媒体查询。
@@ -614,6 +682,26 @@ try {
             </div>
         </div>
     </div>
+
+    <!-- 大 body 独立页区块（Task 17 新增）：仅 body 模式显示（顶部 body[data-mode] 门控）。
+         顶栏给来源标识（记录 id / 文件名）、体量、截断标记与「← 返回」链接；
+         主体是 body 段的三档 tab（结构化 | JSON | 原文），由 renderBodyTabs 渲染。
+         取数走 /_admin/api/capture/body?id=&file=&side=（服务端内存优先、磁盘回落） -->
+    <div id="body-block">
+        <h2>报文</h2>
+        <div class="card">
+            <div class="body-head">
+                <span id="body-source" class="body-source"></span>
+                <span id="body-size" class="badge"></span>
+                <span id="body-trunc" class="badge badge-warn hidden">已截断</span>
+                <span class="flex-spacer"></span>
+                <a id="body-back" class="body-back" href="/_admin/capture">← 返回</a>
+            </div>
+            <p id="body-error" class="error-line hidden"></p>
+            <p id="body-empty" class="empty-note hidden"></p>
+            <div id="body-tabs"></div>
+        </div>
+    </div>
 </div>
 
 <!-- 端点/映射编辑模态（表单内容由 JS 按编辑对象动态构建） -->
@@ -730,19 +818,26 @@ try {
     <button type="button" id="bulk-clear" class="btn-sm btn-plain">取消选择</button>
     <p id="bulk-note" class="ctrl-note bulk-note hidden"></p>
 </div>
+<!-- 浏览器共享模块（Task 1 起）：src/viewer/ 下的纯逻辑模块，node 单测与页面共用同一份实现。
+     必须放在下面的内联 IIFE 之前（内联脚本执行时要能拿到这些全局）；普通 script src（无 defer/async）
+     按序阻塞执行 → 加载完即挂上全局（ViewerJsonScan / ViewerFamilies / ViewerSse）。 -->
+<script src="/_admin/viewer/json-scan.js"></script>
+<script src="/_admin/viewer/families.js"></script>
+<script src="/_admin/viewer/sse-assemble.js"></script>
 <script>
 (function () {
     'use strict';
 
-    // --- 页面分派（命名总表）：/_admin/log、/_admin/capture、/_admin/archive 为对应模式，其余含 /_admin/ 为 config ---
+    // --- 页面分派（命名总表）：/_admin/log、/_admin/capture、/_admin/archive、/_admin/capture/body 为对应模式，其余含 /_admin/ 为 config ---
     var ADMIN_MODE = location.pathname === '/_admin/log' ? 'log'
         : location.pathname === '/_admin/capture' ? 'capture'
-        : location.pathname === '/_admin/archive' ? 'archive' : 'config';
+        : location.pathname === '/_admin/archive' ? 'archive'
+        : location.pathname === '/_admin/capture/body' ? 'body' : 'config';
     document.title = 'Impersonator 控制台 · '
-        + ({ config: '配置', log: '日志', capture: '请求流', archive: '归档' })[ADMIN_MODE];
-    // h1 与 title 同源设置（三页共用 header，静态基准只写「控制台」，首帧前即被覆写）
+        + ({ config: '配置', log: '日志', capture: '请求流', archive: '归档', body: '报文' })[ADMIN_MODE];
+    // h1 与 title 同源设置（多页共用 header，静态基准只写「控制台」，首帧前即被覆写）
     document.getElementById('page-h1').textContent = 'Impersonator 控制台 · '
-        + ({ config: '配置', log: '日志', capture: '请求流', archive: '归档' })[ADMIN_MODE];
+        + ({ config: '配置', log: '日志', capture: '请求流', archive: '归档', body: '报文' })[ADMIN_MODE];
     document.body.dataset.mode = ADMIN_MODE;
 
     // XSS 防护：所有 API 返回的动态字符串一律经 textContent 注入，
@@ -1283,6 +1378,12 @@ try {
         return mm + ':' + (ss < 10 ? '0' + ss : String(ss));
     }
 
+    // 协议族的权威信号（spec §7.12.4）：端点 protocol 决定**入站请求**形态、
+    // 后端 protocol 决定**上游请求体**形态。二者都来自 /_admin/api/config，
+    // 抓包页/归档页/大 body 页都能通过 config 轮询拿到（applyAdminState 统一落库）。
+    var cfgEndpointProtocols = {}; // path → protocol（'anthropic-compat' / 'openai' / 'passthrough'）
+    var cfgBackendProtocols = {};  // backendId → protocol（'anthropic' / 'openai'）
+
     function applyAdminState(data) {
         var a = data.admin || {};
         var c = data.capture || {};
@@ -1297,6 +1398,18 @@ try {
         state.captureAvailable = !!c.available;
         state.captureExpiresAtMs = toMs(c.expiresAt || 0);
         state.captureEnabled = !!c.enabled && state.captureExpiresAtMs > Date.now();
+        // 端点/后端 protocol 映射：族识别的权威信号（认不出族时靠它定形态）
+        cfgEndpointProtocols = {};
+        cfgBackendProtocols = {};
+        var eps = Array.isArray(data.endpoints) ? data.endpoints : [];
+        for (var i = 0; i < eps.length; i++) {
+            if (eps[i] && eps[i].path) cfgEndpointProtocols[eps[i].path] = eps[i].protocol || '';
+        }
+        var bks = (data.backends && typeof data.backends === 'object') ? data.backends : {};
+        Object.keys(bks).forEach(function (k) {
+            var b = bks[k];
+            if (b && typeof b === 'object') cfgBackendProtocols[k] = b.protocol || '';
+        });
     }
 
     function sudoLive() {
@@ -1407,6 +1520,10 @@ try {
                 } else if (archiveConfigPoller) {
                     // archive 页（Task 16）：同上，提权后搜索/导出等门禁立即放行
                     archiveConfigPoller.refreshNow();
+                } else if (bodyConfigPoller) {
+                    // body 页（Task 17）：正文取数被 sudo 门禁挡住 → 提权后重取一次
+                    bodyConfigPoller.refreshNow();
+                    loadBodyPage();
                 }
             } else if (res.status === 401) {
                 setError(sudoError, '口令错误');
@@ -2791,11 +2908,13 @@ try {
 
     // 登录成功后的恢复按当前模式分派：config 走完整 loadConfig，log 原地恢复日志轮询，
     // capture 原地恢复 config 慢轮询 + 流轮询（onCaptureConfig 承担），
-    // archive 原地恢复 config 慢轮询 + 归档文件列表（onArchiveConfig 承担）
+    // archive 原地恢复 config 慢轮询 + 归档文件列表（onArchiveConfig 承担），
+    // body 原地恢复 config 慢轮询 + 正文取数（resumeBodyPage 承担）
     function bootCurrentMode() {
         if (ADMIN_MODE === 'config') return loadConfig();
         if (ADMIN_MODE === 'log') return resumeLogPage();
         if (ADMIN_MODE === 'archive') return resumeArchivePage();
+        if (ADMIN_MODE === 'body') return resumeBodyPage();
         return resumeCapturePage();
     }
 
@@ -4003,10 +4122,57 @@ try {
         }
     }
 
-    // 单侧 body 段：默认折叠展示前 64KB 预览（切片不 parse，原文展示）；>64KB 出
-    // "完整 N，点击查看全文"按钮——JSON ≤10MB（CAP_JSON_PRETTY_MAX）点击接虚拟滚动
-    // 查看器（pretty 行数组，行数不受限，只渲染可视窗），非 JSON ≤2MB（CAP_FULL_HARD）
-    // 仍全文 <pre>（Task 15 现状），>2MB 非 JSON / >10MB 改下载出口（全文不进 DOM）
+    // 单侧 body 段：三档 tab（结构化 | JSON | 原文）
+    //   结构化 —— 族专用时间线（认不出族时给手动选择器，spec §7.12.4）
+    //   JSON   —— 既有分级渲染（① 内联直渲 / ② 预览 + 就地虚拟滚动 / ④ 下载）
+    //   原文   —— 原始字节逐行（不 pretty）
+    // 段名（requestBody…）↔ 族识别用的侧别（request/upstreamRequest/…）
+    var BODY_SIDE_BY_SECTION = {
+        requestBody: 'request',
+        upstreamRequestBody: 'upstreamRequest',
+        responseBody: 'response',
+        clientResponseBody: 'clientResponse'
+    };
+    var CAP_NEW_PAGE = 2 * 1024 * 1024; // 「在新页面查看」触发阈值（字节，与全文渲染硬上限同值）
+
+    // 记录 → 端点 protocol（入站请求形态的权威信号；认不出族时靠它定形态）
+    function endpointProtocolOf(rec) {
+        if (!rec || !rec.endpoint) return '';
+        return cfgEndpointProtocols[rec.endpoint] || '';
+    }
+
+    // 记录 → 后端 protocol（上游请求体形态的权威信号）
+    function backendProtocolOf(rec) {
+        if (!rec || !rec.backend) return '';
+        return cfgBackendProtocols[rec.backend] || '';
+    }
+
+    // 记录 → 响应 content-type（SSE 判定用；响应头是扁平数组 [k,v,k,v…]）
+    function contentTypeOf(rec) {
+        if (!rec || !Array.isArray(rec.responseHeaders)) return '';
+        for (var i = 0; i + 1 < rec.responseHeaders.length; i += 2) {
+            if (String(rec.responseHeaders[i]).toLowerCase() === 'content-type') {
+                return String(rec.responseHeaders[i + 1] || '');
+            }
+        }
+        return '';
+    }
+
+    // 「在新页面查看」入口（spec §7.5.1）：截断或超 CAP_NEW_PAGE 时给出；
+    // 记录缺 captureFile（旧格式/尚未落盘）时只带 id——服务端内存优先、磁盘回落
+    function buildNewPageLink(rec, side, totalBytes, truncated) {
+        if (!truncated && totalBytes <= CAP_NEW_PAGE) return null;
+        var a = el('a', 'btn-sm', truncated
+            ? '在新页面查看已截断内容（前 ' + fmtBytes(totalBytes) + '）'
+            : '在新页面查看完整内容');
+        a.href = '/_admin/capture/body?id=' + encodeURIComponent(rec && rec.id != null ? rec.id : '')
+            + (rec && rec.captureFile ? '&file=' + encodeURIComponent(rec.captureFile) : '')
+            + '&side=' + encodeURIComponent(BODY_SIDE_BY_SECTION[side] || 'response');
+        a.target = '_blank';
+        a.rel = 'noopener';
+        return a;
+    }
+
     function buildBodySection(label, text, e, side, truncated) {
         var sec = el('div', 'cap-sec');
         var empty = isNull(text) || text === '';
@@ -4019,7 +4185,32 @@ try {
             sec.appendChild(el('p', 'empty-note', '（空）'));
             return sec;
         }
-        var area = el('div');
+        var link = buildNewPageLink(e, side, totalBytes, truncated);
+        if (link) sec.appendChild(link);
+        renderBodyTabs(sec, {
+            text: full,
+            side: BODY_SIDE_BY_SECTION[side] || 'response',
+            truncated: !!truncated,
+            familyKey: 'rec:' + (e && e.id != null ? e.id : '') + ':' + side,
+            endpointProtocol: endpointProtocolOf(e),
+            backendProtocol: backendProtocolOf(e),
+            contentType: contentTypeOf(e),
+            jsonPanel: function (host) { buildJsonBodyPanel(host, full, e, side, totalBytes); }
+        });
+        return sec;
+    }
+
+    // JSON 档的既有分级渲染（Task 15 现状，语义勿改）：
+    // 默认折叠展示前 64KB 预览（切片不 parse，原文展示）；>64KB 出
+    // "完整 N，点击查看全文"按钮——JSON ≤10MB（CAP_JSON_PRETTY_MAX）点击接虚拟滚动
+    // 查看器（pretty 行数组，行数不受限，只渲染可视窗），非 JSON ≤2MB（CAP_FULL_HARD）
+    // 仍全文 <pre>（Task 15 现状），>2MB 非 JSON / >10MB 改下载出口（全文不进 DOM）
+    function buildJsonBodyPanel(area, full, e, side, totalBytes) {
+        var total = full.length;
+        var previewBox = el('div'); // 预览 / 查看器区（点击「查看全文」时整体替换）
+        var foot = el('div');       // 按钮与注记区（不随预览区一起被替换）
+        area.appendChild(previewBox);
+        area.appendChild(foot);
         if (total <= CAP_PREVIEW) {
             // ① 内联直渲：字节 ≤ CAP_PREVIEW **且** 渲染后行数 ≤ CAP_INLINE_LINES。
             // 行数护栏是硬门槛（spec §7.5）：紧凑 JSON body 16KB 起 pretty 就超 2000 行，
@@ -4029,9 +4220,8 @@ try {
             var inlineText = bodyDisplayText(full, true);
             if (countLines(inlineText) <= CAP_INLINE_LINES) {
                 // 直渲带语法着色（键/串/数/字面量/标点分色）
-                area.appendChild(buildHighlightedPre(inlineText));
-                sec.appendChild(area);
-                return sec;
+                previewBox.appendChild(buildHighlightedPre(inlineText));
+                return;
             }
             // 行数超限 → 落 ② 档（预览 + 查看全文 → 虚拟滚动查看器），不 return
         }
@@ -4040,8 +4230,7 @@ try {
         // 着色另设门槛（行数 + 片段预算双限）：minified JSON 的 64KB 切片常是 1 行，
         // 逐 token 着色会产 3 万+ 个 span——raw 切片的价值是"看原始字节长什么样"，
         // 着色收益远小于代价，超限就纯文本单节点。
-        area.appendChild(buildPreviewPre(full.slice(0, CAP_PREVIEW)));
-        sec.appendChild(area);
+        previewBox.appendChild(buildPreviewPre(full.slice(0, CAP_PREVIEW)));
         // JSON 判定惰性化 + memo：仅 >2MB 时需在构建期分辨"查看全文（JSON→查看器）/下载
         // （非 JSON）"才 parse；64KB–2MB 维持 Task 15 时序（点击才 parse），避免展开详情即付解析成本
         var jsonLines = null;
@@ -4062,21 +4251,20 @@ try {
         } else {
             btn.textContent = '完整 ' + fmtBytes(totalBytes) + '，点击查看全文';
             btn.addEventListener('click', function () {
-                area.textContent = '';
+                previewBox.textContent = '';
                 var mounted = false;
                 if (ensureJsonLines()) {
-                    try { mounted = !!mountJsonViewer(area, jsonLines); } catch (errV) { mounted = false; }
+                    try { mounted = !!mountJsonViewer(previewBox, jsonLines); } catch (errV) { mounted = false; }
                 }
                 if (!mounted) {
-                    area.textContent = ''; // 兜底前再清一次：查看器中途异常可能残留半挂节点
-                    area.appendChild(buildBodyPre(full, true)); // 非 JSON（现状纯文本）或查看器兜底回退
+                    previewBox.textContent = ''; // 兜底前再清一次：查看器中途异常可能残留半挂节点
+                    previewBox.appendChild(buildBodyPre(full, true)); // 非 JSON（现状纯文本）或查看器兜底回退
                 }
                 hide(btn);
             });
         }
-        sec.appendChild(btn);
-        sec.appendChild(el('span', 'ctrl-note', '　前 64KB 预览，共 ' + fmtBytes(totalBytes)));
-        return sec;
+        foot.appendChild(btn);
+        foot.appendChild(el('span', 'ctrl-note', '　前 64KB 预览，共 ' + fmtBytes(totalBytes)));
     }
 
     // headers 扁平数组（[k,v,k,v,...]，凭据类值服务端已掩码）→ 每两元素一行的键值列表
@@ -4106,11 +4294,13 @@ try {
         detail.appendChild(buildHeaderSection(
             rec.protocolConverted ? '上游请求头（协议转换后）' : '上游请求头', rec.upstreamRequestHeaders));
         detail.appendChild(buildHeaderSection('响应头', rec.responseHeaders));
-        detail.appendChild(buildBodySection('请求体 requestBody', rec.requestBody, e, 'requestBody', !!rec.requestBodyTruncated));
+        // 传 rec（整条记录）而非列表项 e：body 段的族识别要 endpoint/backend，
+        // 「在新页面查看」要 captureFile（e 里没有）——两者 rec 都有，id 与 e.id 同值
+        detail.appendChild(buildBodySection('请求体 requestBody', rec.requestBody, rec, 'requestBody', !!rec.requestBodyTruncated));
         if (!isNull(rec.upstreamRequestBody)) {
-            detail.appendChild(buildBodySection('上游请求体 upstreamRequestBody（转换后）', rec.upstreamRequestBody, e, 'upstreamRequestBody', false));
+            detail.appendChild(buildBodySection('上游请求体 upstreamRequestBody（转换后）', rec.upstreamRequestBody, rec, 'upstreamRequestBody', false));
         }
-        detail.appendChild(buildBodySection('响应体 responseBody', rec.responseBody, e, 'responseBody', !!rec.responseBodyTruncated));
+        detail.appendChild(buildBodySection('响应体 responseBody', rec.responseBody, rec, 'responseBody', !!rec.responseBodyTruncated));
     }
 
     function trimCapDetailCache() {
@@ -4329,6 +4519,716 @@ try {
         if (capTimer) return; // 单一 2s 定时器：已存在则复用，绝不叠加
         capTimer = setInterval(pollCapture, CAP_POLL_MS);
         pollCapture(); // 起表即拉一次
+    }
+
+    // ==================== Task 17：body 段三档 tab + 族专用时间线 ====================
+    //
+    // 三档固定顺序：结构化 | JSON | 原文（spec §7.5）
+    //   结构化 —— 族专用时间线（族解析器 → IR → renderFamilyTimeline）
+    //   JSON   —— JSON 形态（语法高亮 + 虚拟滚动）
+    //   原文   —— 原始字节逐行（不 pretty）
+    // 切 tab **不重新取数**（正文已在内存 opts.text），只切换渲染。
+    //
+    // 族识别（spec §7.12.4）：权威信号优先 —— 端点 protocol 决定入站请求形态、
+    // 后端 protocol 决定上游请求体形态（两者均来自 /_admin/api/config）；
+    // 认不出 → **不隐藏「结构化」档**，改为给"无法自动识别协议族，请手动选择"
+    // + 族选择器（自动 / Anthropic / Chat / Responses），选定后按对应族解析器重渲染。
+    var BODY_FAMILY_CHOICES = [
+        { id: '', label: '自动' },
+        { id: 'anthropic', label: 'Anthropic' },
+        { id: 'openai-chat', label: 'Chat' },
+        { id: 'openai-responses', label: 'Responses' }
+    ];
+    var BODY_TAB_NAMES = [
+        { key: 'structured', label: '结构化' },
+        { key: 'json', label: 'JSON' },
+        { key: 'raw', label: '原文' }
+    ];
+    // 手动选族的记忆：记录 id + 侧别 → 族（同一记录反复展开不必重选；URL ?family= 优先）
+    var bodyFamilyChoice = {};
+    // JSON 档：小体量直接 pretty + 行内高亮；大体量走增量扫描 + 虚拟滚动（spec §7.13）
+    var BODY_JSON_INLINE_MAX = 256 * 1024;
+    // 行索引保留的 pretty 文本预算：超出 → 只存行号不存文本，降级为顺序增量加载
+    var BODY_JSON_BUDGET = 64 * 1024 * 1024;
+    // 降级模式下保留的窗口行数（只留可视窗附近）
+    var BODY_JSON_WINDOW = 2000;
+
+    // 族识别：权威信号优先，否则纯结构判据；认不出返回 null（绝不猜）
+    function detectBodyFamily(text, opts) {
+        var o = opts || {};
+        var F = window.ViewerFamilies;
+        if (!F || typeof F.detectFamilyForSide !== 'function') return null;
+        try {
+            return F.detectFamilyForSide(String(text == null ? '' : text), {
+                endpointProtocol: o.endpointProtocol || null,
+                backendProtocol: o.backendProtocol || null,
+                side: o.side || null
+            }) || null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    // SSE 判定（spec §7.6）：content-type 含 text/event-stream，或正文以 event:/data: 开头
+    function bodyIsSse(text, contentType) {
+        if (contentType && String(contentType).toLowerCase().indexOf('text/event-stream') !== -1) return true;
+        return /^\s*(event:|data:)/.test(String(text == null ? '' : text).slice(0, 4096));
+    }
+
+    function bodySseReasonText(asm) {
+        if (!asm) return '未知原因';
+        if (asm.reason === 'empty') return '事件流为空';
+        if (asm.reason === 'unknown-family') return '认不出协议族';
+        if (asm.reason === 'parse-error') return '事件数据解析失败';
+        return asm.message || asm.reason || '未知原因';
+    }
+
+    // SSE 事件数（"由 N 个事件组装"标注用）
+    function bodySseEventCount(text) {
+        var S = window.ViewerSse;
+        if (!S || typeof S.parseSseEvents !== 'function') return 0;
+        try { return S.parseSseEvents(text).length; } catch (e) { return 0; }
+    }
+
+    function bodySafeJson(value) {
+        try { return JSON.stringify(value, null, 2); } catch (e) { return String(value); }
+    }
+
+    // ---- 族专用时间线：IR → DOM（摘要卡 / 消息卡 / 工具清单 / 截断标记）----
+    function renderFamilyTimeline(container, ir, opts) {
+        var o = opts || {};
+        container.textContent = '';
+        if (!ir) {
+            container.appendChild(el('p', 'empty-note', '无法解析出该协议的报文内容'));
+            return;
+        }
+        var wrap = el('div', 'fam-timeline');
+        // 族名（IR 的 title，如 "Anthropic Messages"）——让人一眼知道这份视图按哪族解析
+        if (ir.title) wrap.appendChild(el('p', 'fam-seg-label', '协议族：' + ir.title));
+        // 摘要卡：一行徽标（kind 决定配色：usage 绿 / model 蓝 / stop 黄）
+        if (ir.summary && ir.summary.length) {
+            var sum = el('div', 'fam-summary');
+            ir.summary.forEach(function (s) {
+                var cls = 'badge';
+                if (s.kind === 'usage' || s.kind === 'usageTotal') cls += ' badge-ok';
+                else if (s.kind === 'model') cls += ' badge-accent';
+                else if (s.kind === 'stop') cls += ' badge-warn';
+                sum.appendChild(el('span', cls, s.label + '：' + s.value));
+            });
+            wrap.appendChild(sum);
+        }
+        // 消息块：role 徽标 + 段
+        var blocks = ir.blocks || [];
+        blocks.forEach(function (b) {
+            var card = el('div', 'fam-block');
+            card.appendChild(el('span', 'fam-role fam-role-' + String(b.role || 'user'), String(b.role || 'user')));
+            var segs = el('div', 'fam-segs');
+            (b.segments || []).forEach(function (sg) { segs.appendChild(renderFamilySegment(sg)); });
+            card.appendChild(segs);
+            wrap.appendChild(card);
+        });
+        if (!blocks.length) {
+            wrap.appendChild(el('p', 'empty-note', '该报文未解析出消息块'));
+        }
+        // 工具清单：折叠区（函数名 + 描述摘要；schema 折叠高亮）
+        if (ir.tools && ir.tools.length) {
+            var det = el('details', 'fam-fold fam-tools');
+            det.appendChild(el('summary', '', '工具清单（' + ir.tools.length + '）'));
+            ir.tools.forEach(function (t) {
+                var item = el('div', 'fam-tool-item');
+                item.appendChild(el('code', 'fam-tool-name', t.name || ''));
+                if (t.description) item.appendChild(el('span', 'fam-tool-desc', t.description));
+                if (t.schema) {
+                    var sd = el('details', 'fam-fold');
+                    sd.appendChild(el('summary', '', 'schema'));
+                    sd.appendChild(buildFamJson(t.schema));
+                    item.appendChild(sd);
+                }
+                det.appendChild(item);
+            });
+            wrap.appendChild(det);
+        }
+        // 解析告警
+        (ir.notices || []).forEach(function (n) {
+            wrap.appendChild(el('p', 'fam-notice', n));
+        });
+        // 截断：末尾标记 + 「在原文 tab 查看完整字节」入口
+        if (ir.truncated) {
+            var tr = el('p', 'fam-truncated', '内容被截断（已显示前 ' + blocks.length + ' 条消息）');
+            if (typeof o.onShowRaw === 'function') {
+                var btn = el('button', 'btn-sm', '在原文 tab 查看完整字节');
+                btn.type = 'button';
+                btn.addEventListener('click', o.onShowRaw);
+                tr.appendChild(document.createTextNode(' '));
+                tr.appendChild(btn);
+            }
+            wrap.appendChild(tr);
+        }
+        container.appendChild(wrap);
+    }
+
+    // 消息段：text 直出；thinking/reasoning 默认折叠；tool_use / tool_result 成卡；image 出来源
+    function renderFamilySegment(sg) {
+        var kind = (sg && sg.kind) || 'text';
+        if (kind === 'text') {
+            return el('div', 'fam-seg fam-seg-text', sg && sg.text !== undefined ? String(sg.text) : '');
+        }
+        if (kind === 'thinking' || kind === 'reasoning') {
+            var d = el('details', 'fam-fold');
+            var n = sg && sg.text ? String(sg.text).length : 0;
+            d.appendChild(el('summary', '', (kind === 'thinking' ? '思考过程' : '推理过程') + '（' + n + ' 字）'));
+            d.appendChild(el('div', 'fam-seg-text', sg && sg.text ? String(sg.text) : ''));
+            return d;
+        }
+        if (kind === 'tool_use') {
+            var c = el('div', 'fam-seg fam-tool');
+            c.appendChild(el('span', 'fam-seg-label', '工具调用'));
+            c.appendChild(el('code', 'fam-tool-name', (sg && sg.name) || ''));
+            if (sg && sg.toolUseId) c.appendChild(el('span', 'fam-tool-id', sg.toolUseId));
+            if (sg && sg.input !== undefined && sg.input !== null) {
+                var d2 = el('details', 'fam-fold');
+                d2.appendChild(el('summary', '', '参数'));
+                d2.appendChild(buildFamJson(sg.input));
+                c.appendChild(d2);
+            }
+            return c;
+        }
+        if (kind === 'tool_result') {
+            var c2 = el('div', 'fam-seg fam-tool');
+            c2.appendChild(el('span', 'fam-seg-label', '工具返回'));
+            if (sg && sg.toolUseId) c2.appendChild(el('span', 'fam-tool-id', sg.toolUseId));
+            var content = sg && sg.content !== undefined && sg.content !== null ? sg.content : '';
+            if (typeof content === 'string') {
+                if (content.length > 200) {
+                    var d3 = el('details', 'fam-fold');
+                    d3.appendChild(el('summary', '', '返回内容（' + content.length + ' 字）'));
+                    d3.appendChild(el('div', 'fam-seg-text', content));
+                    c2.appendChild(d3);
+                } else {
+                    c2.appendChild(el('div', 'fam-seg-text', content));
+                }
+            } else {
+                c2.appendChild(buildFamJson(content));
+            }
+            return c2;
+        }
+        if (kind === 'image') {
+            var c3 = el('div', 'fam-seg fam-tool');
+            c3.appendChild(el('span', 'fam-seg-label', '图片'));
+            if (sg && sg.name) c3.appendChild(el('span', 'fam-tool-id', sg.name));
+            if (sg && sg.url) c3.appendChild(el('div', 'fam-seg-text', String(sg.url)));
+            return c3;
+        }
+        return el('div', 'fam-seg', '');
+    }
+
+    // 时间线里的 JSON 片段：语法高亮（独立类名 fam-json，**不用 cap-pre**：
+    // 后者是抓包页 body 段的既有类名，e2e 按 .cap-pre 精确定位 body 段内容，
+    // 多一份会让定位器命中多个元素）
+    function buildFamJson(value) {
+        var text;
+        try {
+            text = JSON.stringify(value, null, 2);
+        } catch (e) {
+            text = String(value);
+        }
+        var pre = el('pre', 'fam-json');
+        String(text).split('\n').forEach(function (line, i) {
+            if (i > 0) pre.appendChild(document.createTextNode('\n'));
+            var frags = tokenizeJsonLine(line);
+            if (frags) appendTokenFrags(pre, frags);
+            else pre.appendChild(document.createTextNode(line));
+        });
+        return pre;
+    }
+
+    // SSE 事件列表（组装失败时的降级展示，spec §7.6：给事件序列而不是空页）
+    function renderSseEventList(container, text) {
+        var S = window.ViewerSse;
+        if (!S || typeof S.parseSseEvents !== 'function') return;
+        var evs;
+        try { evs = S.parseSseEvents(text); } catch (e) { return; }
+        if (!evs || !evs.length) return;
+        var box = el('div', 'fam-events');
+        box.appendChild(el('p', 'fam-seg-label', '事件序列（' + evs.length + ' 个）'));
+        evs.slice(0, 50).forEach(function (ev) {
+            var name = ev.event || (ev.json && ev.json.type) || '未知事件';
+            var row = el('div', 'fam-event');
+            row.appendChild(el('span', 'fam-event-name', String(name)));
+            box.appendChild(row);
+        });
+        if (evs.length > 50) box.appendChild(el('p', 'fam-seg-label', '（仅显示前 50 个事件）'));
+        container.appendChild(box);
+    }
+
+    // ---- 原文视图：按原文换行位置精确切片（spec §7.8：不 pretty）----
+    // 大文本用行起点偏移数组（Uint32Array，每行 4B）+ 虚拟滚动
+    // → 内存 ≈ 文本本体 + 偏移数组，不预切全量行数组（避免"文本 + 行数组"双份内存）
+    function buildLineOffsets(s) {
+        var count = 1;
+        for (var i = 0; i < s.length; i++) if (s.charCodeAt(i) === 10) count++;
+        var offs = new Uint32Array(count + 1);
+        var k = 0;
+        var pos = 0;
+        for (var j = 0; j < s.length; j++) {
+            if (s.charCodeAt(j) === 10) { offs[k++] = pos; pos = j + 1; }
+        }
+        offs[k] = pos;      // 最后一行起点
+        offs[count] = s.length; // 哨兵：末行结束位置
+        return { count: count, at: function (i) { return offs[i]; } };
+    }
+
+    function mountRawTextView(container, text) {
+        var s = String(text == null ? '' : text);
+        if (s.length <= 64 * 1024) {
+            container.appendChild(el('pre', 'fam-raw', s));
+            return null;
+        }
+        var idx = buildLineOffsets(s);
+        return mountVirtualText(container, {
+            lineCount: idx.count,
+            getLine: function (i) {
+                var start = idx.at(i);
+                var end = (i + 1 < idx.count) ? idx.at(i + 1) - 1 : s.length;
+                return end > start ? s.slice(start, end) : '';
+            }
+        });
+    }
+
+    // ---- 大 body 的 JSON 逻辑行索引（增量路径，spec §7.13 + Ruling 8）----
+    // 不用 JSON.parse + JSON.stringify 全量格式化（对象树 + 缩进串双重放大）：
+    // 用扫描器的逻辑行消费器 toLogicalLines(text, {maxLines}) 逐段产出。
+    // 每次扩扫上限翻倍 → 扫描总代价 O(n)；已产出的行文本按序保留（内存与 body 同量级）
+    // → 可拖动滚动条随机跳到任意 pretty 位置，且渲染与全量路径**逐字一致**
+    // （不得用 srcStart/srcEnd 切片重拼 pretty 行：数字归一与空格都对不上）。
+    // 保留文本总量超预算 → 只存行号不存文本，降级为顺序增量加载（滚到哪里扫到哪里）。
+    function createJsonIndex(text) {
+        return {
+            text: text,
+            texts: [],       // 已保留的行文本（正常模式：索引即行号；降级模式：窗口内）
+            from: 0,         // texts[0] 对应的行号
+            count: 0,        // 已知总行数
+            consumed: 0,     // 已扫过的原文字节数（估算总行数用）
+            complete: false, // 是否已扫完全文
+            truncated: false,// 原文本身非法/未闭合
+            limit: 0,        // 当前扫描的 maxLines
+            degraded: false  // 超预算 → 顺序增量加载
+        };
+    }
+
+    // 扫到至少 target 行；返回是否有进展
+    function jsonIndexScan(idx, target) {
+        var S = window.ViewerJsonScan;
+        if (!S || typeof S.toLogicalLines !== 'function') return false;
+        var want = Math.max(target + 1, idx.limit * 2 || 1000);
+        var res = S.toLogicalLines(idx.text, { maxLines: want });
+        var lines = res.lines || [];
+        var texts = new Array(lines.length);
+        var bytes = 0;
+        var consumed = 0;
+        for (var i = 0; i < lines.length; i++) {
+            texts[i] = lines[i].text;
+            bytes += texts[i].length;
+            if (typeof lines[i].srcEnd === 'number') consumed = lines[i].srcEnd;
+        }
+        idx.limit = want;
+        idx.count = texts.length;
+        idx.consumed = consumed;
+        idx.complete = !res.partial;
+        idx.truncated = !!res.truncated;
+        if (bytes > BODY_JSON_BUDGET) {
+            // 超预算：只留最近一段窗口的行文本（顺序增量加载，不支持拖动跳转）
+            var keep = Math.min(texts.length, BODY_JSON_WINDOW);
+            idx.from = texts.length - keep;
+            idx.texts = texts.slice(idx.from);
+            idx.degraded = true;
+        } else {
+            idx.from = 0;
+            idx.texts = texts;
+        }
+        return true;
+    }
+
+    // 总行数估算（spec §7.13.4）：已扫字节 / 已出行数 → 平均行长；未扫完时按剩余字节外推
+    function jsonIndexEstimate(idx) {
+        if (idx.complete) return idx.count;
+        if (!idx.count || !idx.consumed) return idx.count + 200;
+        var avg = idx.consumed / idx.count;
+        var est = Math.ceil(idx.text.length / avg);
+        return Math.max(idx.count, est);
+    }
+
+    // JSON 档（增量扫描 + 虚拟滚动）：行数随扫描推进增长；未扫区域按估算占位
+    function mountJsonIndexView(container, text) {
+        var idx = createJsonIndex(text);
+        jsonIndexScan(idx, 200); // 首屏：先扫出可见窗附近
+        var view = null;
+        var opts = {
+            lineCount: jsonIndexEstimate(idx),
+            getLine: function (i) {
+                var k = i - idx.from;
+                if (k < 0 || k >= idx.texts.length) return null;
+                return idx.texts[k];
+            },
+            highlight: tokenizeJsonLine,
+            onNeedMore: function (start, count) {
+                if (idx.complete && !idx.degraded) return;
+                jsonIndexScan(idx, start + count);
+                opts.lineCount = jsonIndexEstimate(idx);
+                renderNotes(); // 降级可能在滚动途中才触发 → 提示要跟着重画
+                if (view) view.render();
+            }
+        };
+        // 提示区独立于虚拟滚动容器：扫描推进后重画（不重画会漏掉途中才出现的降级提示）
+        var noteBox = el('div', 'fam-notices');
+        function renderNotes() {
+            noteBox.textContent = '';
+            if (idx.truncated) {
+                noteBox.appendChild(el('p', 'fam-notice', '正文不是完整 JSON（可能已被截断），以上按可解析部分显示'));
+            }
+            if (idx.degraded) {
+                noteBox.appendChild(el('p', 'fam-notice', '内容过大，已切换为顺序加载（滚到哪里扫到哪里）'));
+            }
+        }
+        view = mountVirtualText(container, opts);
+        renderNotes();
+        container.appendChild(noteBox);
+        return view;
+    }
+
+    // JSON 档的通用渲染：小体量直接 pretty + 行内高亮；大体量走增量扫描 + 虚拟滚动
+    function mountJsonTextView(container, text) {
+        var s = String(text == null ? '' : text);
+        if (s.length <= BODY_JSON_INLINE_MAX) {
+            var lines = tryPrettyLines(s, CAP_JSON_PRETTY_MAX);
+            if (lines) {
+                container.appendChild(buildHighlightedPre(lines.join('\n')));
+                return null;
+            }
+        }
+        return mountJsonIndexView(container, s);
+    }
+
+    // ---- 三档 tab 框架 ----
+    // opts = { text, side, truncated, familyHint, familyKey, endpointProtocol, backendProtocol,
+    //           contentType, jsonPanel, rawPanel }
+    //   jsonPanel / rawPanel：可选，调用方自定义该档内容（缺省用通用实现）
+    function renderBodyTabs(container, opts) {
+        var o = opts || {};
+        var text = typeof o.text === 'string' ? o.text : '';
+        var side = o.side || 'response';
+        var truncated = !!o.truncated;
+        var key = o.familyKey || '';
+        var hint = o.familyHint || (key ? (bodyFamilyChoice[key] || '') : '') || '';
+        var isResponseSide = (side === 'response' || side === 'clientResponse');
+        var sse = isResponseSide && bodyIsSse(text, o.contentType);
+        var asm = null; // SSE 组装结果（响应侧 SSE 才产出）
+
+        var wrap = el('div', 'body-tabs');
+        var bar = el('div', 'body-tab-bar');
+        var note = el('span', 'body-tab-note');
+        wrap.appendChild(bar);
+        wrap.appendChild(note);
+        container.appendChild(wrap);
+
+        var panels = {};
+        var built = {};
+
+        function panelFor(name) {
+            if (!panels[name]) {
+                var p = el('div', 'body-tab-panel');
+                p.setAttribute('data-tab', name);
+                panels[name] = p;
+                wrap.appendChild(p);
+            }
+            return panels[name];
+        }
+
+        function assemble() {
+            if (!sse) return null;
+            if (asm) return asm;
+            var S = window.ViewerSse;
+            asm = (S && typeof S.assembleSse === 'function')
+                ? S.assembleSse(text, { truncated: truncated })
+                : { ok: false, reason: 'no-sse-module' };
+            return asm;
+        }
+
+        function currentFamily() {
+            if (hint) return hint;
+            if (sse) {
+                var a = assemble();
+                return (a && a.ok && a.family) ? a.family : '';
+            }
+            return detectBodyFamily(text, o) || '';
+        }
+
+        function buildStructured(p) {
+            p.textContent = '';
+            var F = window.ViewerFamilies;
+            if (!F) {
+                p.appendChild(el('p', 'fam-notice', '族解析器不可用（浏览器共享模块未加载）'));
+                return;
+            }
+            if (sse) {
+                var a = assemble();
+                if (!a || !a.ok) {
+                    p.appendChild(el('p', 'fam-notice', '事件流无法组装为结构化视图：' + bodySseReasonText(a)));
+                    renderSseEventList(p, text);
+                    return;
+                }
+                renderFamilyTimeline(p, F.parseResponseFamily(a.family, a.result), { onShowRaw: function () { activate('raw'); } });
+                return;
+            }
+            var fam = currentFamily();
+            if (!fam) {
+                // 认不出族：不隐藏本档，给手动选择器
+                p.appendChild(el('p', 'fam-notice', '无法自动识别协议族，请手动选择'));
+                p.appendChild(buildFamilySelect());
+                return;
+            }
+            var ir = (side === 'request' || side === 'upstreamRequest')
+                ? F.parseRequestFamily(fam, text)
+                : F.parseResponseFamily(fam, text);
+            renderFamilyTimeline(p, ir, { onShowRaw: function () { activate('raw'); } });
+        }
+
+        function buildJson(p) {
+            p.textContent = '';
+            if (sse) {
+                var a = assemble();
+                if (!a || !a.ok) {
+                    p.appendChild(el('p', 'fam-notice', '事件流组装失败，JSON 档不可用：' + bodySseReasonText(a)));
+                    return;
+                }
+                note.textContent = '由 ' + bodySseEventCount(text) + ' 个事件组装';
+                mountJsonTextView(p, bodySafeJson(a.result)); // 组装结果（非流式形态，与响应体同构）
+                return;
+            }
+            if (typeof o.jsonPanel === 'function') { o.jsonPanel(p); return; }
+            mountJsonTextView(p, text);
+        }
+
+        function buildRaw(p) {
+            p.textContent = '';
+            if (typeof o.rawPanel === 'function') { o.rawPanel(p); return; }
+            mountRawTextView(p, text);
+        }
+
+        function buildFamilySelect() {
+            var box = el('div', 'fam-family-pick');
+            box.appendChild(el('span', 'fam-seg-label', '协议族'));
+            var sel = el('select', 'fam-family-select');
+            sel.setAttribute('aria-label', '选择协议族');
+            BODY_FAMILY_CHOICES.forEach(function (c) {
+                var opt = el('option', '', c.label);
+                opt.value = c.id;
+                sel.appendChild(opt);
+            });
+            sel.value = hint;
+            sel.addEventListener('change', function () {
+                hint = sel.value;
+                if (key) bodyFamilyChoice[key] = hint;
+                built.structured = false;
+                activate('structured');
+            });
+            box.appendChild(sel);
+            return box;
+        }
+
+        function activate(name) {
+            Object.keys(panels).forEach(function (k) {
+                if (k === name) panels[k].removeAttribute('hidden');
+                else panels[k].setAttribute('hidden', '');
+            });
+            Object.keys(buttons).forEach(function (k) {
+                buttons[k].className = 'body-tab' + (k === name ? ' is-active' : '');
+                buttons[k].setAttribute('aria-pressed', k === name ? 'true' : 'false');
+            });
+            if (built[name]) return;
+            built[name] = true;
+            var p = panelFor(name);
+            p.textContent = '';
+            if (name === 'structured') buildStructured(p);
+            else if (name === 'json') buildJson(p);
+            else buildRaw(p);
+        }
+
+        var buttons = {};
+        BODY_TAB_NAMES.forEach(function (t) {
+            var b = el('button', 'body-tab', t.label);
+            b.type = 'button';
+            b.setAttribute('data-tab', t.key);
+            b.setAttribute('aria-pressed', 'false');
+            b.addEventListener('click', function () { activate(t.key); });
+            buttons[t.key] = b;
+            bar.appendChild(b);
+        });
+
+        // 默认档：认得出族（或用户手动指定）→ 结构化；否则 JSON
+        // SSE 侧以「组装成功」为可识别信号（组装失败时 JSON 档也无内容 → 留在 JSON 档）
+        var first = 'json';
+        if (hint) first = 'structured';
+        else if (sse) { var a0 = assemble(); first = (a0 && a0.ok) ? 'structured' : 'json'; }
+        else if (currentFamily()) first = 'structured';
+        activate(first);
+        return {
+            activate: activate,
+            setFamily: function (f) {
+                hint = f || '';
+                if (key) bodyFamilyChoice[key] = hint;
+                built.structured = false;
+                activate('structured');
+            }
+        };
+    }
+
+    // ---- 大 body 独立页（/_admin/capture/body?id=&file=&side=）----
+    var bodyBlock = document.getElementById('body-block');
+    var bodySource = document.getElementById('body-source');
+    var bodySize = document.getElementById('body-size');
+    var bodyTrunc = document.getElementById('body-trunc');
+    var bodyBack = document.getElementById('body-back');
+    var bodyError = document.getElementById('body-error');
+    var bodyEmpty = document.getElementById('body-empty');
+    var bodyTabsHost = document.getElementById('body-tabs');
+    var bodyConfigPoller = null;
+    var bodyEpoch = 0;
+
+    function bodySideLabel(side) {
+        if (side === 'request') return '请求体';
+        if (side === 'upstreamRequest') return '上游请求体';
+        if (side === 'clientResponse') return '客户端响应体';
+        return '响应体';
+    }
+
+    function bodySetError(msg) {
+        bodyError.textContent = msg;
+        show(bodyError);
+        hide(bodyEmpty);
+    }
+
+    function bodyClearError() {
+        bodyError.textContent = '';
+        hide(bodyError);
+    }
+
+    function bodySetEmpty(msg) {
+        bodyEmpty.textContent = msg;
+        show(bodyEmpty);
+        hide(bodyError);
+    }
+
+    // 404 的三种语义（未收尾 / 未落盘 / 旧格式）+ 残缺行无正文
+    function bodyMissingReason(code, message) {
+        if (code === 'record not in memory and file not finalized') {
+            return '该记录所在的抓包文件尚未收尾，抓包窗口停止后即可查看。';
+        }
+        if (code === 'record not written') {
+            return '该记录未落盘（抓包写队列满时会被丢弃），只能查看内存中的内容。';
+        }
+        if (code === 'captureFile missing') {
+            return '未找到该条记录：它不在服务端的内存缓冲里，也没有落盘文件名可查（旧格式记录或未给出 file 参数时都会走到这里）——请到归档页按文件名查找。';
+        }
+        if (code === 'body unavailable') {
+            return '该侧正文不可用（归档中的残缺行只保留了元数据，没有正文）。';
+        }
+        if (message) return message;
+        return '未找到该条记录的正文。';
+    }
+
+    function bodyEnterLogin() {
+        if (bodyConfigPoller) { bodyConfigPoller.stop(); bodyConfigPoller = null; }
+        hide(bodyBlock);
+        show(authCard);
+        passwordInput.focus();
+    }
+
+    function ensureBodyConfigPoller() {
+        if (bodyConfigPoller) bodyConfigPoller.stop();
+        bodyConfigPoller = startConfigPoller(5000, function () {
+            show(bodyBlock);
+            renderSudo();
+        }, function () {
+            hide(bodyBlock);
+        });
+    }
+
+    function bodyBackHref() {
+        var ref = document.referrer || '';
+        if (ref.indexOf(location.origin + '/_admin') === 0) return ref;
+        return '/_admin/capture';
+    }
+
+    async function loadBodyPage() {
+        var gen = ++bodyEpoch;
+        var params = new URLSearchParams(location.search);
+        var id = params.get('id') || '';
+        var file = params.get('file') || '';
+        var side = params.get('side') || 'response';
+        bodyTabsHost.textContent = '';
+        bodyClearError();
+        hide(bodyEmpty);
+        hide(bodyTrunc);
+        bodySource.textContent = '';
+        bodySize.textContent = '';
+        if (!id) {
+            bodySetEmpty('缺少定位参数（id）：请从抓包页或归档页进入本页面。');
+            return;
+        }
+        var url = '/_admin/api/capture/body?id=' + encodeURIComponent(id)
+            + (file ? '&file=' + encodeURIComponent(file) : '')
+            + '&side=' + encodeURIComponent(side);
+        var resp;
+        try {
+            resp = await fetch(url); // 同源请求，自动带 admin/sudo Cookie
+        } catch (e) {
+            if (gen === bodyEpoch) bodySetError('抓包正文拉取失败：' + e.message);
+            return;
+        }
+        if (gen !== bodyEpoch) return;
+        if (resp.status === 401) { bodyEnterLogin(); return; }
+        if (resp.status === 403) {
+            bodySetError('需要 sudo 提权后才能查看抓包正文。');
+            openSudoModal();
+            return;
+        }
+        if (!resp.ok) {
+            var msg = '抓包正文拉取失败（HTTP ' + resp.status + '）。';
+            try {
+                var j = JSON.parse(await resp.text());
+                msg = bodyMissingReason(j && j.error, j && j.message);
+            } catch (e) { /* 非 JSON 错误体：用默认文案 */ }
+            bodySetError(msg);
+            return;
+        }
+        var text = await resp.text();
+        if (gen !== bodyEpoch) return;
+        var truncated = resp.headers.get('X-Capture-Truncated') === '1';
+        var bytes = Number(resp.headers.get('X-Capture-Bytes')) || text.length;
+        bodySource.textContent = '记录 #' + id + (file ? ' · ' + file : '') + ' · ' + bodySideLabel(side);
+        bodySize.textContent = fmtBytes(bytes);
+        if (truncated) show(bodyTrunc);
+        bodyBack.setAttribute('href', bodyBackHref());
+        renderBodyTabs(bodyTabsHost, {
+            text: text,
+            side: side,
+            truncated: truncated,
+            familyHint: params.get('family') || '',
+            familyKey: 'body:' + id + ':' + side
+        });
+    }
+
+    function initBodyPage() {
+        resumeBodyPage();
+    }
+
+    function resumeBodyPage() {
+        hide(authCard);
+        hide(globalError);
+        show(bodyBlock);
+        ensureBodyConfigPoller();
+        loadBodyPage();
     }
 
     // --- 区块 13：高峰时段状态面板（peak.bindings 只读展示 + 赦免/撤销操作） ---
@@ -5460,6 +6360,7 @@ try {
         if (c) c.style.paddingBottom = '';
         if (ADMIN_MODE === 'log') initLogPage();
         else if (ADMIN_MODE === 'archive') initArchivePage();
+        else if (ADMIN_MODE === 'body') initBodyPage();
         else initCapturePage();
     }
 })();

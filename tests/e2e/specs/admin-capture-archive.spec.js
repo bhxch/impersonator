@@ -255,3 +255,130 @@ test('归档页：空关键词/未提权搜索/清单失败/取页重试/旧选�
     await expect(page.locator('#archive-entries .jv-line:visible')).toHaveCount(0);
     await page.unroute('**/_admin/api/capture/files');
 });
+
+// Task 17：大 body 独立页（/_admin/capture/body?id=&file=&side=）与 body 段三档 tab。
+// 造数：开窗 → 打一条请求 → 落盘收尾（每个用例各落一个文件，互不串味）。
+// 注意：本用例**不开抓包页**（抓包页轮询 /api/capture/stream 会把记录塞进服务端内存缓冲，
+// 被后续 spec 的「页 B 卡片计数」看见——跨 spec 串味）；归档页不轮询流，安全。
+
+// 造数：一条请求（指定路径与 body）→ 落盘收尾；返回落盘文件名
+async function seedOneRecord(page, reqPath, body, opts) {
+    const o = opts || {};
+    const capRes = await page.request.post('/_admin/api/capture', { data: { durationMin: 5 } });
+    expect(capRes.status()).toBe(200);
+    const res = await api.post(`${PROXY}${reqPath}`, {
+        headers: { authorization: 'Bearer inbound-e2e-token', 'content-type': 'application/json' },
+        data: body,
+    });
+    expect(res.status()).toBe(o.status || 200);
+    await page.waitForTimeout(300); // 响应已结算 → 服务端 ingest 紧随其后 → 稍候再落盘
+    const flushRes = await page.request.post('/_admin/api/capture/flush');
+    expect(flushRes.status()).toBe(200);
+    const flushed = (await flushRes.json()).flushed;
+    expect(flushed && flushed.name).toMatch(/^capture-\d{8}-\d+\.zst$/);
+    return flushed;
+}
+
+// 归档列表取某文件的记录条目（正文按 (file, id) 定位）
+async function archiveEntriesOf(page, file) {
+    const res = await page.request.get(
+        `/_admin/api/capture/archive?file=${encodeURIComponent(file)}&offset=0&limit=50`);
+    expect(res.status()).toBe(200);
+    return (await res.json()).entries;
+}
+
+// 大 body 独立页：百万级正文必须虚拟滚动（DOM 行数远小于总行数），且截断要明示。
+// 夹具：mock 的 /__big?kb=3072 返回 ~3MB JSON，抓包按 CAPTURE_MAX_BODY(1MB) 截断落盘。
+test('大 body 独立页：虚拟滚动渲染且行数远小于总量', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const flushed = await seedOneRecord(page, '/mock/v1/__big?kb=3072',
+        { model: 'claude-big-e2e', messages: [] });
+    const entries = await archiveEntriesOf(page, flushed.name);
+    expect(entries.length).toBe(1);
+    const rec = entries[0];
+
+    await page.goto(`/_admin/capture/body?id=${rec.id}&file=${encodeURIComponent(flushed.name)}&side=response`);
+
+    // 顶栏：来源（记录 id）+ 体量 + 截断标记（截断必须明示，不静默给半截正文）
+    await expect(page.locator('#body-source')).toContainText('#' + rec.id);
+    await expect(page.locator('#body-size')).toContainText(/\d/);
+    await expect(page.locator('#body-trunc')).toBeVisible();
+    await expect(page.locator('#body-error')).toBeHidden();
+
+    // 三档 tab 在位
+    await expect(page.locator('.body-tab')).toHaveCount(3);
+
+    // JSON 档：增量扫描 + 虚拟滚动（DOM 行数远小于总量——大 body 不得整段进 DOM）
+    await page.locator('.body-tab', { hasText: 'JSON' }).click();
+    const jsonPanel = page.locator('.body-tab-panel[data-tab="json"]');
+    await expect(jsonPanel.locator('.jv-scroller')).toBeVisible({ timeout: 30_000 });
+    const rows = await jsonPanel.locator('.jv-line').count();
+    expect(rows).toBeGreaterThan(5);
+    expect(rows, '大 body 必须虚拟化：DOM 行数应远小于总行数').toBeLessThan(300);
+
+    // 原文档：按原文换行位置切片（此处正文是 minified 单行 → 只有一行，也不整段进 DOM）
+    await page.locator('.body-tab', { hasText: '原文' }).click();
+    const rawPanel = page.locator('.body-tab-panel[data-tab="raw"]');
+    await expect(rawPanel.locator('.jv-scroller')).toBeVisible({ timeout: 30_000 });
+    expect(await rawPanel.locator('.jv-line').count()).toBeLessThan(300);
+});
+
+// 大 body 独立页的定位失败态：缺参数与找不到记录都要给明确文案（不得静默空页）
+test('大 body 独立页：缺参数与找不到记录都给出明确文案', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    // 无 id → 空态文案（不是白屏）
+    await page.goto('/_admin/capture/body');
+    await expect(page.locator('#body-empty')).toContainText('缺少定位参数');
+    await expect(page.locator('#body-error')).toBeHidden();
+    // id 指向不存在的记录 → 错误文案（说清为什么找不到、去哪找）
+    await page.goto('/_admin/capture/body?id=999999&side=response');
+    await expect(page.locator('#body-error')).toContainText('未找到');
+    await expect(page.locator('#body-empty')).toBeHidden();
+});
+
+// body 段三档 tab：结构化 | JSON | 原文
+// 抓一条 Anthropic 形态请求（/mock/anthropic 端点：入站 protocol=anthropic-compat → 必是
+// Anthropic 形态），展开记录详情 → 断言三档 tab 在位；默认「结构化」给族专用时间线，
+// 「JSON」给 pretty 形态，「原文」给未 pretty 的原始字节（逐字节等于发出的 body）。
+test('body 段三档 tab：结构化 / JSON / 原文', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const body = {
+        model: 'claude-anthropic-e2e',
+        max_tokens: 64,
+        system: '你是助手',
+        messages: [{ role: 'user', content: [{ type: 'text', text: '你好' }] }],
+    };
+    const flushed = await seedOneRecord(page, '/mock/anthropic', body);
+
+    await page.goto('/_admin/archive');
+    await page.locator('#archive-files .arc-file', { hasText: flushed.name })
+        .locator('.arc-file-name').click();
+    await expect(page.locator('#archive-entries .jv-line:visible')).toHaveCount(1);
+    await page.locator('#archive-entries .jv-line:visible').first().click();
+    await expect(page.locator('#archive-detail')).toContainText('请求体 requestBody');
+
+    const reqSec = page.locator('#archive-detail .cap-sec').filter({ hasText: '请求体 requestBody' });
+
+    // 三档 tab 在位
+    await expect(reqSec.locator('.body-tab')).toHaveCount(3);
+    await expect(reqSec.locator('.body-tab', { hasText: '结构化' })).toBeVisible();
+    await expect(reqSec.locator('.body-tab', { hasText: 'JSON' })).toBeVisible();
+    await expect(reqSec.locator('.body-tab', { hasText: '原文' })).toBeVisible();
+
+    // 默认停在「结构化」：族专用时间线（system 侧块 + user 消息卡）
+    await expect(reqSec.locator('.fam-timeline')).toBeVisible();
+    await expect(reqSec.locator('.fam-role-system')).toBeVisible();
+    await expect(reqSec.locator('.fam-role-user')).toBeVisible();
+    await expect(reqSec.locator('.fam-timeline')).toContainText('你好');
+
+    // 「JSON」档：pretty 形态（带换行缩进，语义与原文等值）
+    await reqSec.locator('.body-tab', { hasText: 'JSON' }).click();
+    const jsonText = await reqSec.locator('.cap-pre').textContent();
+    expect(jsonText).toContain('\n');
+    expect(JSON.parse(jsonText)).toEqual(body);
+
+    // 「原文」档：未 pretty 的原始字节（逐字节等于发出的 body）
+    await reqSec.locator('.body-tab', { hasText: '原文' }).click();
+    const rawText = await reqSec.locator('.fam-raw').textContent();
+    expect(rawText).toBe(JSON.stringify(body));
+});

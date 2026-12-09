@@ -375,7 +375,12 @@ describe('admin.html 静态校验', () => {
 
     it('HTML 不引用外部资源（零依赖契约）', () => {
         assert.ok(!/<link\b/i.test(html), '不得有外部 <link>');
-        assert.ok(!/<script[^>]*\bsrc=/i.test(html), '不得有外部 <script src>');
+        // 同源自带的浏览器共享模块（/_admin/viewer/*.js，随仓库走、无 CDN、无构建步骤）
+        // 不算外部依赖（Task 17 起三档 tab 的族解析器/增量扫描器走这条路）；
+        // 除此之外不得有任何 <script src>
+        const srcs = [...html.matchAll(/<script[^>]*\bsrc="([^"]*)"/gi)].map(m => m[1]);
+        const external = srcs.filter(u => !u.startsWith('/_admin/viewer/'));
+        assert.deepEqual(external, [], `不得引用外部脚本: ${external.join(', ')}`);
         assert.ok(!/\bsrc="(?!data:)[^"]*https?:/i.test(html), '不得引用外部 URL 资源');
     });
 });
