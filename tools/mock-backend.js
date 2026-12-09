@@ -17,13 +17,17 @@
 //      族识别只会落到 unknown 降级支路(测不到组装与族视图)。
 //   ② family="anthropic":Anthropic 真形态事件流 —— message_start / content_block_start /
 //      content_block_delta × count / content_block_stop / message_delta / message_stop,
-//      族识别与组装都走真实路径。可选字段:
+//      族识别与组装都走真实路径。字段形态对齐仓库自己的发射端(src/converter.js 的
+//      message_start / message_delta),故组装结果与真实 Anthropic message 逐字段同构。
+//      可选字段:
 //        count        增量条数(缺省 1)
 //        text         正文(按 count 段切开逐块下发,拼接后逐字节等于原文;缺省空串)
-//        usage        {inputTokens, outputTokens}(缺省 input=10、output=text 字符数)
+//        usage        {inputTokens, outputTokens}(缺省 input=10、output=text 字符数;
+//                     该值是 message_delta 里结算的最终输出 token 数)
 //        id / model   message_start 里的 id 与 model
 //        stopReason   message_delta 的结束原因(缺省 end_turn)
-//        unknownEvent 非空时额外补一个该名字的事件(组装器不认 → 产生"未纳入组装"告警)
+//        unknownEvent 非空时在流中段(content_block_stop 与 message_delta 之间)补一个该名字的
+//                     事件(组装器不认 → 产生"未纳入组装"告警,且后续事件仍被组装)
 //
 // 内建管理端点(/__ 前缀,不参与规则匹配,供测试断言):
 //   GET  /__health                → {ok:true}
@@ -86,6 +90,9 @@ function sseBlock(name, payload) {
 }
 
 // Anthropic 真形态事件流(族识别靠事件名,组装靠事件结构)
+// 字段形态对齐仓库自己的发射端(src/converter.js 的 message_start / message_delta):
+// message_start.message 带 type/stop_reason/stop_sequence,message_delta.delta 带 stop_sequence ——
+// 这些字段会原样进入组装结果,缺了就不是"真形态"了。
 function anthropicSseBlocks(sse) {
     const {
         count = 1,             // 增量条数(text 按此切段下发)
@@ -105,10 +112,14 @@ function anthropicSseBlocks(sse) {
         type: 'message_start',
         message: {
             id,
-            model,
+            type: 'message',
             role: 'assistant',
             content: [],
-            usage: { input_tokens: inputTokens, output_tokens: 0 },
+            model,
+            stop_reason: null,
+            stop_sequence: null,
+            // 起始 usage 是占位(与转换端同款):真正的输出 token 数随 message_delta 结算
+            usage: { input_tokens: inputTokens, output_tokens: 1 },
         },
     }));
     blocks.push(sseBlock('content_block_start', {
@@ -117,6 +128,7 @@ function anthropicSseBlocks(sse) {
         content_block: { type: 'text', text: '' },
     }));
     for (const piece of splitText(body, count)) {
+        if (!piece) continue;   // 空增量不发(真实流不发空的 text_delta)
         blocks.push(sseBlock('content_block_delta', {
             type: 'content_block_delta',
             index: 0,
@@ -124,16 +136,18 @@ function anthropicSseBlocks(sse) {
         }));
     }
     blocks.push(sseBlock('content_block_stop', { type: 'content_block_stop', index: 0 }));
+    if (unknownEvent) {
+        // 组装器不认的事件名 → 触发"未纳入组装"告警(消费方须明示,不得静默丢弃)。
+        // 位置放在流中段(content_block_stop 与 message_delta 之间):真实提供方不会在
+        // message_stop 之后还发事件;放中段还能证明"遇到不认的事件后组装器继续处理后续事件"。
+        blocks.push(sseBlock(unknownEvent, { type: unknownEvent }));
+    }
     blocks.push(sseBlock('message_delta', {
         type: 'message_delta',
-        delta: { stop_reason: stopReason },
+        delta: { stop_reason: stopReason, stop_sequence: null },
         usage: { output_tokens: outputTokens },
     }));
     blocks.push(sseBlock('message_stop', { type: 'message_stop' }));
-    if (unknownEvent) {
-        // 组装器不认的事件名 → 触发"未纳入组装"告警(消费方须明示,不得静默丢弃)
-        blocks.push(sseBlock(unknownEvent, { type: unknownEvent }));
-    }
     return blocks;
 }
 

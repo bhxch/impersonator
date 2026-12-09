@@ -287,6 +287,18 @@ async function archiveEntriesOf(page, file) {
     return (await res.json()).entries;
 }
 
+// 归档页打开某文件的唯一记录详情 → 返回该记录里指定 body 段的定位器
+// （secText 用段标题文字，如 '请求体 requestBody' / '响应体 responseBody'）
+async function openArchiveSec(page, file, secText) {
+    await page.goto('/_admin/archive');
+    await page.locator('#archive-files .arc-file', { hasText: file })
+        .locator('.arc-file-name').click();
+    await expect(page.locator('#archive-entries .jv-line:visible')).toHaveCount(1);
+    await page.locator('#archive-entries .jv-line:visible').first().click();
+    await expect(page.locator('#archive-detail')).toContainText(secText);
+    return page.locator('#archive-detail .cap-sec').filter({ hasText: secText });
+}
+
 // 大 body 独立页：百万级正文必须虚拟滚动（DOM 行数远小于总行数），且截断要明示。
 // 夹具：mock 的 /__big?kb=3072 返回 ~3MB JSON，抓包按 CAPTURE_MAX_BODY(1MB) 截断落盘。
 test('大 body 独立页：虚拟滚动渲染且行数远小于总量', async ({ page }) => {
@@ -421,14 +433,7 @@ test('body 段三档 tab：结构化 / JSON / 原文', async ({ page }) => {
     };
     const flushed = await seedOneRecord(page, '/mock/anthropic', body);
 
-    await page.goto('/_admin/archive');
-    await page.locator('#archive-files .arc-file', { hasText: flushed.name })
-        .locator('.arc-file-name').click();
-    await expect(page.locator('#archive-entries .jv-line:visible')).toHaveCount(1);
-    await page.locator('#archive-entries .jv-line:visible').first().click();
-    await expect(page.locator('#archive-detail')).toContainText('请求体 requestBody');
-
-    const reqSec = page.locator('#archive-detail .cap-sec').filter({ hasText: '请求体 requestBody' });
+    const reqSec = await openArchiveSec(page, flushed.name, '请求体 requestBody');
 
     // 三档 tab 在位
     await expect(reqSec.locator('.body-tab')).toHaveCount(3);
@@ -461,39 +466,12 @@ test('body 段三档 tab：结构化 / JSON / 原文', async ({ page }) => {
 // 注意：**不开抓包页**（抓包页轮询 /api/capture/stream 会打开服务端内存缓冲的惰性窗口，
 // 记录进缓冲后会被后续 spec 的卡片计数断言看见——跨 spec 串味）；归档页不轮询流，安全。
 
-// 造数：一条 SSE 抓包记录（指定上游路径）→ 落盘收尾；返回落盘文件名
-async function seedSseRecord(page, reqPath) {
-    const capRes = await page.request.post('/_admin/api/capture', { data: { durationMin: 5 } });
-    expect(capRes.status()).toBe(200);
-    const res = await api.post(`${PROXY}${reqPath}`, {
-        headers: { authorization: 'Bearer inbound-e2e-token', 'content-type': 'application/json' },
-        data: { model: 'claude-sse-e2e', messages: [] },
-    });
-    expect(res.status()).toBe(200);
-    await page.waitForTimeout(300); // 响应已结算 → 服务端 ingest 紧随其后 → 稍候再落盘
-    const flushRes = await page.request.post('/_admin/api/capture/flush');
-    expect(flushRes.status()).toBe(200);
-    const flushed = (await flushRes.json()).flushed;
-    expect(flushed && flushed.name).toMatch(/^capture-\d{8}-\d+\.zst$/);
-    return flushed;
-}
-
-// 归档页打开某文件的唯一记录详情 → 返回「响应体 responseBody」段
-async function openArchiveResponseSec(page, file) {
-    await page.goto('/_admin/archive');
-    await page.locator('#archive-files .arc-file', { hasText: file })
-        .locator('.arc-file-name').click();
-    await expect(page.locator('#archive-entries .jv-line:visible')).toHaveCount(1);
-    await page.locator('#archive-entries .jv-line:visible').first().click();
-    await expect(page.locator('#archive-detail')).toContainText('响应体 responseBody');
-    return page.locator('#archive-detail .cap-sec').filter({ hasText: '响应体 responseBody' });
-}
-
 // SSE 响应体：结构化档给族专用时间线（Anthropic）+ usage 摘要徽标
 test('SSE 响应：结构化 tab 显示族专用时间线与 usage', async ({ page }) => {
     await loginAndSudo(page, creds);
-    const flushed = await seedSseRecord(page, '/mock/v1/sse-anthropic');
-    const sec = await openArchiveResponseSec(page, flushed.name);
+    const flushed = await seedOneRecord(page, '/mock/v1/sse-anthropic',
+        { model: 'claude-sse-e2e', messages: [] });
+    const sec = await openArchiveSec(page, flushed.name, '响应体 responseBody');
 
     // 响应体是 SSE → 三档 tab 在位；组装成功 → 默认落在「结构化」档
     await expect(sec.locator('.body-tab')).toHaveCount(3);
@@ -512,8 +490,9 @@ test('SSE 响应：结构化 tab 显示族专用时间线与 usage', async ({ pa
 // SSE 响应体三档语义：结构化=族时间线 / JSON=组装结果 / 原文=原始事件流
 test('SSE 响应：三档语义（结构化=族时间线 / JSON=组装结果 / 原文=原始事件流）', async ({ page }) => {
     await loginAndSudo(page, creds);
-    const flushed = await seedSseRecord(page, '/mock/v1/sse-anthropic');
-    const sec = await openArchiveResponseSec(page, flushed.name);
+    const flushed = await seedOneRecord(page, '/mock/v1/sse-anthropic',
+        { model: 'claude-sse-e2e', messages: [] });
+    const sec = await openArchiveSec(page, flushed.name, '响应体 responseBody');
 
     // 结构化档：族时间线（正文进消息卡，不是原始事件流）
     await expect(sec.locator('.fam-timeline')).toBeVisible();
@@ -524,11 +503,14 @@ test('SSE 响应：三档语义（结构化=族时间线 / JSON=组装结果 / �
     await sec.locator('.body-tab', { hasText: 'JSON' }).click();
     await expect(sec.locator('.body-tab-note')).toContainText('由 7 个事件组装');
     const assembled = JSON.parse(await sec.locator('.cap-pre').textContent());
+    // 逐字段钉住：真形态的 message 字段与仓库自己的发射端（src/converter.js）同构
     expect(assembled).toMatchObject({
+        type: 'message',
         role: 'assistant',
         content: [{ type: 'text', text: '预置SSE' }],
         usage: { input_tokens: 10, output_tokens: 5 },
         stop_reason: 'end_turn',
+        stop_sequence: null,
     });
     // 组装结果里不该残留原始事件流的事件名
     expect(JSON.stringify(assembled)).not.toContain('content_block_delta');
@@ -544,11 +526,13 @@ test('SSE 响应：三档语义（结构化=族时间线 / JSON=组装结果 / �
     expect(pieces.join('')).toBe('预置SSE');
 });
 
-// SSE 组装告警：组装器不认的事件不得静默丢弃，页面上要明示"未纳入组装"
-test('SSE 组装告警：未纳入组装的事件在页面上明示', async ({ page }) => {
+// SSE 组装告警：组装器不认的事件不得静默丢弃，页面上要明示"未纳入组装"；
+// 且不认的事件之后**仍继续组装**后续事件（未知事件在流中段，其后还有 message_delta/message_stop）
+test('SSE 组装告警：未纳入组装的事件在页面上明示，且后续事件仍被组装', async ({ page }) => {
     await loginAndSudo(page, creds);
-    const flushed = await seedSseRecord(page, '/mock/v1/sse-warn');
-    const sec = await openArchiveResponseSec(page, flushed.name);
+    const flushed = await seedOneRecord(page, '/mock/v1/sse-warn',
+        { model: 'claude-sse-e2e', messages: [] });
+    const sec = await openArchiveSec(page, flushed.name, '响应体 responseBody');
 
     // 族仍认得出（Anthropic），时间线照常渲染
     await expect(sec.locator('.fam-timeline')).toBeVisible();
@@ -558,6 +542,14 @@ test('SSE 组装告警：未纳入组装的事件在页面上明示', async ({ p
     await expect(sec.locator('.fam-notice')).toContainText('事件流告警');
     await expect(sec.locator('.fam-notice')).toContainText('mystery_event');
     await expect(sec.locator('.fam-notice')).toContainText('未纳入组装');
+
+    // 不认的事件之后仍继续组装：其后的 message_delta（结束原因 + usage）照样进结果
+    await expect(sec.locator('.fam-summary')).toContainText('结束原因：end_turn');
+    await expect(sec.locator('.fam-summary')).toContainText('Token：10 → 5');
+
+    // 原文档里该事件也在（组装只登记告警，不丢事件）
+    await sec.locator('.body-tab', { hasText: '原文' }).click();
+    expect(await sec.locator('.fam-raw').textContent()).toContain('event: mystery_event');
 });
 
 // SSE 组装纯函数：page.evaluate 直调浏览器全局（节点同源的共享模块）
