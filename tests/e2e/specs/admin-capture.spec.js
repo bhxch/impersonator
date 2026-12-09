@@ -309,6 +309,50 @@ test('body 超 64KB 落 ② 档:预览切片纯文本无着色 span + 逐字节�
     await expect(page.locator('#capture-status')).toContainText('已停止', { timeout: 10_000 });
 });
 
+// 非 JSON 大正文(>64KB 且 ≤2MB)的「查看全文」不得整份进 <pre>(spec §7.5 标红的
+// 「必须修掉的既有卡顿路径」)：旧实现把整份纯文本塞进一个 <pre>——默认 CAPTURE_MAX_BODY=1MB
+// 时任何超限 JSON 被截断后正是非法 JSON，正好落进这条路。断言走原文虚拟滚动：
+// 有 .jv-scroller、DOM 行数远小于总行数、且不再残留整份 <pre>。
+test('非 JSON 大正文:查看全文走虚拟滚动(不再整份进 <pre>)', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    await page.goto('/_admin');
+    await page.locator('#btn-capture').click();
+    await page.locator('#capture-minutes').fill('2');
+    await page.locator('#capture-start').click();
+    await expect(page.locator('#capture-status')).toContainText('运行中', { timeout: 10_000 });
+    await page.keyboard.press('Escape');
+    await page.goto('/_admin/capture');
+    await expect(page.locator('#cap-status')).toContainText('运行中', { timeout: 10_000 });
+
+    // 上游回 300KB 纯文本（text/plain，非 JSON）→ 抓包的响应体侧是非 JSON 大正文
+    await api.post(`${PROXY}/mock/v1/__text?kb=300`, {
+        headers: { authorization: 'Bearer inbound-e2e-token', 'content-type': 'application/json' },
+        data: { model: 'claude-text-body', messages: [] },
+    });
+    const card = page.locator('#cap-list .cap-item').filter({ hasText: 'claude-text-body' }).first();
+    await expect(card).toBeVisible({ timeout: 15_000 });
+    await card.locator('.cap-expand').click();
+    const sec = card.locator('.cap-sec').filter({ hasText: '响应体 responseBody' });
+    await expect(sec).toContainText('响应体 responseBody');
+
+    // 默认落在 JSON 档：64KB 预览 + 「查看全文」钮
+    const fullBtn = sec.locator('button', { hasText: '查看全文' });
+    await expect(fullBtn).toBeVisible({ timeout: 10_000 });
+    await fullBtn.click();
+
+    // 走原文虚拟滚动：可视窗内只渲染少量行，且整份 <pre> 不再存在
+    await expect(sec.locator('.jv-scroller')).toBeVisible({ timeout: 15_000 });
+    const rows = await sec.locator('.jv-line').count();
+    expect(rows, '非 JSON 大正文必须虚拟化：DOM 行数应远小于总行数').toBeLessThan(300);
+    expect(await sec.locator('.cap-pre').count(), '不得再有整份 <pre>（旧实现的卡顿路径）').toBe(0);
+
+    // 收尾:停表恢复关闭态(不向后续 spec 泄漏运行态)
+    await page.goto('/_admin');
+    await page.locator('#btn-capture').click();
+    await page.locator('#capture-stop').click();
+    await expect(page.locator('#capture-status')).toContainText('已停止', { timeout: 10_000 });
+});
+
 // 通用虚拟滚动视图(mountVirtualText)的惰性取行契约:getLine 返回 null = 该行尚未扫到
 // → 渲染占位「…」并回调 onNeedMore(起始行号, 缺行数);消费方补齐数据后调 render() 即补实。
 // 走页面测试钩子(window.__captureViewer,spec §7.9)直调 DOM 层函数,不依赖抓包链路。

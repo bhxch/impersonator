@@ -4295,11 +4295,14 @@ try {
         return sec;
     }
 
-    // JSON 档的既有分级渲染（Task 15 现状，语义勿改）：
+    // JSON 档的分级渲染：
     // 默认折叠展示前 64KB 预览（切片不 parse，原文展示）；>64KB 出
     // "完整 N，点击查看全文"按钮——JSON ≤10MB（CAP_JSON_PRETTY_MAX）点击接虚拟滚动
-    // 查看器（pretty 行数组，行数不受限，只渲染可视窗），非 JSON ≤2MB（CAP_FULL_HARD）
-    // 仍全文 <pre>（Task 15 现状），>2MB 非 JSON / >10MB 改下载出口（全文不进 DOM）
+    // 查看器（pretty 行数组，行数不受限，只渲染可视窗）；
+    // 非 JSON / 已被截断成非法 JSON 的 ≤2MB（CAP_FULL_HARD）→ **原文虚拟滚动视图**
+    // （不再整份进 <pre>：spec §7.5「必须修掉的既有卡顿路径」——默认 CAPTURE_MAX_BODY=1MB
+    // 时任何超限 JSON 被截断后正是非法 JSON，正好落进这条路）；
+    // >2MB 非 JSON / >10MB 改下载出口（全文不进 DOM）
     function buildJsonBodyPanel(area, full, e, side, totalBytes) {
         var total = full.length;
         var previewBox = el('div'); // 预览 / 查看器区（点击「查看全文」时整体替换）
@@ -4353,7 +4356,11 @@ try {
                 }
                 if (!mounted) {
                     previewBox.textContent = ''; // 兜底前再清一次：查看器中途异常可能残留半挂节点
-                    previewBox.appendChild(buildBodyPre(full, true)); // 非 JSON（现状纯文本）或查看器兜底回退
+                    // 非 JSON（或已被 CAPTURE_MAX_BODY 截断成非法 JSON）→ 走原文虚拟滚动视图：
+                    // 旧实现在这里把整份 ≤2MB 纯文本塞进一个 <pre>（spec §7.5 标红的
+                    // 「必须修掉的既有卡顿路径」——超限 JSON 被截断后正是非法 JSON，正好落这条路）。
+                    // mountRawTextView：>64KB 走虚拟滚动（只渲染可视窗），≤64KB 走 <pre> 快路径。
+                    mountRawTextView(previewBox, full);
                 }
                 hide(btn);
             });
