@@ -4253,22 +4253,26 @@ try {
     }
 
     // 「在新页面查看」入口（spec §7.5.1）：截断或超 CAP_NEW_PAGE 时给出；
-    // 记录缺 captureFile（旧格式/尚未落盘）时只带 id——服务端内存优先、磁盘回落
-    function buildNewPageLink(rec, side, totalBytes, truncated) {
+    // 记录缺 captureFile（旧格式/尚未落盘）时只带 id——服务端内存优先、磁盘回落。
+    // from = 来源页（capture / archive）：大 body 独立页据此把「← 返回」指回来源页
+    // （管理台响应带 Referrer-Policy: no-referrer → document.referrer 恒空，只能靠显式参数）
+    function buildNewPageLink(rec, side, totalBytes, truncated, from) {
         if (!truncated && totalBytes <= CAP_NEW_PAGE) return null;
         var a = el('a', 'btn-sm', truncated
             ? '在新页面查看已截断内容（前 ' + fmtBytes(totalBytes) + '）'
             : '在新页面查看完整内容');
         a.href = '/_admin/capture/body?id=' + encodeURIComponent(rec && rec.id != null ? rec.id : '')
             + (rec && rec.captureFile ? '&file=' + encodeURIComponent(rec.captureFile) : '')
-            + '&side=' + encodeURIComponent(BODY_SIDE_BY_SECTION[side] || 'response');
+            + '&side=' + encodeURIComponent(BODY_SIDE_BY_SECTION[side] || 'response')
+            + (from ? '&from=' + encodeURIComponent(from) : '');
         a.target = '_blank';
         a.rel = 'noopener';
         return a;
     }
 
     // body 段：rec = 整条抓包记录（族识别要 endpoint/backend，「在新页面查看」要 captureFile）
-    function buildBodySection(label, text, rec, side, truncated) {
+    // from = 来源页（capture / archive），透传给大 body 独立页做返回链接
+    function buildBodySection(label, text, rec, side, truncated, from) {
         var sec = el('div', 'cap-sec');
         var empty = isNull(text) || text === '';
         var full = empty ? '' : String(text);
@@ -4280,7 +4284,7 @@ try {
             sec.appendChild(el('p', 'empty-note', '（空）'));
             return sec;
         }
-        var link = buildNewPageLink(rec, side, totalBytes, truncated);
+        var link = buildNewPageLink(rec, side, totalBytes, truncated, from);
         if (link) sec.appendChild(link);
         renderBodyTabs(sec, {
             text: full,
@@ -4398,16 +4402,16 @@ try {
         detail.appendChild(buildHeaderSection('响应头', rec.responseHeaders));
         // 传 rec（整条记录）而非列表项 e：body 段的族识别要 endpoint/backend，
         // 「在新页面查看」要 captureFile（e 里没有）——两者 rec 都有，id 与 e.id 同值
-        detail.appendChild(buildBodySection('请求体 requestBody', rec.requestBody, rec, 'requestBody', !!rec.requestBodyTruncated));
+        detail.appendChild(buildBodySection('请求体 requestBody', rec.requestBody, rec, 'requestBody', !!rec.requestBodyTruncated, 'capture'));
         if (!isNull(rec.upstreamRequestBody)) {
-            detail.appendChild(buildBodySection('上游请求体 upstreamRequestBody（转换后）', rec.upstreamRequestBody, rec, 'upstreamRequestBody', false));
+            detail.appendChild(buildBodySection('上游请求体 upstreamRequestBody（转换后）', rec.upstreamRequestBody, rec, 'upstreamRequestBody', false, 'capture'));
         }
-        detail.appendChild(buildBodySection('响应体 responseBody', rec.responseBody, rec, 'responseBody', !!rec.responseBodyTruncated));
+        detail.appendChild(buildBodySection('响应体 responseBody', rec.responseBody, rec, 'responseBody', !!rec.responseBodyTruncated, 'capture'));
         // 第四侧（spec §7.16）：转换/改写场景下客户端实收的响应字节——直连未改写时该字段不存在，
         // 不显示第四段（客户端字节 == 上游字节）。body 侧数统一为四侧：request / upstreamRequest /
         // response / clientResponse
         if (!isNull(rec.clientResponseBody)) {
-            detail.appendChild(buildBodySection('客户端响应体 clientResponseBody', rec.clientResponseBody, rec, 'clientResponseBody', !!rec.clientResponseBodyTruncated));
+            detail.appendChild(buildBodySection('客户端响应体 clientResponseBody', rec.clientResponseBody, rec, 'clientResponseBody', !!rec.clientResponseBodyTruncated, 'capture'));
         }
     }
 
@@ -5320,7 +5324,17 @@ try {
         });
     }
 
+    // 「← 返回」的目标（spec §7.8「回抓包页或归档页,用 document.referrer 或显式参数 from」）。
+    // 管理台响应带 Referrer-Policy: no-referrer → document.referrer 恒空 → 只能靠显式参数
+    // from（来源页在「在新页面查看」链接里带上）；没有 from 时才退回 referrer，再兜底抓包页。
     function bodyBackHref() {
+        var params = new URLSearchParams(location.search);
+        var from = params.get('from') || '';
+        var file = params.get('file') || '';
+        if (from === 'archive') {
+            return '/_admin/archive' + (file ? '?file=' + encodeURIComponent(file) : '');
+        }
+        if (from === 'capture') return '/_admin/capture';
         var ref = document.referrer || '';
         if (ref.indexOf(location.origin + '/_admin') === 0) return ref;
         return '/_admin/capture';
@@ -6258,13 +6272,13 @@ try {
         archiveDetail.appendChild(buildHeaderSection(
             rec.protocolConverted ? '上游请求头（协议转换后）' : '上游请求头', rec.upstreamRequestHeaders));
         archiveDetail.appendChild(buildHeaderSection('响应头', rec.responseHeaders));
-        archiveDetail.appendChild(buildBodySection('请求体 requestBody', rec.requestBody, rec, 'requestBody', !!rec.requestBodyTruncated));
+        archiveDetail.appendChild(buildBodySection('请求体 requestBody', rec.requestBody, rec, 'requestBody', !!rec.requestBodyTruncated, 'archive'));
         if (!isNull(rec.upstreamRequestBody)) {
-            archiveDetail.appendChild(buildBodySection('上游请求体 upstreamRequestBody（转换后）', rec.upstreamRequestBody, rec, 'upstreamRequestBody', false));
+            archiveDetail.appendChild(buildBodySection('上游请求体 upstreamRequestBody（转换后）', rec.upstreamRequestBody, rec, 'upstreamRequestBody', false, 'archive'));
         }
-        archiveDetail.appendChild(buildBodySection('响应体 responseBody', rec.responseBody, rec, 'responseBody', !!rec.responseBodyTruncated));
+        archiveDetail.appendChild(buildBodySection('响应体 responseBody', rec.responseBody, rec, 'responseBody', !!rec.responseBodyTruncated, 'archive'));
         if (!isNull(rec.clientResponseBody)) {
-            archiveDetail.appendChild(buildBodySection('客户端响应体 clientResponseBody', rec.clientResponseBody, rec, 'clientResponseBody', !!rec.clientResponseBodyTruncated));
+            archiveDetail.appendChild(buildBodySection('客户端响应体 clientResponseBody', rec.clientResponseBody, rec, 'clientResponseBody', !!rec.clientResponseBodyTruncated, 'archive'));
         }
         archiveUpdateGates();
     }

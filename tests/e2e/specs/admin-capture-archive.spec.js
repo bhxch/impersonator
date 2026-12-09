@@ -623,3 +623,21 @@ test('归档页:首扫期间给「正在扫描该文件…」加载态', async (
     await expect(page.locator('#arc-empty')).toBeHidden();
     await page.unroute(/\/_admin\/api\/capture\/archive\?/);
 });
+
+// 大 body 独立页的「← 返回」按**来源页**回跳（spec §7.8「用 document.referrer 或显式参数
+// from」）：管理台响应带 Referrer-Policy: no-referrer → document.referrer 恒空 →
+// 「在新页面查看」链接必须带上 from=archive，返回链接据此回到归档页（并带上文件定位）。
+test('大 body 独立页:从归档页进入时「← 返回」回归档页(带文件定位)', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const flushed = await seedOneRecord(page, '/mock/v1/__big?kb=3072',
+        { model: 'claude-big-e2e', messages: [] });
+    const sec = await openArchiveSec(page, flushed.name, '响应体 responseBody');
+    // 归档页的「在新页面查看」链接带 from=archive
+    const link = sec.locator('a', { hasText: '在新页面查看' }).first();
+    await expect(link).toHaveAttribute('href', /from=archive/);
+    const href = await link.getAttribute('href');
+
+    // 打开大 body 页 → 「← 返回」指向归档页（带 file 定位，落回同一个文件）
+    await page.goto(href);
+    await expect(page.locator('#body-back')).toHaveAttribute('href', '/_admin/archive?file=' + flushed.name);
+});

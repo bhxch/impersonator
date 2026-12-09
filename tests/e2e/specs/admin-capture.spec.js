@@ -485,3 +485,34 @@ test('抓包页「立即落盘」:收尾当前文件 + 回显文件名 + 归档�
     await page.locator('#capture-stop').click();
     await expect(page.locator('#capture-status')).toContainText('已停止', { timeout: 10_000 });
 });
+
+// 大 body 独立页的「← 返回」按**来源页**回跳（spec §7.8）：管理台响应带
+// Referrer-Policy: no-referrer → document.referrer 恒空 → 「在新页面查看」链接必须带上
+// from=capture，返回链接据此回到抓包页。
+test('大 body 独立页:从抓包页进入时「← 返回」回抓包页', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    await page.goto('/_admin');
+    await page.locator('#btn-capture').click();
+    await page.locator('#capture-minutes').fill('2');
+    await page.locator('#capture-start').click();
+    await expect(page.locator('#capture-status')).toContainText('运行中', { timeout: 10_000 });
+    await page.keyboard.press('Escape');
+    await page.goto('/_admin/capture');
+    await expect(page.locator('#cap-status')).toContainText('运行中', { timeout: 10_000 });
+
+    // 3MB 响应 → 被 CAPTURE_MAX_BODY 截断 → 出现「在新页面查看」入口
+    await api.get(`${PROXY}/mock/v1/__big?kb=3072`);
+    const card = page.locator('#cap-list .cap-item').filter({ hasText: '/mock/v1/__big' }).first();
+    await expect(card).toBeVisible({ timeout: 15_000 });
+    await card.locator('.cap-expand').click();
+    const link = card.locator('a', { hasText: '在新页面查看' }).first();
+    await expect(link).toHaveAttribute('href', /from=capture/);
+    await page.goto(await link.getAttribute('href'));
+    await expect(page.locator('#body-back')).toHaveAttribute('href', '/_admin/capture');
+
+    // 收尾:停表恢复关闭态(不向后续 spec 泄漏运行态)
+    await page.goto('/_admin');
+    await page.locator('#btn-capture').click();
+    await page.locator('#capture-stop').click();
+    await expect(page.locator('#capture-status')).toContainText('已停止', { timeout: 10_000 });
+});
