@@ -664,7 +664,7 @@ try {
                         <label>状态码 <input type="text" id="arc-code" placeholder="如 404,500" size="9"></label>
                         <label>时间起 <input type="datetime-local" id="arc-from"></label>
                         <label>时间止 <input type="datetime-local" id="arc-to"></label>
-                        <label title="按请求体/响应体截断标记筛选（客户端侧截断标记不参与）"><input type="checkbox" id="arc-trunc"> 只看截断</label>
+                        <label title="按请求体/上游响应体/客户端响应体的截断标记筛选（三侧任一被截断即命中）"><input type="checkbox" id="arc-trunc"> 只看截断</label>
                         <label>搜索正文 <input type="text" id="arc-q" placeholder="关键词"></label>
                         <select id="arc-side" aria-label="搜索侧别">
                             <option value="both">请求+响应</option>
@@ -5802,7 +5802,8 @@ try {
     // 语义要点（勿在前端另立口径）：
     //   - state=active → 正在写的文件：压缩器从不 flush，盘上是 0 字节 → 读不出内容，须先「落盘」；
     //   - total=筛选后条数，totalAll=索引总条数（未筛选）；truncated=索引条目被上限截断；
-    //   - ?trunc=1 只按 request/response 两侧的截断标记过滤（客户端侧截断标记不参与过滤）；
+    //   - ?trunc=1 按三侧的截断标记过滤（request / response / clientResponse 任一被截断即命中：
+    //     转换部署下客户端侧往往更大，"上游未截断、客户端截断"正是"客户端拿到不完整回答"的那些记录）；
     //   - /files 的 bytes 是盘上压缩后大小；flush 返回的 bytes 是未压缩内容大小（两者口径不同）；
     //   - flush 与在途请求竞态：在途请求的记录在响应结算后才 ingest → 可能落进下一个文件。
     var ARCH_PAGE = 200;    // 记录元数据分页步长（服务端 limit 上限 1000）

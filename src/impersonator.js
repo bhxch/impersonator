@@ -477,7 +477,10 @@ function filterArchiveEntries(entries, filter) {
             if (filter.from !== null && t < filter.from) return false;
             if (filter.to !== null && t > filter.to) return false;
         }
-        if (filter.trunc && !(e.requestBodyTruncated || e.responseBodyTruncated)) return false;
+        // 三侧的截断标记都参与（spec §7.16：body 侧数统一为四侧）：转换部署下客户端侧
+        // （clientResponseBody）往往比上游侧更大，"上游未截断、客户端截断"正是
+        // "客户端拿到了不完整回答"的那些记录——只看截断必须能筛出它们
+        if (filter.trunc && !(e.requestBodyTruncated || e.responseBodyTruncated || e.clientResponseBodyTruncated)) return false;
         return true;
     });
 }

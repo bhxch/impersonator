@@ -33,6 +33,9 @@ const EMPTY_NAME = 'capture-20261206-002.zst';
 const BADLINE_NAME = 'capture-20261206-003.zst';
 const RAW_NAME = 'capture-20261206-004.zst';
 const GARBAGE_NAME = 'capture-20261206-005.zst';
+// 客户端侧截断夹具：一条只有 clientResponseBodyTruncated 为真的记录
+// （转换部署下客户端侧正文往往比上游侧更大 → "上游未截断、客户端截断"是真实形态）
+const CLITRUNC_NAME = 'capture-20261206-006.zst';
 // 穿越夹具：位于抓包目录的**上级**目录，任何被放行的穿越都会读到它
 const SENTINEL = 'SENTINEL-DO-NOT-LEAK';
 
@@ -65,6 +68,40 @@ const REC = (i, over = {}) => Object.assign({
     responseBody: `resp-body-${['alpha', 'beta', 'gamma'][i - 1]}`,
     captureFile: FIXTURE_NAME,
 }, over);
+
+// 客户端侧截断记录（生产字段序：客户端侧字节数/截断标记在**元数据段**，body 字段组之前
+// ——归档扫描器的快路径切在 body 字段组起点，落在那里才走快路径）
+function REC_CLITRUNC(i) {
+    return {
+        v: 1,
+        t: `2026-12-06T00:00:2${i}.000Z`,
+        id: i,
+        method: 'POST',
+        path: '/plain/v1/chat/completions',
+        endpoint: '/plain',
+        backend: 'up',
+        modelRequested: 'gpt-4',
+        modelFinal: 'gpt-4',
+        status: 200,
+        protocolConverted: true,
+        stream: false,
+        durationMs: 12,
+        requestBodyTruncated: false,
+        responseBodyTruncated: false,
+        requestBodyBytes: 30,
+        responseBodyBytes: 14,
+        upstreamRequestBodyBytes: 30,
+        clientResponseBodyBytes: 1048576,
+        clientResponseBodyTruncated: true,
+        requestHeaders: ['content-type', 'application/json'],
+        upstreamRequestHeaders: ['content-type', 'application/json'],
+        responseHeaders: ['content-type', 'application/json'],
+        requestBody: '{"model":"gpt-4","messages":[]}',
+        responseBody: 'resp-body-upstream',
+        clientResponseBody: '{"type":"message","content":[]}',
+        captureFile: CLITRUNC_NAME,
+    };
+}
 
 // 写一个已收尾的抓包文件（zstd 单帧，行分隔 JSON）
 function writeCapture(dir, name, records) {
@@ -232,6 +269,8 @@ describe('归档 API（/files、/archive、/archive/record、/archive/search、/
         await writeRaw(captureDir, RAW_NAME, rawLine + '\n');
         // 内容不是 zstd 的文件：解压必报错（用来验证错误映射口径）——直接写未压缩字节
         fs.writeFileSync(path.join(captureDir, GARBAGE_NAME), '这不是 zstd 帧\n');
+        // 客户端侧截断夹具：只有 clientResponseBodyTruncated 为真（另两侧未截断）
+        await writeCapture(captureDir, CLITRUNC_NAME, [REC_CLITRUNC(1)]);
         // 目录里存在、但不是抓包文件的名字（白名单之外的形状）
         fs.writeFileSync(path.join(captureDir, 'other.txt'), 'not-a-capture-file');
 
@@ -343,6 +382,23 @@ describe('归档 API（/files、/archive、/archive/record、/archive/search、/
         for (const e of out.entries) {
             assert.ok(e.requestBodyTruncated || e.responseBodyTruncated, '只应含截断记录');
         }
+    });
+
+    // spec §7.16：body 侧数统一为四侧 → 客户端侧的截断标记也参与"只看截断"过滤。
+    // 转换部署下客户端侧正文往往比上游侧更大，"上游未截断、客户端截断"正是
+    // "客户端拿到了不完整回答"的那些记录——只看截断必须能筛出它们。
+    it('GET /archive?trunc=1：客户端侧截断的记录也要命中', async () => {
+        const r = await q('archive', { file: CLITRUNC_NAME, trunc: '1' }, adminCookie);
+        assert.equal(r.status, 200);
+        const out = await r.json();
+        assert.equal(out.entries.length, 1, '只有客户端侧截断的记录也应命中"只看截断"');
+        assert.equal(out.entries[0].clientResponseBodyTruncated, true);
+        assert.equal(out.entries[0].requestBodyTruncated, false);
+        assert.equal(out.entries[0].responseBodyTruncated, false);
+        // 对照组：不带 trunc 时同样能取到（证明命中来自过滤口径而非"该文件只有一条"）
+        const all = await q('archive', { file: CLITRUNC_NAME }, adminCookie);
+        assert.equal(all.status, 200);
+        assert.equal((await all.json()).entries.length, 1);
     });
 
     it('GET /archive?from=&to=：时间区间过滤（闭区间）', async () => {
