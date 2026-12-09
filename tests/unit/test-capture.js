@@ -361,6 +361,38 @@ describe('写盘链', () => {
         } finally { capture.disable(s); }
     });
 
+    it('体积预估计入客户端侧 body：转换场景的滚动阈值不再低估', async () => {
+        // 转换部署下记录有四侧 body（request / upstreamRequest / response / clientResponse），
+        // 客户端侧那一份也是落盘内容的一部分 —— 体积预估漏算它，文件就会超出
+        // CAPTURE_MAX_FILE_SIZE 最多一个 CAPTURE_MAX_BODY。
+        // 同一组记录跑两遍：只差第二条有没有 clientResponseBody，滚动结论必须不同。
+        const MAX_FILE = 1200;
+        const run = async (dirTag, withClientBody) => {
+            const dir = fs.mkdtempSync(path.join(os.tmpdir(), dirTag));
+            const s = capture.createState();
+            capture.enable(s, 10);
+            s.dirResolved = dir;                                // 固定目录(跳过目录探测)
+            try {
+                capture.ingest(s, { capture: { dir, maxFileSize: MAX_FILE, keepDays: 7 } },
+                    mkRecord('a', 'a'.repeat(50)));
+                const bytesA = s.files.bytes;                    // 首条落盘后的精确字节数
+                const rec = mkRecord('b', 'b'.repeat(50));
+                if (withClientBody) rec.clientResponseBody = 'c'.repeat(400);
+                capture.ingest(s, { capture: { dir, maxFileSize: MAX_FILE, keepDays: 7 } }, rec);
+                await capture.closeCurrent(s);                  // 排空写队列再读盘
+                const files = fs.readdirSync(dir).filter(n => /^capture-.*\.zst$/.test(n));
+                return { count: files.length, bytesA };
+            } finally { capture.disable(s); }
+        };
+        const noCli = await run('cap-est-nocli-', false);
+        const withCli = await run('cap-est-cli-', true);
+        // 前提自检：首条字节数须落在两条路径的分界区间内（否则断言的前提不成立）
+        assert.ok(noCli.bytesA <= 638, `前提：首条字节数 ${noCli.bytesA} 需让无客户端侧的记录不滚动`);
+        assert.ok(withCli.bytesA > 238, `前提：首条字节数 ${withCli.bytesA} 需让带客户端侧的记录滚动`);
+        assert.equal(noCli.count, 1, '客户端侧无 body 时两条应落在同一文件');
+        assert.equal(withCli.count, 2, '客户端侧 body 计入体积后应滚动到新文件');
+    });
+
     it('ingest 回填字节数不改键位（元数据段在 body 之前 → 归档前缀快路径可取）', async () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cap-order-'));
         const s = capture.createState();

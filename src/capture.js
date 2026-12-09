@@ -403,11 +403,14 @@ function ingest(state, cfg, record) {
         const reqBytes = Buffer.byteLength(String(record.requestBody || ''), 'utf8');
         const resBytes = Buffer.byteLength(String(record.responseBody || ''), 'utf8');
         const upBytes = Buffer.byteLength(String(record.upstreamRequestBody || ''), 'utf8');
+        // 客户端侧 body（仅转换/改写场景有）：也是落盘内容的一部分，必须计入体积预估，
+        // 否则转换部署下会低估最多一个 CAPTURE_MAX_BODY（文件可能超出 CAPTURE_MAX_FILE_SIZE）
+        const cliBytes = Buffer.byteLength(String(record.clientResponseBody || ''), 'utf8');
         // 体积预估（仅用于滚动判定）：body 字节 + 元数据常数开销。
         // 元数据 + header 数组可占数百字节至数 KB，estSize 系统性低估；仅影响滚动
         // 阈值的精度，不影响记账（记账用精确 size）。
         // （captureFile 必须在序列化前写入，而文件名依赖滚动判定 → 只能预估）
-        const estSize = reqBytes + resBytes + upBytes + 512;
+        const estSize = reqBytes + resBytes + upBytes + cliBytes + 512;
 
         const day = dayStr();
         const prev = state.files;
