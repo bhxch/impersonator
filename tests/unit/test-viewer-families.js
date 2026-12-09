@@ -82,7 +82,11 @@ test('三族判据互不重叠:每族的典型 body 只命中自己一族的判�
 
 test('三族判据的顶层键集合两两不重叠', () => {
     const d = familyDiscriminators();
-    const keys = { anthropic: d.anthropic.topKeys, chat: d.chat.topKeys, responses: d.responses.topKeys };
+    const keys = {
+        anthropic: d.anthropic.topKeys,
+        'openai-chat': d['openai-chat'].topKeys,
+        'openai-responses': d['openai-responses'].topKeys,
+    };
     for (const [a, ka] of Object.entries(keys)) {
         for (const [b, kb] of Object.entries(keys)) {
             if (a === b) continue;

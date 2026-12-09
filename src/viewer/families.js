@@ -1801,8 +1801,8 @@
     function familyDiscriminators() {
         return {
             anthropic: { topKeys: TOP_KEYS_ANTHROPIC.slice(), blockTypes: Array.from(ANTHROPIC_BLOCK_TYPES) },
-            chat: { topKeys: TOP_KEYS_CHAT.slice(), blockTypes: [] },
-            responses: { topKeys: ['input', 'instructions'], blockTypes: [] },
+            'openai-chat': { topKeys: TOP_KEYS_CHAT.slice(), blockTypes: [] },
+            'openai-responses': { topKeys: ['input', 'instructions'], blockTypes: [] },
         };
     }
 
