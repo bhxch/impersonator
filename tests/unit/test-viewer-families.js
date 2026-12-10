@@ -1,6 +1,7 @@
 // test-viewer-families.js
 // 族描述表与族识别单元测试：三族区分性字段、结构歧义不猜、端点/后端协议作权威信号、
 // 响应侧判据、非 JSON 与畸形输入的降级、浏览器分支（UMD）可加载；
+// 判据级防线（判据矩阵 / 判据清单完备性核对 / 共有形态负向探针 / 撞车消解矩阵）；
 // 请求侧族解析器：三族请求体 → 统一 IR（消息块 / 段落 / 工具清单 / 摘要卡）；
 // 响应侧族解析器：三族响应规范对象 → 同一套 IR（摘要卡 / 段落 / 结束原因 / usage）。
 // 运行：node --test tests/unit/test-viewer-families.js
@@ -104,6 +105,320 @@ test('判据真撞车时 detectFamily 返回 null(不猜族)', () => {
     const ev = detectEvidence(JSON.stringify(mixed));
     assert.ok(ev.anthropic && ev['openai-chat'], '前提：两个族的判据都命中');
     assert.strictEqual(detectFamily(JSON.stringify(mixed)), null, '撞车必须返回 null（不猜）');
+});
+
+// ---- A14 / A15：判据级防线 ----
+//
+// 上一节的语料级防线（每族几段典型 body 去撞判据）只挡住"把已有语料判坏了"，
+// 挡不住"新增一条会误判别的 body 的判据"——新判据可能落在没人写进语料的形态上。
+// 这里把防线提到**判据级**：
+//   ① 判据矩阵：每条判据单独隔离时，只能命中自己那一族（判据的族归属唯一）；
+//   ② 完备性交叉核对：familyDiscriminators() 声明的每条静态判据（顶层键 / 内容块类型）
+//      都必须在本文件的判据表里有对应隔离条目——新增判据而不改表 → 变红；
+//   ③ 全判据 body：一族把自己全部判据摆齐的 body，仍只命中自己那一族
+//      （新增判据误判到别族的完整形态上 → 变红）；
+//   ④ 负向探针：三族共有的形态必须判不出（null）——新增判据伸到共有形态上 → 变红；
+//   ⑤ 撞车消解矩阵：两族判据同时命中时的定族规则（Responses 优先 / Anthropic×Chat → null）。
+//
+// 判据矩阵的依据是源码 src/viewer/families.js 的实际实现：
+//   Responses ：顶层 input（数组/字符串）、顶层 instructions、
+//               (object|type)==='response' 且顶层 output 是数组
+//   Anthropic ：顶层 system / thinking / stop_sequences、tools[].input_schema、
+//               messages[].content[] 的块 type ∈ {thinking,tool_use,tool_result,image}、
+//               顶层 type==='message' 且顶层 content 是数组
+//   Chat      ：顶层 response_format / stream_options / parallel_tool_calls /
+//               max_completion_tokens / n / seed、tools[].function、tools[].type==='function'、
+//               messages[].role==='system'、顶层 object==='chat.completion'、choices[].message
+
+const FAMILY_IDS = ['openai-responses', 'anthropic', 'openai-chat'];
+
+// 判据表：每条判据一行 —— [族, 判据标识, 判据名, 最小 body]
+// 判据标识：静态判据用顶层键名 / '~block:<type>'（与 familyDiscriminators() 对齐，便于完备性核对）；
+//           结构类判据（源码没有导出清单）用 '~' 前缀的自造标识，在此显式列出。
+const CRITERION_PROBES = [
+    // ---- Responses ----
+    ['openai-responses', 'input', '顶层 input 是字符串', { input: 'hi' }],
+    ['openai-responses', 'input', '顶层 input 是数组', { input: [{ role: 'user' }] }],
+    ['openai-responses', 'input', '顶层 input 是空数组', { input: [] }],
+    ['openai-responses', 'instructions', '顶层 instructions', { instructions: 'sys' }],
+    ['openai-responses', '~object:response', "响应对象 object==='response' 且顶层 output 是数组",
+        { object: 'response', output: [] }],
+    ['openai-responses', '~type:response', "响应对象 type==='response' 且顶层 output 是数组",
+        { type: 'response', output: [] }],
+    // ---- Anthropic ----
+    ['anthropic', 'system', '顶层 system', { system: 's' }],
+    ['anthropic', 'thinking', '顶层 thinking', { thinking: { type: 'enabled' } }],
+    ['anthropic', 'stop_sequences', '顶层 stop_sequences', { stop_sequences: ['x'] }],
+    ['anthropic', '~tools[].input_schema', 'tools[].input_schema',
+        { tools: [{ name: 't', input_schema: { type: 'object' } }] }],
+    ['anthropic', '~block:thinking', '内容块 type=thinking',
+        { messages: [{ role: 'user', content: [{ type: 'thinking' }] }] }],
+    ['anthropic', '~block:tool_use', '内容块 type=tool_use',
+        { messages: [{ role: 'user', content: [{ type: 'tool_use' }] }] }],
+    ['anthropic', '~block:tool_result', '内容块 type=tool_result',
+        { messages: [{ role: 'user', content: [{ type: 'tool_result' }] }] }],
+    ['anthropic', '~block:image', '内容块 type=image',
+        { messages: [{ role: 'user', content: [{ type: 'image' }] }] }],
+    ['anthropic', '~type:message+content[]', "响应对象 type==='message' 且顶层 content 是数组",
+        { type: 'message', content: [] }],
+    // ---- Chat ----
+    ['openai-chat', 'response_format', '顶层 response_format', { response_format: { type: 'json_object' } }],
+    ['openai-chat', 'stream_options', '顶层 stream_options', { stream_options: { include_usage: true } }],
+    ['openai-chat', 'parallel_tool_calls', '顶层 parallel_tool_calls', { parallel_tool_calls: true }],
+    ['openai-chat', 'max_completion_tokens', '顶层 max_completion_tokens', { max_completion_tokens: 100 }],
+    ['openai-chat', 'n', '顶层 n', { n: 2 }],
+    ['openai-chat', 'seed', '顶层 seed', { seed: 42 }],
+    ['openai-chat', '~tools[].function', "tools[].function 是对象（无 type==='function'）",
+        { tools: [{ function: { name: 't' } }] }],
+    ['openai-chat', '~tools[].type==function', "tools[].type==='function'（字段平铺）",
+        { tools: [{ type: 'function', name: 't', parameters: {} }] }],
+    ['openai-chat', '~messages[].role==system', "messages[].role==='system'",
+        { messages: [{ role: 'system', content: 's' }] }],
+    ['openai-chat', '~object:chat.completion', "响应对象 object==='chat.completion'",
+        { object: 'chat.completion', choices: [] }],
+    ['openai-chat', '~choices[].message', '响应对象 choices[].message',
+        { choices: [{ message: { role: 'assistant', content: 'hi' } }] }],
+];
+
+// 一族把自己**全部**判据摆齐的 body：用来发现"新判据误判到别族的完整形态上"。
+const ALL_CRITERIA_BODIES = {
+    'openai-responses': {
+        input: [{ role: 'user', content: 'hi' }],
+        instructions: 'sys',
+        object: 'response',
+        output: [],
+    },
+    anthropic: {
+        system: 's',
+        thinking: { type: 'enabled' },
+        stop_sequences: ['x'],
+        messages: [{ role: 'user', content: [{ type: 'thinking' }] }],
+        tools: [{ name: 't', input_schema: { type: 'object' } }],
+        type: 'message',
+        content: [],
+    },
+    'openai-chat': {
+        response_format: { type: 'json_object' },
+        stream_options: { include_usage: true },
+        parallel_tool_calls: true,
+        max_completion_tokens: 8,
+        n: 1,
+        seed: 7,
+        messages: [{ role: 'system', content: 's' }],
+        tools: [{ type: 'function', function: { name: 't' } }],
+        object: 'chat.completion',
+        choices: [{ message: { role: 'assistant', content: 'hi' } }],
+    },
+};
+
+// 三族共有的形态：这些 body 两族都合法 → 判据不许碰它们（碰了就从"判不出"变成"猜错"）。
+const SHARED_SHAPE_PROBES = [
+    ['只有 messages（Anthropic/Chat 共有）', { model: 'm', messages: [] }],
+    ['max_tokens + 字符串 content（两族都合法）',
+        { model: 'm', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] }],
+    ['max_tokens + text 内容块（两族都合法）',
+        { model: 'm', max_tokens: 100, messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }],
+    ['metadata（三族都有）', { model: 'm', metadata: { user_id: 'u' } }],
+    ["顶层 content 是数组（缺 type==='message'）", { content: [] }],
+    ['顶层 content 数组里是 text 块', { content: [{ type: 'text', text: 'hi' }] }],
+    ["顶层 output 是数组（缺 object/type==='response'）", { output: [] }],
+    ['choices[] 不带 message', { choices: [{ text: 'hi' }] }],
+    ["type==='message' 但 content 不是数组", { type: 'message', content: 'hi' }],
+    ["顶层 type==='message' 但没有 content", { type: 'message' }],
+];
+
+test('判据矩阵:每条判据单独隔离时只命中自己那一族', () => {
+    // 挡住：给某一族新增一条会命中别的族形态的判据（判据的族归属不再唯一）
+    for (const [family, , label, body] of CRITERION_PROBES) {
+        const text = JSON.stringify(body);
+        const ev = detectEvidence(text);
+        const hit = FAMILY_IDS.filter(k => ev[k]);
+        assert.deepStrictEqual(hit, [family],
+            `判据「${label}」只该命中 ${family}，实际命中 ${JSON.stringify(hit)}（body ${text}）`);
+        assert.strictEqual(detectFamily(text), family,
+            `判据「${label}」应识别为 ${family}（body ${text}）`);
+    }
+});
+
+test('判据清单完备性:familyDiscriminators() 声明的每条静态判据都要有隔离条目', () => {
+    // 挡住：往某一族新增静态判据（顶层键 / 内容块类型）却没同步更新判据表
+    // —— 新判据会顺手改掉"哪些形态算这一族"的口径，必须显式过一遍这张表
+    const d = familyDiscriminators();
+    for (const family of FAMILY_IDS) {
+        for (const k of d[family].topKeys) {
+            const probes = CRITERION_PROBES.filter(p => p[0] === family && p[1] === k);
+            assert.ok(probes.length > 0,
+                `判据表缺条目：${family} 的顶层判据键「${k}」在判据表里没有隔离用例（判据表必须同步更新）`);
+        }
+        for (const t of d[family].blockTypes) {
+            const probes = CRITERION_PROBES.filter(p => p[0] === family && p[1] === '~block:' + t);
+            assert.ok(probes.length > 0,
+                `判据表缺条目：${family} 的内容块判据「${t}」在判据表里没有隔离用例（判据表必须同步更新）`);
+        }
+    }
+});
+
+test('全判据 body:一族把全部判据摆齐仍只命中自己那一族', () => {
+    // 挡住：新增的判据在别族的"完整形态"上误命中（单条判据的隔离用例未必覆盖到那种组合）
+    for (const family of FAMILY_IDS) {
+        const text = JSON.stringify(ALL_CRITERIA_BODIES[family]);
+        const ev = detectEvidence(text);
+        const hit = FAMILY_IDS.filter(k => ev[k]);
+        assert.deepStrictEqual(hit, [family],
+            `${family} 的全判据 body 只该命中自己，实际命中 ${JSON.stringify(hit)}（body ${text}）`);
+        assert.strictEqual(detectFamily(text), family, `${family} 的全判据 body 应识别为 ${family}`);
+    }
+});
+
+test('负向探针:三族共有的形态判不出（不猜族）', () => {
+    // 挡住：把共有字段（text 块 / 字符串 content / max_tokens / metadata / 裸 content 数组 …）
+    // 收进某一族的判据 —— 那些形态两族都合法，判据一碰就从"判不出"变成"猜错"
+    for (const [label, body] of SHARED_SHAPE_PROBES) {
+        const text = JSON.stringify(body);
+        const ev = detectEvidence(text);
+        const hit = FAMILY_IDS.filter(k => ev[k]);
+        assert.deepStrictEqual(hit, [],
+            `共有形态「${label}」不该命中任何族判据，实际命中 ${JSON.stringify(hit)}（body ${text}）`);
+        assert.strictEqual(detectFamily(text), null,
+            `共有形态「${label}」应判不出（null），实际 ${detectFamily(text)}（body ${text}）`);
+    }
+});
+
+test('族间撞车消解矩阵:两族判据同时命中时按既定规则定族', () => {
+    // 挡住：把"Responses 优先"的消解顺序改掉，或给 Anthropic×Chat 的歧义配上自动选择
+    // —— Responses 的判据（input/instructions/response 对象）是本族独占字段，命中即定族；
+    //    Anthropic 与 Chat 没有独占字段可依 → 判不出（null，交给用户手选）
+    const cases = [
+        ['openai-responses', 'anthropic', 'openai-responses'],
+        ['openai-responses', 'openai-chat', 'openai-responses'],
+        ['anthropic', 'openai-chat', null],
+    ];
+    for (const [a, b, expect] of cases) {
+        const body = Object.assign({}, ALL_CRITERIA_BODIES[a], ALL_CRITERIA_BODIES[b]);
+        const text = JSON.stringify(body);
+        const ev = detectEvidence(text);
+        assert.ok(ev[a] && ev[b], `前提：${a} 与 ${b} 的判据都应命中（body ${text}）`);
+        assert.strictEqual(detectFamily(text), expect,
+            `${a} 与 ${b} 同时命中时应定为 ${expect}（body ${text}）`);
+    }
+});
+
+// ---- A15：若干形态的独立隔离用例 ----
+//
+// 这些形态在判据表里只占一行，但形态本身容易写错（嵌套层级 / 出现在哪个成员上），
+// 一旦判据的层级写错，会静默地把别族的形态拉过来 —— 各写一条独立用例钉住。
+
+test('隔离:tools[].function 的嵌套写法只命中 Chat', () => {
+    // function 是对象、且没有 type==='function' 时，靠"tools[] 元素带 function 键"这条判据命中 Chat；
+    // function 里再嵌的 parameters 在更深一层，不该被当成 Anthropic 的 tools[].input_schema
+    const nested = {
+        model: 'm', messages: [],
+        tools: [{ function: { name: 'f', description: 'd', parameters: { type: 'object' } } }],
+    };
+    const text = JSON.stringify(nested);
+    const ev = detectEvidence(text);
+    assert.ok(ev['openai-chat'], '嵌套写法应命中 Chat（tools[] 元素带 function 键）');
+    assert.ok(!ev.anthropic, 'tools[].function.parameters 不是 Anthropic 的 tools[].input_schema');
+    assert.ok(!ev['openai-responses'], '嵌套写法不是 Responses 判据');
+    assert.strictEqual(detectFamily(text), 'openai-chat');
+
+    // Anthropic 的 tools 形态：input_schema 直接挂在 tools[] 元素上 → 只命中 Anthropic
+    const anth = { model: 'm', messages: [], tools: [{ name: 'f', input_schema: { type: 'object' } }] };
+    const aText = JSON.stringify(anth);
+    const aEv = detectEvidence(aText);
+    assert.ok(aEv.anthropic, 'tools[].input_schema 应命中 Anthropic');
+    assert.ok(!aEv['openai-chat'] && !aEv['openai-responses'], 'tools[].input_schema 不该命中别族');
+    assert.strictEqual(detectFamily(aText), 'anthropic');
+
+    // 平铺写法（type==='function'，字段直接挂在 tools[] 元素上）→ 只命中 Chat
+    const flat = { model: 'm', messages: [], tools: [{ type: 'function', name: 'f', parameters: {} }] };
+    const fText = JSON.stringify(flat);
+    const fEv = detectEvidence(fText);
+    assert.ok(fEv['openai-chat'], "tools[].type==='function' 应命中 Chat");
+    assert.ok(!fEv.anthropic && !fEv['openai-responses'], '平铺写法不该命中别族');
+    assert.strictEqual(detectFamily(fText), 'openai-chat');
+});
+
+test('隔离:Responses 请求里带 function 工具不判成 Chat（独占字段 input 优先）', () => {
+    // tools[].type==='function' 是 Chat 与 Responses 共有的形态（Responses 的工具也是平铺的
+    // {type:'function',name,parameters}）→ 单独命中 Chat 判据时不能定族；
+    // 有 input 这种独占字段时按 Responses 定族（usage 别名不能搞错）
+    const body = {
+        model: 'gpt-5',
+        input: [{ role: 'user', content: 'hi' }],
+        tools: [{ type: 'function', name: 'f', parameters: { type: 'object' } }],
+    };
+    const text = JSON.stringify(body);
+    const ev = detectEvidence(text);
+    assert.ok(ev['openai-responses'], '前提：input 是 Responses 独占判据');
+    assert.ok(ev['openai-chat'], "前提：tools[].type==='function' 同时命中 Chat 判据（共有形态）");
+    assert.strictEqual(detectFamily(text), 'openai-responses', '独占字段命中即定族（Responses 优先）');
+});
+
+test('隔离:响应侧 choices[].message 只命中 Chat', () => {
+    const body = {
+        id: 'c1', model: 'gpt',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
+    };
+    const text = JSON.stringify(body);
+    const ev = detectEvidence(text);
+    assert.ok(ev['openai-chat'], 'choices[].message 应命中 Chat');
+    assert.ok(!ev.anthropic && !ev['openai-responses'], 'choices[].message 不该命中别族');
+    assert.strictEqual(detectFamily(text), 'openai-chat');
+
+    // choices[] 不带 message → 判不出（Chat 响应判据是 object==='chat.completion' 或 choices[].message）
+    const noMsg = { id: 'c1', choices: [{ index: 0, text: 'hi', finish_reason: 'stop' }] };
+    assert.strictEqual(detectFamily(JSON.stringify(noMsg)), null, 'choices[] 不带 message 应判不出');
+
+    // choices[].message 里装 Anthropic 风格的内容块 → 仍只是 Chat
+    // （Anthropic 的块类型判据只看 messages[].content[]，choices[] 里的是 message 成员）
+    const nested = {
+        choices: [{ message: { role: 'assistant', content: [{ type: 'tool_use', name: 't', input: {} }] } }],
+    };
+    const nText = JSON.stringify(nested);
+    const nEv = detectEvidence(nText);
+    assert.ok(nEv['openai-chat'], 'choices[].message 仍应命中 Chat');
+    assert.ok(!nEv.anthropic, 'choices[].message 里的 Anthropic 风格块不该命中 Anthropic');
+    assert.strictEqual(detectFamily(nText), 'openai-chat');
+});
+
+test("隔离:Anthropic 响应侧的 contentIsArray 只命中 Anthropic", () => {
+    // 判据是"顶层 type==='message' 且顶层 content 是数组"两条一起成立，缺一不可
+    const ok = { id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'hi' }] };
+    const text = JSON.stringify(ok);
+    const ev = detectEvidence(text);
+    assert.ok(ev.anthropic, "type==='message' 且 content 是数组应命中 Anthropic");
+    assert.ok(!ev['openai-chat'] && !ev['openai-responses'], '不该命中别族');
+    assert.strictEqual(detectFamily(text), 'anthropic');
+
+    // content 不是数组 → 判不出
+    assert.strictEqual(detectFamily(JSON.stringify({ id: 'm', type: 'message', content: 'hi' })), null,
+        "type==='message' 但 content 不是数组 → 判不出");
+    // content 是数组但没有 type==='message' → 判不出（顶层 content 数组不是 Anthropic 独占）
+    assert.strictEqual(detectFamily(JSON.stringify({ id: 'm', content: [{ type: 'text', text: 'hi' }] })), null,
+        '顶层 content 数组本身不作判据');
+    // type==='message' 但没有 content → 判不出
+    assert.strictEqual(detectFamily(JSON.stringify({ id: 'm', type: 'message' })), null,
+        "type==='message' 但没有 content 数组 → 判不出");
+});
+
+test('隔离:input 的 bool / null 形态判不出（判据只认数组或字符串）', () => {
+    // input 是 bool / null / 数字 / 对象时都不是 Responses 判据（源码只认数组或字符串）
+    for (const v of [true, false, null, 123, { a: 1 }]) {
+        const text = JSON.stringify({ model: 'm', input: v });
+        const ev = detectEvidence(text);
+        assert.deepStrictEqual(FAMILY_IDS.filter(k => ev[k]), [],
+            `input=${JSON.stringify(v)} 不该命中任何族判据（body ${text}）`);
+        assert.strictEqual(detectFamily(text), null, `input=${JSON.stringify(v)} 应判不出（body ${text}）`);
+    }
+    // 对照：数组 / 字符串形态命中 Responses
+    for (const v of [[], 'hi']) {
+        const text = JSON.stringify({ model: 'm', input: v });
+        const ev = detectEvidence(text);
+        assert.ok(ev['openai-responses'], `input=${JSON.stringify(v)} 应命中 Responses`);
+        assert.ok(!ev.anthropic && !ev['openai-chat'], '不该命中别族');
+        assert.strictEqual(detectFamily(text), 'openai-responses');
+    }
 });
 
 test('端点协议是权威信号', () => {
