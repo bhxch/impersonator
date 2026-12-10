@@ -5530,6 +5530,11 @@ try {
         if (gen !== bodyEpoch) return;
         var truncated = resp.headers.get('X-Capture-Truncated') === '1';
         var bytes = Number(resp.headers.get('X-Capture-Bytes')) || text.length;
+        // 权威协议信号（服务端按记录的 endpoint/backend 查当前配置给出）：
+        // 入站形态由端点协议定、上游形态由后端协议定——比结构判据可靠
+        // （典型 Anthropic 请求体无 system/tools/thinking，结构判据认不出族）
+        var endpointProtocol = resp.headers.get('X-Capture-Endpoint-Protocol') || '';
+        var backendProtocol = resp.headers.get('X-Capture-Backend-Protocol') || '';
         bodySource.textContent = '记录 #' + id + (file ? ' · ' + file : '') + ' · ' + bodySideLabel(side);
         bodySize.textContent = fmtBytes(bytes);
         if (truncated) show(bodyTrunc);
@@ -5540,6 +5545,8 @@ try {
             truncated: truncated,
             familyHint: params.get('family') || '',
             familyKey: 'body:' + id + ':' + side,
+            endpointProtocol: endpointProtocol,
+            backendProtocol: backendProtocol,
             familyUrl: true // 手动选族写回 ?family=（刷新/分享不丢）
         });
     }

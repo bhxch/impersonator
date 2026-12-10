@@ -786,3 +786,24 @@ test('块数护栏溢出:提示带"在新页面查看"入口(指向该记录的�
     expect(href).toContain('id=' + entries[0].id);
     expect(href).toContain('side=request');
 });
+
+// 大 body 独立页的族识别须用**权威协议信号**（spec §7.12.4）：典型 Anthropic 请求体
+// （无 system/tools/thinking）结构判据返回 null → 每次都要手动选族。
+// 服务端按记录的 endpoint/backend 查当前配置，把协议放在响应头里，前端据此定族。
+test('大 body 页:权威协议信号定族(典型 Anthropic 请求体无需手动选)', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    // anthropic-compat 端点 + 典型 Anthropic 请求体（无 system/tools/thinking）
+    const flushed = await seedOneRecord(page, '/mock/anthropic', {
+        model: 'claude-nosignal', max_tokens: 64,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    });
+    const entries = await archiveEntriesOf(page, flushed.name);
+    expect(entries.length).toBe(1);
+
+    await page.goto(`/_admin/capture/body?id=${entries[0].id}&file=${encodeURIComponent(flushed.name)}&side=request`);
+    const struct = page.locator('.body-tab-panel[data-tab="structured"]');
+    // 直接按 Anthropic 族渲染出时间线——没有手动选族器（认不出族才会给）
+    await struct.locator('.fam-timeline').waitFor({ timeout: 30_000 });
+    await expect(struct.locator('.fam-seg-label')).toContainText('Anthropic');
+    await expect(struct.locator('.fam-family-select')).toHaveCount(0);
+});

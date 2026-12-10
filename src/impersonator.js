@@ -1048,12 +1048,22 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                 return adminJson(res, 404, { error: 'body unavailable', message: '该侧正文不可用' });
             }
             const bytes = Buffer.byteLength(body, 'utf8');
+            // 权威协议信号（spec §7.12.4）：大 body 独立页靠结构判据认族会失手
+            // （典型 Anthropic 请求体无 system/tools/thinking → 判据返回 null → 每次
+            // 都要手动选族）。记录里有 endpoint（路径）与 backend（id），据此查当前
+            // 配置的协议——这是权威信号（入站形态由端点协议定，上游形态由后端协议定）。
+            const epCfg = rec.endpoint ? cfg.endpoints.find(ep => ep.path === rec.endpoint) : null;
+            const beCfg = (rec.backend && Object.hasOwn(cfg.backends, rec.backend))
+                ? cfg.backends[rec.backend] : null;
             res.writeHead(200, {
                 'Content-Type': 'text/plain; charset=utf-8',
                 'Content-Length': String(bytes),
                 'X-Capture-Truncated': rec[field.truncated] ? '1' : '0',
                 'X-Capture-Bytes': String(bytes),
                 'X-Capture-Side': side,
+                // 权威协议信号（空串 = 查不到，前端退回结构判据）
+                'X-Capture-Endpoint-Protocol': (epCfg && epCfg.protocol) || '',
+                'X-Capture-Backend-Protocol': (beCfg && beCfg.protocol) || '',
                 'Cache-Control': 'no-store',
                 'X-Content-Type-Options': 'nosniff',
             });
