@@ -883,8 +883,9 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             const filtered = filterArchiveEntries(scan.entries, parsed.filter);
             const { offset, limit } = page;
             // 文件级错误的完整消息（含服务端路径）只进日志：响应里只给中文原因 + errno 码
-            if (scan.error) {
-                console.error(`[${new Date().toISOString()}] 归档文件不可读(${file}): ${scan.error}`);
+            // hasError 是布尔事实：error 文本可能为空串，不能拿它判"有没有错"
+            if (scan.hasError) {
+                console.error(`[${new Date().toISOString()}] 归档文件不可读(${file}): ${scan.error || '(无错误信息)'}`);
             }
             return adminJson(res, 200, {
                 file,
@@ -899,9 +900,9 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                 // 文件级错误：仅 unreadable 时给原因，且必须是中文；
                 // detail 只留 errno 码（完整消息含服务端路径，只进服务端日志）
                 error: scan.state === 'unreadable'
-                    ? (scan.error ? '归档文件不可读（可能已损坏）' : '抓包文件未收尾（0 字节，暂不可读）')
+                    ? (scan.hasError ? '归档文件不可读（可能已损坏）' : '抓包文件未收尾（0 字节，暂不可读）')
                     : undefined,
-                detail: scan.error ? errnoOf(scan.error) || undefined : undefined,
+                detail: scan.hasError ? errnoOf(scan.error) || undefined : undefined,
             });
         }
         // 归档记录详情：sudo（headers/body 内容与开启抓包同一把钥匙，不低于落盘 0700 的暴露面）
@@ -1010,17 +1011,17 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                     //   unreadable + error → 文件真坏了 → 500「损坏」
                     //   unreadable（0 字节）→ 同样没落盘 → 404「未收尾」
                     //   可读但索引里没这个 id → 404「未落盘」
-                    // 注意顺序不可换：Node 的 zstd 对未收尾帧抛 Z_BUF_ERROR（scan.error 有值），
-                    // 先看 error 会把"抓包进行中"误判成"归档文件损坏"（Node 部署尤其明显）。
-                    if (scan.state === 'active' || (scan.state === 'unreadable' && !scan.error)) {
+                    // 注意顺序不可换：Node 的 zstd 对未收尾帧抛 Z_BUF_ERROR（scan.hasError 为真），
+                    // 先看错误会把"抓包进行中"误判成"归档文件损坏"（Node 部署尤其明显）。
+                    if (scan.state === 'active' || (scan.state === 'unreadable' && !scan.hasError)) {
                         return adminJson(res, 404, {
                             error: 'record not in memory and file not finalized',
                             message: '该记录所在的抓包文件尚未收尾，暂不可读',
                         });
                     }
-                    if (scan.error) {
+                    if (scan.hasError) {
                         // 文件真坏了：报真实原因（不得说成"记录未落盘"，运维会被带偏）
-                        console.error(`[${new Date().toISOString()}] 归档文件不可读(${file}): ${scan.error}`);
+                        console.error(`[${new Date().toISOString()}] 归档文件不可读(${file}): ${scan.error || '(无错误信息)'}`);
                         return adminJson(res, 500, {
                             error: '归档文件不可读（可能已损坏）',
                             detail: errnoOf(scan.error) || undefined,

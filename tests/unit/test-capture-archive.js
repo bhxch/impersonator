@@ -413,6 +413,33 @@ test('截断的 zstd 帧标记为 unreadable 并给出错误原因', async () =>
     assert.ok(r.error, 'unreadable 必须带错误原因, 便于区分帧未收尾/文件损坏/权限不足');
 });
 
+// 「是否出错」是布尔事实，不能靠错误消息文本的真值判定：消息为空串时（如某些流错误
+// 只带 code 不带 message），用 `if (scan.error)` 判错会得到假值 → 损坏文件被判成 ok，
+// 用户看到一份"读得好好的"归档，实际内容是坏的。
+test('错误消息为空串时损坏文件仍判 unreadable（不靠消息文本判错）', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1)]);
+    const compressed = fs.readFileSync(path.join(dir, 'capture-20261206-001.zst'));
+
+    // 读流桩：先吐出合法压缩数据（解压后有产出），再以**空 message** 的错误收场。
+    // 不 push(null)：流保持打开，直到我们主动报错——这样 produced > 0 且确有错误。
+    const orig = fs.createReadStream;
+    fs.createReadStream = () => {
+        const { Readable } = require('node:stream');
+        const s = new Readable({ read() {} });
+        s.push(compressed);
+        setTimeout(() => s.emit('error', new Error('')), 50);
+        return s;
+    };
+    try {
+        const r = await archive.openArchive(dir, 'capture-20261206-001.zst', {});
+        assert.strictEqual(r.hasError, true, '有流错误必须如实标出');
+        assert.strictEqual(r.state, 'unreadable', '损坏文件不得判成 ok（哪怕错误消息为空串）');
+    } finally {
+        fs.createReadStream = orig;
+    }
+});
+
 test('非法目录参数抛中文错误', async () => {
     await assert.rejects(() => archive.openArchive(null, 'capture-20261206-001.zst', {}), /抓包目录/);
     await assert.rejects(() => archive.openArchive(123, 'capture-20261206-001.zst', {}), /抓包目录/);

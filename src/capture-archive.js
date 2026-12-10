@@ -530,7 +530,10 @@ async function scanFile(filePath, name, cap, onProgress, ring) {
         truncated,
         scanMs: Date.now() - started,
         produced: stats.produced,    // 解压产出字节数（判 unreadable 用）
-        error: stats.error ? stats.error.message : undefined,  // 解压/读盘错误原因
+        // 出错与否**不靠错误消息文本判定**：message 可能为空串（如自定义 Error('')），
+        // 空串会让 `if (scan.error)` 变假值 → 损坏文件被判成 ok（stateOf 用它）。
+        hasError: !!stats.error,     // 布尔事实：有流错误
+        error: stats.error ? stats.error.message : undefined,  // 解压/读盘错误原因（可能为空串）
     };
 }
 
@@ -549,7 +552,10 @@ function resultCopy(res) {
  */
 function stateOf(scan, isActive) {
     if (isActive) return 'active';
-    if (scan.error || scan.produced === 0) return 'unreadable';
+    // hasError 是布尔事实（不依赖错误消息文本）；error 文本只用于展示原因。
+    // 早期实现用 `scan.error`（消息字符串）判错：message 为空串时它是假值 →
+    // 损坏文件被判成 ok，用户看到一份"读得好好的"归档，实际内容是坏的。
+    if (scan.hasError || scan.produced === 0) return 'unreadable';
     return 'ok';
 }
 
