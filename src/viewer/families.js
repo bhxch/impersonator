@@ -427,6 +427,13 @@
             tools: [],
             notices: [],
             truncated: false,
+            // 块数/段数护栏触发（spec §7.5「结构化 tab 另设块数护栏」）：
+            // 超出只渲染前 N 条并提示 + 给"在新页面查看"按钮。渲染端据此挂入口。
+            // 溢出提示走独立的 overflowNotices（不进 notices）——渲染端要给它们挂按钮，
+            // 混在通用告警里就得靠字符串匹配去认，脆。
+            blockOverflow: false,
+            segmentOverflow: false,
+            overflowNotices: [],
         };
         let segments = 0;
         let blockOverflow = false;
@@ -441,7 +448,8 @@
                 if (ir.blocks.length >= IR_BLOCK_LIMIT) {
                     if (!blockOverflow) {
                         blockOverflow = true;
-                        ir.notices.push('消息块超过 ' + IR_BLOCK_LIMIT + ' 条，后续不再展开');
+                        ir.blockOverflow = true;   // 渲染端据此挂「在新页面查看」入口
+                        ir.overflowNotices.push('消息块超过 ' + IR_BLOCK_LIMIT + ' 条，后续不再展开');
                     }
                     return -1;
                 }
@@ -457,7 +465,8 @@
                 if (segments >= IR_SEGMENT_LIMIT) {
                     if (!segmentOverflow) {
                         segmentOverflow = true;
-                        ir.notices.push('段落超过 ' + IR_SEGMENT_LIMIT + ' 个，后续不再展开');
+                        ir.segmentOverflow = true;  // 渲染端据此挂「在新页面查看」入口
+                        ir.overflowNotices.push('段落超过 ' + IR_SEGMENT_LIMIT + ' 个，后续不再展开');
                     }
                     return -1;
                 }
@@ -473,14 +482,16 @@
                 if (room <= 0) {
                     if (!segmentOverflow) {
                         segmentOverflow = true;
-                        ir.notices.push('段落超过 ' + IR_SEGMENT_LIMIT + ' 个，后续不再展开');
+                        ir.segmentOverflow = true;  // 渲染端据此挂「在新页面查看」入口
+                        ir.overflowNotices.push('段落超过 ' + IR_SEGMENT_LIMIT + ' 个，后续不再展开');
                     }
                     return -1;
                 }
                 const take = segs.length > room ? segs.slice(0, room) : segs;
                 if (take.length < segs.length && !segmentOverflow) {
                     segmentOverflow = true;
-                    ir.notices.push('段落超过 ' + IR_SEGMENT_LIMIT + ' 个，后续不再展开');
+                    ir.segmentOverflow = true;  // 渲染端据此挂「在新页面查看」入口
+                    ir.overflowNotices.push('段落超过 ' + IR_SEGMENT_LIMIT + ' 个，后续不再展开');
                 }
                 segments += take.length;
                 b.segments.splice(at, 0, ...take);

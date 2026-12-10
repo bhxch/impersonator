@@ -1318,3 +1318,28 @@ test('响应解析:usage 为 null 不告警(缺值语义)', () => {
     assert.ok(!ir.summary.some(s => s.kind === 'usage'), '没有 usage 就不该有 usage 摘要卡');
 });
 
+
+// 块数/段数护栏（spec §7.5「结构化 tab 另设块数护栏」）：超出只渲染前 N 条并提示，
+// 且提示要能被渲染端挂上"看全量"入口——故走独立的 overflowNotices（不进 notices：
+// 混在通用告警里渲染端就得靠字符串匹配去认，脆）。
+test('块数护栏:只渲染前 500 块并标出溢出(提示走 overflowNotices)', () => {
+    const msgs = Array.from({ length: 600 }, (_, i) => ({
+        role: i % 2 ? 'assistant' : 'user', content: 'hi' + i,
+    }));
+    const ir = parseRequestFamily('anthropic', JSON.stringify({ model: 'm', messages: msgs }));
+    assert.strictEqual(ir.blocks.length, 500, '只渲染前 500 块');
+    assert.strictEqual(ir.blockOverflow, true, '须标出块数溢出（渲染端据此挂入口）');
+    assert.ok(ir.overflowNotices.some(n => /消息块超过/.test(n)), '溢出提示须在 overflowNotices');
+    assert.ok(!ir.notices.some(n => /消息块超过/.test(n)), '溢出提示不该混进通用告警');
+});
+
+test('块数未超限时不得标溢出(不得给无谓的"看全量"入口)', () => {
+    const msgs = Array.from({ length: 10 }, (_, i) => ({
+        role: i % 2 ? 'assistant' : 'user', content: 'hi' + i,
+    }));
+    const ir = parseRequestFamily('anthropic', JSON.stringify({ model: 'm', messages: msgs }));
+    assert.strictEqual(ir.blocks.length, 10);
+    assert.strictEqual(ir.blockOverflow, false);
+    assert.strictEqual(ir.segmentOverflow, false);
+    assert.deepStrictEqual(ir.overflowNotices, [], '无溢出就没有溢出提示');
+});

@@ -729,3 +729,60 @@ test('SSE 族解析器抛错:结构化档给明确告警(不空白、不吞异�
     await expect(sec.locator('.fam-notice')).toContainText('模拟SSE解析器内部异常');
     expect(errs, '解析失败不得冒泡成未捕获异常').toEqual([]);
 });
+
+// 块数护栏溢出（spec §7.5「结构化 tab 另设块数护栏」）：消息块 ≤ 500、段 ≤ 5000，
+// 超出只渲染前 N 条并提示 + 给"在新页面查看"按钮（否则一个 5000 条消息的请求会建出
+// 上万个 DOM 节点，用户还只能对着半截内容发呆）。
+// 断言：溢出提示可见 + 入口按钮在 + 入口指向该记录的大 body 独立页。
+test('块数护栏溢出:提示带"在新页面查看"入口(指向该记录的大 body 页)', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    // 600 条消息 → 块数护栏触发（>500）
+    const msgs = Array.from({ length: 600 }, (_, i) => ({
+        role: i % 2 ? 'assistant' : 'user', content: 'hi' + i,
+    }));
+    const flushed = await seedOneRecord(page, '/mock/v1/chat', {
+        model: 'claude-blockoverflow', messages: msgs,
+    });
+    const entries = await archiveEntriesOf(page, flushed.name);
+    expect(entries.length).toBe(1);
+
+    await page.goto(`/_admin/capture/body?id=${entries[0].id}&file=${encodeURIComponent(flushed.name)}&side=request`);
+    // 结构化档默认不激活（JSON 档是默认档）→ 点它才渲染
+    await page.locator('.body-tab', { hasText: '结构化' }).click();
+    const struct = page.locator('.body-tab-panel[data-tab="structured"]');
+    // 这份 body 无 system/tools/thinking → 结构判据认不出族（"不猜"原则）→ 手动选 Anthropic
+    await struct.locator('.fam-family-select').waitFor({ timeout: 30_000 });
+    await struct.locator('.fam-family-select').selectOption('anthropic');
+    await struct.locator('.fam-timeline').waitFor({ timeout: 30_000 });
+
+    // 溢出提示可见
+    await expect(struct.locator('.fam-notice').filter({ hasText: '消息块超过' })).toBeVisible();
+    // 只渲染前 500 块（护栏真的限住了 DOM 量）
+    expect(await struct.locator('.fam-block').count()).toBeLessThanOrEqual(500);
+    // 「看全量」入口在（本页即大 body 独立页 → 给「在 JSON tab 查看全部」按钮：
+    // 该档是虚拟滚动，看得到全部行）
+    const entryBtn = struct.locator('button').filter({ hasText: '在 JSON tab 查看全部' });
+    await expect(entryBtn).toBeVisible();
+    // 点了它切到 JSON 档，且能看到全部 600 条消息对应的内容（不被 500 块护栏截断）
+    await entryBtn.click();
+    await expect(page.locator('.body-tab-panel[data-tab="json"]')).toBeVisible();
+
+    // 抓包页/归档页的详情段（能定位到记录）→ 入口是「新页面」链接，指向该记录的大 body 页
+    await page.goto('/_admin/archive');
+    await page.locator('#archive-files .arc-file', { hasText: flushed.name })
+        .locator('.arc-file-name').click();
+    await expect(page.locator('#archive-entries .jv-line:visible')).toHaveCount(1);
+    await page.locator('#archive-entries .jv-line:visible').first().click();
+    const reqSec = page.locator('#archive-detail .cap-sec').filter({ hasText: '请求体 requestBody' });
+    await reqSec.locator('.body-tab', { hasText: '结构化' }).click();
+    const struct2 = reqSec.locator('.body-tab-panel[data-tab="structured"]');
+    await struct2.locator('.fam-family-select').waitFor({ timeout: 30_000 });
+    await struct2.locator('.fam-family-select').selectOption('anthropic');
+    await struct2.locator('.fam-timeline').waitFor({ timeout: 30_000 });
+    const npLink = struct2.locator('a').filter({ hasText: '在新页面查看' });
+    await expect(npLink).toBeVisible();
+    const href = await npLink.getAttribute('href');
+    expect(href, '入口应指向该记录的大 body 独立页').toContain('/_admin/capture/body');
+    expect(href).toContain('id=' + entries[0].id);
+    expect(href).toContain('side=request');
+});

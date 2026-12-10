@@ -4296,19 +4296,24 @@ try {
         return '';
     }
 
-    // 「在新页面查看」入口（spec §7.5.1）：截断或超 CAP_NEW_PAGE 时给出；
-    // 记录缺 captureFile（旧格式/尚未落盘）时只带 id——服务端内存优先、磁盘回落。
+    // 大 body 独立页的 URL（spec §7.5.1）：记录缺 captureFile（旧格式/尚未落盘）时只带 id
+    // ——服务端内存优先、磁盘回落。
     // from = 来源页（capture / archive）：大 body 独立页据此把「← 返回」指回来源页
     // （管理台响应带 Referrer-Policy: no-referrer → document.referrer 恒空，只能靠显式参数）
+    function newPageUrl(rec, side, from) {
+        return '/_admin/capture/body?id=' + encodeURIComponent(rec && rec.id != null ? rec.id : '')
+            + (rec && rec.captureFile ? '&file=' + encodeURIComponent(rec.captureFile) : '')
+            + '&side=' + encodeURIComponent(BODY_SIDE_BY_SECTION[side] || 'response')
+            + (from ? '&from=' + encodeURIComponent(from) : '');
+    }
+
+    // 「在新页面查看」入口（spec §7.5.1）：截断或超 CAP_NEW_PAGE 时给出；
     function buildNewPageLink(rec, side, totalBytes, truncated, from) {
         if (!truncated && totalBytes <= CAP_NEW_PAGE) return null;
         var a = el('a', 'btn-sm', truncated
             ? '在新页面查看已截断内容（前 ' + fmtBytes(totalBytes) + '）'
             : '在新页面查看完整内容');
-        a.href = '/_admin/capture/body?id=' + encodeURIComponent(rec && rec.id != null ? rec.id : '')
-            + (rec && rec.captureFile ? '&file=' + encodeURIComponent(rec.captureFile) : '')
-            + '&side=' + encodeURIComponent(BODY_SIDE_BY_SECTION[side] || 'response')
-            + (from ? '&from=' + encodeURIComponent(from) : '');
+        a.href = newPageUrl(rec, side, from);
         a.target = '_blank';
         a.rel = 'noopener';
         return a;
@@ -4338,6 +4343,8 @@ try {
             endpointProtocol: endpointProtocolOf(rec),
             backendProtocol: backendProtocolOf(rec),
             contentType: contentTypeOf(rec),
+            // 块数护栏溢出时的"看全量"入口：新页面（spec §7.5「给在新页面查看按钮」）
+            newPageUrl: rec && rec.id != null ? newPageUrl(rec, side, from) : '',
             jsonPanel: function (host) { buildJsonBodyPanel(host, full, rec, side, totalBytes); }
         });
         return sec;
@@ -4829,6 +4836,20 @@ try {
         (ir.notices || []).forEach(function (n) {
             wrap.appendChild(el('p', 'fam-notice', n));
         });
+        // 块数/段数护栏溢出（spec §7.5「结构化 tab 另设块数护栏」）：
+        // 超出只渲染前 N 条并提示 + 给"在新页面查看"按钮——否则一个 5000 条消息的
+        // 请求会建出上万个 DOM 节点，用户还只能对着半截内容发呆。
+        (ir.overflowNotices || []).forEach(function (n) {
+            var p = el('p', 'fam-notice', n);
+            if (typeof o.onOverflow === 'function') {
+                var entry = o.onOverflow();          // 调用方给"看全量"的入口
+                if (entry) {
+                    p.appendChild(document.createTextNode(' '));
+                    p.appendChild(entry);
+                }
+            }
+            wrap.appendChild(p);
+        });
         // 截断：末尾标记 + 「在原文 tab 查看完整字节」入口
         if (ir.truncated) {
             var tr = el('p', 'fam-truncated', '内容被截断（已显示前 ' + blocks.length + ' 条消息）');
@@ -5106,9 +5127,11 @@ try {
 
     // ---- 三档 tab 框架 ----
     // opts = { text, side, truncated, familyHint, familyKey, endpointProtocol, backendProtocol,
-    //           contentType, familyUrl, jsonPanel, rawPanel }
+    //           contentType, familyUrl, jsonPanel, rawPanel, newPageUrl }
     //   jsonPanel / rawPanel：可选，调用方自定义该档内容（缺省用通用实现）
     //   familyUrl：手动选族时把族写回 URL 的 ?family=（大 body 独立页开，抓包页/归档页关）
+    //   newPageUrl：块数护栏溢出时的"看全量"入口（抓包页/归档页给新页面链接；缺省则给
+    //                「在 JSON tab 查看」——该档是虚拟滚动，看得到全部行）
     function renderBodyTabs(container, opts) {
         var o = opts || {};
         var text = typeof o.text === 'string' ? o.text : '';
@@ -5119,6 +5142,24 @@ try {
         var isResponseSide = (side === 'response' || side === 'clientResponse');
         var sse = isResponseSide && bodyIsSse(text, o.contentType);
         var asm = null; // SSE 组装结果（响应侧 SSE 才产出）
+
+        // 块数/段数护栏溢出时的"看全量"入口（spec §7.5）：
+        // - 有 newPageUrl（抓包页/归档页能定位到记录）→ 给新页面链接；
+        // - 否则（大 body 独立页）→ 给「在 JSON tab 查看」：该档是虚拟滚动，能看全量。
+        // 两者都没有 → 返回 null（不给入口）。
+        function overflowEntry() {
+            if (typeof o.newPageUrl === 'string' && o.newPageUrl) {
+                var a = el('a', 'btn-sm', '在新页面查看');
+                a.href = o.newPageUrl;
+                a.target = '_blank';
+                a.rel = 'noopener';
+                return a;
+            }
+            var b = el('button', 'btn-sm', '在 JSON tab 查看全部');
+            b.type = 'button';
+            b.addEventListener('click', function () { activate('json'); });
+            return b;
+        }
 
         var wrap = el('div', 'body-tabs');
         var bar = el('div', 'body-tab-bar');
@@ -5192,7 +5233,10 @@ try {
                     return;
                 }
                 var tlHost = el('div');
-                renderFamilyTimeline(tlHost, sseIr, { onShowRaw: function () { activate('raw'); } });
+                renderFamilyTimeline(tlHost, sseIr, {
+                    onShowRaw: function () { activate('raw'); },
+                    onOverflow: overflowEntry,
+                });
                 p.appendChild(tlHost);
                 return;
             }
@@ -5217,7 +5261,10 @@ try {
                     '协议族解析失败（' + String(errP && errP.message ? errP.message : errP) + '）：本档暂不可用'));
                 return;
             }
-            renderFamilyTimeline(p, ir, { onShowRaw: function () { activate('raw'); } });
+            renderFamilyTimeline(p, ir, {
+                onShowRaw: function () { activate('raw'); },
+                onOverflow: overflowEntry,
+            });
         }
 
         function buildJson(p) {
