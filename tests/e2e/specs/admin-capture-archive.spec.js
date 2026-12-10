@@ -807,3 +807,36 @@ test('大 body 页:权威协议信号定族(典型 Anthropic 请求体无需手�
     await expect(struct.locator('.fam-seg-label')).toContainText('Anthropic');
     await expect(struct.locator('.fam-family-select')).toHaveCount(0);
 });
+
+// 筛选 + 分页的组合口径：total = 筛选后命中总数（不是当页条数），
+// entries = 当页条目。服务端改成"计数与取页一次扫完"（不复制整份 entries）后，
+// 这两个值必须仍是筛选口径，不能退化成"当页条数"或"未筛选总数"。
+test('归档筛选 + 分页:total 是筛选后总数,entries 是当页条目', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const flushed = await seedArchiveFile(page);   // 两条记录：200 与 500
+
+    const q = async (qs) => {
+        const res = await page.request.get(
+            `/_admin/api/capture/archive?file=${encodeURIComponent(flushed.name)}${qs}`);
+        expect(res.status()).toBe(200);
+        return await res.json();
+    };
+
+    // 不筛选：total=2，取 1 条 → 当页 1 条
+    const all = await q('&offset=0&limit=1');
+    expect(all.total).toBe(2, 'total 须是筛选后命中总数');
+    expect(all.totalAll).toBe(2);
+    expect(all.entries.length).toBe(1, 'entries 须是当页条目');
+    expect(all.offset).toBe(0);
+
+    // 按状态码筛选（500）：total=1，取 1 条 → 当页 1 条
+    const filtered = await q('&status=500&offset=0&limit=1');
+    expect(filtered.total).toBe(1, 'total 须是筛选后的命中数');
+    expect(filtered.entries.length).toBe(1);
+    expect(filtered.entries[0].status).toBe(500, '当页条目须是筛选命中的那条');
+
+    // 筛选后取第二页（offset=1）：当页为空（只有 1 条命中）
+    const page2 = await q('&status=500&offset=1&limit=1');
+    expect(page2.total).toBe(1);
+    expect(page2.entries.length).toBe(0, '超出命中数的页应为空');
+});
