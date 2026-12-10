@@ -121,13 +121,73 @@ function findBodyCut(line) {
 }
 
 /**
+ * 从已扫出的 body 键位置推出 body 字段组的起点（切点）——**必须与 findBodyCut 同口径**。
+ *
+ * 同口径的要点：只认 BODY_KEY_NEEDLES 里的两个键（requestBody / responseBody），
+ * 且切点取**首个** needle 的位置（不是四侧里最靠前的）——clientResponseBody /
+ * upstreamRequestBody 出现在更前面时，findBodyCut 不会把它们当切点，这里也不能。
+ * 否则快路径判定会与扫描器漂移 → 同一行"列表里算有效、搜索里算坏"。
+ */
+function bodyCutFromPositions(text, positions) {
+    let cut = -1;
+    for (const needle of BODY_KEY_NEEDLES) {
+        // needle 形如 ,"requestBody": → 取其键名部分去 positions 里查
+        const key = needle.slice(2, -2);   // 去掉首尾的 , 与 " : → requestBody
+        const poss = positions.get(key);
+        if (!poss || poss.length === 0) continue;
+        // findBodyCut 的 needle 是「逗号 + 引号」**紧邻**（键前有空白就匹配不上）；
+        // 而 positions 的键位允许键前有空白 → 这里必须逐个候选回退到「逗号紧邻引号」
+        // 的那个，否则口径会与 findBodyCut 相反（键前有空白时一个找得到、一个找不到）。
+        for (const pos of poss) {
+            const at = pos.keyStart - 1;    // 键位前一格
+            if (at >= 0 && text[at] === ',') {
+                if (cut < 0 || at < cut) cut = at;
+                break;                      // 首个「逗号紧邻引号」的候选即 findBodyCut 会匹配的那个
+            }
+        }
+    }
+    return cut;
+}
+
+/**
+ * 一次扫出**全部四侧** body 键的位置（Map<key, positions[]>）。
+ *
+ * 搜索路径此前要把同一份 body 键位置扫两遍：inspectRow 的快路径经 fastParse →
+ * findBodyCut 扫一遍找切点，之后 findBodyLiteral 又按侧各扫一遍（4 侧 → 4 遍）。
+ * 实测 20000 行：body 键定位 60ms > 快路径前缀 parse 52ms——纯重复劳动。
+ * 这里一次扫完给两处复用。
+ *
+ * positions 元素 { keyStart, valueStart }：与 findBodyKeyPositions 同口径
+ * （键前跳过空白后须紧邻 '{' 或 ','，避免命中 body 字符串内部的同名键）。
+ */
+function findAllBodyKeyPositions(text) {
+    const out = new Map();
+    for (const key of Object.values(SIDE_BODY_KEY)) {
+        const needle = `"${key}":`;
+        let from = 0;
+        for (;;) {
+            const at = text.indexOf(needle, from);
+            if (at < 0) break;
+            from = at + needle.length;
+            let p = at - 1;
+            while (p >= 0 && (text[p] === ' ' || text[p] === '\t')) p -= 1;
+            if (p < 0 || (text[p] !== '{' && text[p] !== ',')) continue;
+            let arr = out.get(key);
+            if (!arr) { arr = []; out.set(key, arr); }
+            arr.push({ keyStart: at, valueStart: at + needle.length });
+        }
+    }
+    return out;
+}
+
+/**
  * 元数据前缀快路径：只解析「元数据 + header 数组」这段有界前缀，body 一字节不碰。
  * 切点取 body 字段组起点之前——比切在 `,"requestHeaders"` 之前多带三个 header 数组
  * （几 KB），换来 content-type 也取得到；body 仍完全不解析。
  * 取不到所需字段 → 返回 null，由调用方回退整行 parse。
  */
-function fastParse(line) {
-    const cut = findBodyCut(line);
+function fastParse(line, positions) {
+    const cut = positions ? bodyCutFromPositions(line, positions) : findBodyCut(line);
     if (cut < 0) return null;
     let obj;
     try { obj = JSON.parse(line.slice(0, cut) + '}'); } catch { return null; }
@@ -892,12 +952,28 @@ function findBodyKeyPositions(text, key) {
 function findBodyLiteral(text, key, literalRe) {
     const positions = findBodyKeyPositions(text, key);
     if (positions.length === 0) return null;
-    const last = positions[positions.length - 1];
+    return bodyLiteralAt(text, positions[positions.length - 1], literalRe);
+}
+
+// 从**已定位**的 body 键位置求字面量区间（findBodyLiteral 的复用版：
+// 键位置已由 findAllBodyKeyPositions 扫出，不必再扫一遍全文）。
+// 取最后一个键位：当前记录 schema 是扁平的（无嵌套同名键），首个与末个等价；
+// 但将来元数据里若出现嵌套的 requestBody 键，顶层字段总在其后 → 取末个才是顶层那个。
+function bodyLiteralAt(text, last, literalRe) {
     if (text[last.valueStart] !== '"') return null;      // 值不是字符串（正常不会发生）
     literalRe.lastIndex = last.valueStart;
     const m = literalRe.exec(text);
     if (!m) return { start: last.valueStart, end: text.length, closed: false };
     return { start: last.valueStart, end: last.valueStart + m[0].length, closed: true };
+}
+
+// 从**已扫出**的 body 键位置表里取某侧的字面量区间（键位缺失 → null）。
+// 与 findBodyLiteral 同口径（取末个键位），但不再扫全文。
+function bodyLiteralFromPositions(text, positions, key, literalRe) {
+    if (!positions) return null;
+    const poss = positions.get(key);
+    if (!poss || poss.length === 0) return null;
+    return bodyLiteralAt(text, poss[poss.length - 1], literalRe);
 }
 
 /**
@@ -913,28 +989,30 @@ function findBodyLiteral(text, key, literalRe) {
  *     且把 body 成员换成同形状占位成员后的"骨架行"能 parse。
  *     （把合法 JSON 字符串换成合法 JSON 字符串不改变整行的合法性 → 与整行 parse 等价。）
  *
- * 返回 { valid, bodies }：
- *   valid —— 该行是不是有效记录（口径与扫描器一致）；
- *   bodies —— 慢路径下已定位的 body 字面量 Map<side, { start, end, closed }>；
- *             快路径下为 null（body 位置留到"整行粗筛命中之后"再找：
- *             粗筛没命中的行不必碰 body 正文，body 可达 MB 级）。
+ * 返回 { valid, bodies, positions }：
+ *   valid     —— 该行是不是有效记录（口径与扫描器一致）；
+ *   bodies    —— 已定位的 body 字面量 Map<side, { start, end, closed }>；
+ *   positions —— 四侧 body 键位置 Map<key, positions[]>（一次扫描的产物，
+ *                供搜索侧复用：粗筛没命中的行不必再扫一遍 body 键）。
  */
 function inspectRow(text, sides, literalRe, strictRe) {
-    if (fastParse(text)) {
+    // 四侧 body 键位置一次扫完（此前：快路径 findBodyCut 扫一遍 + 之后每侧再扫一遍）
+    const positions = findAllBodyKeyPositions(text);
+    if (fastParse(text, positions)) {
         // 快路径成立 → 有效记录（与扫描器同一个函数 → 口径不可能打架）
-        return { valid: true, bodies: null };
+        return { valid: true, bodies: null, positions };
     }
     // 慢路径：与整行 parse 等价的判定
     const members = [];        // body 成员区间（骨架行里换成占位成员）
     const bodies = new Map();
     for (const side of ALL_SIDES) {
-        const positions = findBodyKeyPositions(text, SIDE_BODY_KEY[side]);
+        const poss = positions.get(SIDE_BODY_KEY[side]) || [];
         let effective = null;
-        for (const pos of positions) {
+        for (const pos of poss) {
             if (text[pos.valueStart] !== '"') continue;   // 值不是字符串 → 不是 body 成员
             strictRe.lastIndex = pos.valueStart;
             const m = strictRe.exec(text);
-            if (!m) return { valid: false, bodies };       // 字面量非法/未闭合 → 整行不是合法 JSON
+            if (!m) return { valid: false, bodies, positions };  // 字面量非法/未闭合 → 整行不是合法 JSON
             const end = pos.valueStart + m[0].length;
             members.push({ keyStart: pos.keyStart, end });
             effective = { start: pos.valueStart, end, closed: true };
@@ -951,8 +1029,8 @@ function inspectRow(text, sides, literalRe, strictRe) {
         pos = mem.end;
     }
     skeleton += text.slice(pos);
-    try { JSON.parse(skeleton); } catch { return { valid: false, bodies }; }
-    return { valid: true, bodies };
+    try { JSON.parse(skeleton); } catch { return { valid: false, bodies, positions }; }
+    return { valid: true, bodies, positions };
 }
 
 /**
@@ -1145,9 +1223,11 @@ async function searchArchive(dir, name, q, opts = {}) {
         for (const side of sides) {
             // body 位置：慢路径已在判定里定位好；快路径到这里才找
             //（粗筛没命中的行根本不进这个循环 → 不碰 body 正文）。
+            // body 位置：慢路径已在判定里定位好；快路径复用同一次扫描扫出的键位置
+            //（此前快路径要按侧再扫一遍全文找 body 键——与判定阶段的扫描重复）
             const lit = row.bodies
                 ? row.bodies.get(side)
-                : findBodyLiteral(text, SIDE_BODY_KEY[side], literalRe);
+                : bodyLiteralFromPositions(text, row.positions, SIDE_BODY_KEY[side], literalRe);
             if (!lit) continue;
             // 侧级粗筛：原文里该 body 区间内搜不到 → 该侧必无命中（不必解码）。
             // 只看**起点**是否落在区间内：\uXXXX 形态的长度与字面量不同，结束点可能越界，
@@ -1203,4 +1283,8 @@ module.exports = {
     getArchiveRecord, getArchiveRecordRaw, getArchiveRecordJson, findLineById,
     // 正文关键词搜索（全量流式扫盘，结果不缓存）
     searchArchive,
+    // 测试钩子：快路径切点的两个实现（扫描器口径 vs 复用已扫键位置的实现）。
+    // 两者必须永远给出同一个切点——否则快路径判定漂移 → 同一行"列表里算有效、
+    // 搜索里算坏"。单测做随机差分比对。
+    __test: { findBodyCut, bodyCutFromPositions, findAllBodyKeyPositions },
 };

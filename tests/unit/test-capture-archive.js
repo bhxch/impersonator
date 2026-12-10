@@ -1399,3 +1399,34 @@ test('坏行口径与扫描器同源：随机损坏的行下两处计数一致�
     }
 });
 
+
+// 快路径切点口径的差分护栏：扫描器的 findBodyCut 与「复用已扫 body 键位置」的
+// bodyCutFromPositions 必须给出**同一个**切点。
+// 不一致的后果：快路径判定漂移 → 同一行「列表里算有效、搜索里算坏」，
+// 或反之（16edde1 修过一次的正是这类口径打架）。
+test('快路径切点:两个实现口径必须一致（随机差分）', () => {
+    const { findBodyCut, bodyCutFromPositions, findAllBodyKeyPositions } = archive.__test;
+    // 递归造随机的行：含各种 body 键、嵌套同名键、空白差异
+    const rnd = (depth) => {
+        const r = Math.random();
+        if (depth > 2 || r < 0.5) return [1, 's', true, null][Math.floor(Math.random() * 4)];
+        if (r < 0.75) return Array.from({ length: Math.floor(Math.random() * 3) }, () => rnd(depth + 1));
+        const o = {};
+        for (const k of ['a', 'requestBody', 'responseBody', 'clientResponseBody', 'upstreamRequestBody']) {
+            if (Math.random() < 0.6) o[k] = rnd(depth + 1);
+        }
+        return o;
+    };
+    let diff = 0;
+    for (let i = 0; i < 5000; i++) {
+        let txt = JSON.stringify(rnd(0));
+        if (Math.random() < 0.3) txt = txt.replace(/,"/g, ', "');   // 键前加空白
+        const a = findBodyCut(txt);
+        const b = bodyCutFromPositions(txt, findAllBodyKeyPositions(txt));
+        if (a !== b) {
+            diff += 1;
+            if (diff <= 3) assert.fail(`切点口径不一致：findBodyCut=${a} bodyCutFromPositions=${b}\n  行：${txt.slice(0, 200)}`);
+        }
+    }
+    assert.strictEqual(diff, 0, '两个实现的切点口径必须完全一致');
+});
