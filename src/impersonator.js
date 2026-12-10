@@ -467,22 +467,36 @@ function parseArchiveFilter(params) {
     return { ok: true, filter };
 }
 
-// 按筛选条件过滤索引条目（内存里做，不重扫文件）
-function filterArchiveEntries(entries, filter) {
-    return entries.filter(e => {
-        if (filter.statuses && !filter.statuses.has(Number(e.status))) return false;
-        if (filter.from !== null || filter.to !== null) {
-            const t = Date.parse(e.t);
-            if (!Number.isFinite(t)) return false;
-            if (filter.from !== null && t < filter.from) return false;
-            if (filter.to !== null && t > filter.to) return false;
-        }
-        // 三侧的截断标记都参与（spec §7.16：body 侧数统一为四侧）：转换部署下客户端侧
-        // （clientResponseBody）往往比上游侧更大，"上游未截断、客户端截断"正是
-        // "客户端拿到了不完整回答"的那些记录——只看截断必须能筛出它们
-        if (filter.trunc && !(e.requestBodyTruncated || e.responseBodyTruncated || e.clientResponseBodyTruncated)) return false;
-        return true;
-    });
+// 单条索引条目是否命中筛选条件
+function archiveEntryMatches(e, filter) {
+    if (filter.statuses && !filter.statuses.has(Number(e.status))) return false;
+    if (filter.from !== null || filter.to !== null) {
+        const t = Date.parse(e.t);
+        if (!Number.isFinite(t)) return false;
+        if (filter.from !== null && t < filter.from) return false;
+        if (filter.to !== null && t > filter.to) return false;
+    }
+    // 三侧的截断标记都参与（spec §7.16：body 侧数统一为四侧）：转换部署下客户端侧
+    // （clientResponseBody）往往比上游侧更大，"上游未截断、客户端截断"正是
+    // "客户端拿到了不完整回答"的那些记录——只看截断必须能筛出它们
+    if (filter.trunc && !(e.requestBodyTruncated || e.responseBodyTruncated || e.clientResponseBodyTruncated)) return false;
+    return true;
+}
+
+// 筛选 + 分页：**计数与取页一次扫完**，不复制整份 entries。
+// 原实现 filter() 出整份命中数组（模块上限 50 万条 → 数 MB 分配/请求，
+// 且归档页按需分页取数时频率高）——计数必须全量扫（无法避免），
+// 但复制整份数组可以避免：只把当页窗口内的条目收进结果数组。
+// 返回 { total, entries }：total = 命中总数，entries = 当页条目。
+function filterArchivePage(entries, filter, offset, limit) {
+    let total = 0;
+    const page = [];
+    for (const e of entries) {
+        if (!archiveEntryMatches(e, filter)) continue;
+        if (total >= offset && page.length < limit) page.push(e);
+        total += 1;
+    }
+    return { total, entries: page };
 }
 
 // 分页参数：offset 默认 0；limit 默认 200、上限 1000。
@@ -880,8 +894,9 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             } catch (e) {
                 return archiveFail(res, e);
             }
-            const filtered = filterArchiveEntries(scan.entries, parsed.filter);
             const { offset, limit } = page;
+            // 计数 + 取页一次扫完：不复制整份 entries（50 万条 → 数 MB/请求）
+            const filtered = filterArchivePage(scan.entries, parsed.filter, offset, limit);
             // 文件级错误的完整消息（含服务端路径）只进日志：响应里只给中文原因 + errno 码
             // hasError 是布尔事实：error 文本可能为空串，不能拿它判"有没有错"
             if (scan.hasError) {
@@ -889,10 +904,10 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             }
             return adminJson(res, 200, {
                 file,
-                total: filtered.length,     // 过滤后的条数
+                total: filtered.total,      // 过滤后的条数
                 totalAll: scan.indexed,     // 索引到的条数（≠ 扫描总行数：那个含坏行）
                 offset,
-                entries: filtered.slice(offset, offset + limit),
+                entries: filtered.entries,   // 当页条目（filterArchivePage 已按 offset/limit 取好）
                 scanMs: scan.scanMs,
                 state: scan.state,          // ok / active / unreadable（每次调用现算，不入缓存）
                 badLines: scan.badLines,
@@ -938,12 +953,21 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             }
             let rec;
             try {
-                rec = await archive.getArchiveRecord(dir, file, line);
+                rec = await archive.getArchiveRecordJson(dir, file, line);
             } catch (e) {
                 return archiveFail(res, e);
             }
             if (!rec) return adminJson(res, 404, { error: '归档记录不存在' });
-            return adminJson(res, 200, rec);
+            // 直接回原文行（它本身就是合法 JSON）：省掉"整行 parse 成对象树 + 再
+            // stringify 回来"两份物化（50MB body 实测 parse 39ms + stringify 87ms，
+            // 且都同步阻塞事件循环）
+            res.writeHead(200, {
+                'Content-Type': 'application/json',
+                'Content-Length': String(rec.bytes),
+                'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff',
+            });
+            return res.end(rec.json);
         }
         // 归档正文搜索：sudo（命中片段含报文正文，与详情同级暴露面）
         if (pathname === '/_admin/api/capture/archive/search' && req.method === 'GET') {
@@ -1004,7 +1028,8 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                     return archiveFail(res, e);
                 }
                 // (file, id) → 行号：必须在已建好的索引里查（findLineById 不自建索引）
-                const line = archive.findLineById(scan.entries, id);
+                // 带 idMap → O(1) 查表；否则线性扫 50 万条 entries
+                const line = archive.findLineById(scan.entries, id, scan.idMap);
                 if (line === null) {
                     // 判定顺序：**先看 state**（state 由文件名反推，不依赖解压）——
                     //   active   → 正在写的文件（压缩帧未收尾）→ 404「未收尾」

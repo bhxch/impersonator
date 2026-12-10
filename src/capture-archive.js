@@ -485,6 +485,9 @@ function ringPush(filePath, version, line, text, bytes) {
 async function scanFile(filePath, name, cap, onProgress, ring) {
     const started = Date.now();
     const entries = [];
+    // id → 行号映射：随索引一起建、一起缓存。
+    // 否则每个走磁盘回落的 /body 请求都要在线性扫 50 万条 entries（数毫秒/次）。
+    const idMap = new Map();
     let badLines = 0;
     let truncated = false;
     let lineNo = 0;
@@ -506,6 +509,10 @@ async function scanFile(filePath, name, cap, onProgress, ring) {
             const entry = parseLine(text, no);
             if (entry) {
                 entries.push(entry);
+                // id 重复（同一文件里 id 应唯一）：后出现的覆盖先出现的，
+                // 与线性扫 findLineById 的"首个命中"口径相反——但 id 唯一是写入侧的不变量，
+                // 重复只可能来自损坏的文件；此处取**后出现**的，与"最后写入者为准"一致。
+                if (entry.id !== null && entry.id !== undefined) idMap.set(Number(entry.id), no);
                 // 记录原文入环形缓冲：详情页点开最近若干条时可秒回（不必重扫）
                 if (ring) ringPush(ring.path, ring.version, no, text, buf.length);
             } else {
@@ -524,6 +531,7 @@ async function scanFile(filePath, name, cap, onProgress, ring) {
     return {
         name,
         entries,
+        idMap,                       // id → 行号（随索引缓存，零额外建索引成本）
         total: lineNo,               // 扫描到的总行数（含坏行；被上限截断时只到截断处）
         indexed: entries.length,     // 实际入库的记录数
         badLines,
@@ -537,9 +545,16 @@ async function scanFile(filePath, name, cap, onProgress, ring) {
     };
 }
 
-// 返回副本：调用方重排/过滤返回的 entries 不会污染缓存（条目对象本身共享，约定只读）
+// 返回副本：调用方重排/过滤返回的 entries 不会污染缓存。
+//
+// entries **不复制但冻结**：原实现每次都 slice() 一份（模块上限 50 万条 → 数 MB
+// 分配/请求，而 /archive 每次请求都要来一次）。调用方对 entries 只有读（过滤产出
+// 新数组），所以共享同一份是安全的；冻结数组把「误原地改」从"静默污染缓存"
+// 升级成"立刻抛 TypeError"——比复制更早暴露问题。
+// （条目对象本身不冻结：它们本来就是「约定只读」，且 50 万个对象逐个 freeze 不划算。）
 function resultCopy(res) {
-    return { ...res, entries: res.entries.slice() };
+    if (!Object.isFrozen(res.entries)) Object.freeze(res.entries);
+    return { ...res };
 }
 
 /**
@@ -673,13 +688,52 @@ async function getArchiveRecord(dir, name, line) {
 }
 
 /**
+ * 取归档里某行的**完整记录**，以「可直接当 JSON 响应体的文本」给出。
+ *
+ * 为什么不给对象而给文本：50MB body 的记录，先 JSON.parse 成对象树、再
+ * JSON.stringify 回来，是两份纯物化（实测 50MB：parse 39ms + stringify 87ms，
+ * 峰值额外多占两份 body 拷贝），而且都**同步阻塞事件循环**——代理链路被卡住。
+ * 而盘上那一行**本身就是合法 JSON**（写盘方 JSON.stringify 的产物），
+ * 直接回原文行即可：零 parse、零 stringify、峰值只多一份响应缓冲。
+ *
+ * 原文行不是合法 JSON 时（残缺/损坏）：退回解析路径，保证"列表里有的行，
+ * 点开就有内容"，不会 404——与 parseRecord 同口径。
+ *
+ * 返回 { json, bytes }：json 是响应体文本，bytes 是其字节数（Content-Length 用）。
+ * 行号不存在 / 文件不存在 → null；文件名非法 → 抛错（杜绝路径穿越）。
+ */
+async function getArchiveRecordJson(dir, name, line) {
+    const text = await getArchiveRecordRaw(dir, name, line);
+    if (text === null) return null;
+    // 原文行能整行 parse → 它本身就是合法 JSON，直接回原文（不物化对象树）
+    try {
+        JSON.parse(text);
+        return { json: text, bytes: Buffer.byteLength(text, 'utf8') };
+    } catch (e) {
+        // 残缺/损坏 → 退回解析路径（少几个字段也比 404 好）
+    }
+    const rec = parseRecord(text, true);
+    if (!rec) return null;
+    const json = JSON.stringify(rec);
+    return { json, bytes: Buffer.byteLength(json, 'utf8') };
+}
+
+/**
  * 在索引条目里按记录 id 找行号（(file, id) → line 的映射）。
  * 命中 → 行号；未命中 → null。
+ *
+ * 有 idMap 时走映射（O(1)）：映射在扫描时一并建好、随索引缓存——
+ * 否则每个走磁盘回落的 /body 请求都要线性扫 50 万条 entries（数毫秒/次）。
+ * 无 idMap（外部传入的裸 entries 数组）→ 退回线性扫（口径一致）。
  */
-function findLineById(entries, id) {
-    if (!Array.isArray(entries)) return null;
+function findLineById(entries, id, idMap) {
     const target = toPositiveInt(id);
     if (target === null) return null;
+    if (idMap && typeof idMap.get === 'function') {
+        const hit = idMap.get(target);
+        return hit === undefined ? null : hit;
+    }
+    if (!Array.isArray(entries)) return null;
     for (const e of entries) {
         if (!e || e.id === null || e.id === undefined) continue;
         if (Number(e.id) === target) return e.line;
@@ -1146,7 +1200,7 @@ module.exports = {
     // 文件枚举 + 元数据索引扫描
     listCaptureFiles, openArchive,
     // 取整行记录（缓冲命中/重扫）+ 原始行文本（导出用）+ 按 id 定位行号
-    getArchiveRecord, getArchiveRecordRaw, findLineById,
+    getArchiveRecord, getArchiveRecordRaw, getArchiveRecordJson, findLineById,
     // 正文关键词搜索（全量流式扫盘，结果不缓存）
     searchArchive,
 };

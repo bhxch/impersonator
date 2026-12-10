@@ -299,7 +299,11 @@ test('索引缓存: 文件未变命中缓存, 文件改动后失效', async () =
     const r2 = await archive.openArchive(dir, 'capture-20261206-001.zst', {});
     assert.strictEqual(r1.entries.length, 1);
     assert.strictEqual(r2.entries.length, 1);
-    assert.notStrictEqual(r1.entries, r2.entries);   // 返回副本: 调用方改不到缓存
+    // entries 共享同一份（不复制：50 万条数组复制是每次请求几 MB 的纯浪费），
+    // 但数组被冻结 → 调用方误原地改会立刻抛错，而不是静默污染缓存
+    assert.strictEqual(r1.entries, r2.entries);
+    assert.ok(Object.isFrozen(r1.entries), 'entries 数组应被冻结（误改立刻抛错，不静默污染缓存）');
+    assert.throws(() => { r1.entries.push({ line: 99 }); }, TypeError);
     await writeCapture(dir, 'capture-20261206-001.zst', [REC(1), REC(2)]);
     const r3 = await archive.openArchive(dir, 'capture-20261206-001.zst', {});
     assert.strictEqual(r3.entries.length, 2);
@@ -476,6 +480,56 @@ test('getArchiveRecord 返回指定行的完整记录', async () => {
     const rec = await archive.getArchiveRecord(dir, 'capture-20261206-001.zst', 2);
     assert.strictEqual(rec.id, 2);
     assert.strictEqual(rec.responseBody, 'cde');
+});
+
+test('getArchiveRecordJson：合法记录直接回原文行（不物化对象树再序列化）', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1), REC(2)]);
+    const r = await archive.getArchiveRecordJson(dir, 'capture-20261206-001.zst', 2);
+    assert.ok(r, '应取到该行');
+    assert.strictEqual(r.bytes, Buffer.byteLength(r.json, 'utf8'), 'bytes 须与 json 的字节数一致');
+    // 回的原文行本身是合法 JSON，且内容与解析后一致
+    const parsed = JSON.parse(r.json);
+    assert.strictEqual(parsed.id, 2);
+    assert.strictEqual(parsed.responseBody, 'cde');
+    // 与 getArchiveRecord 同源（同一份记录，两条路径给的内容一致）
+    const viaObj = await archive.getArchiveRecord(dir, 'capture-20261206-001.zst', 2);
+    assert.deepStrictEqual(parsed, viaObj);
+});
+
+test('getArchiveRecordJson：原文行残缺时退回解析路径（不得 404）', async () => {
+    const dir = mkDir();
+    // 手工造一行：元数据完整、body 被截断（字面量未闭合）→ 整行不是合法 JSON
+    await writeRaw(dir, 'capture-20261206-001.zst',
+        '{"v":1,"t":"2026-12-06T00:00:20.000Z","id":30,"method":"POST","path":"/p30",' +
+        '"endpoint":"/e","backend":"b","modelRequested":"m","modelFinal":"m","status":200,' +
+        '"protocolConverted":false,"stream":false,"durationMs":10,"requestBodyTruncated":true,' +
+        '"responseBodyTruncated":false,"requestBodyBytes":2,"responseBodyBytes":3,' +
+        '"upstreamRequestBodyBytes":0,"requestHeaders":["content-type","application/json"],' +
+        '"upstreamRequestHeaders":[],"responseHeaders":[],"requestBody":"未闭合\n');
+    const r = await archive.getArchiveRecordJson(dir, 'capture-20261206-001.zst', 1);
+    assert.ok(r, '残缺行也应给出内容（列表里有的行点开不能 404）');
+    const parsed = JSON.parse(r.json);
+    assert.strictEqual(parsed.id, 30);
+});
+
+test('getArchiveRecordJson：行号不存在 / 文件不存在返回 null', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1)]);
+    assert.strictEqual(await archive.getArchiveRecordJson(dir, 'capture-20261206-001.zst', 99), null);
+    assert.strictEqual(await archive.getArchiveRecordJson(dir, 'capture-20261209-001.zst', 1), null);
+});
+
+test('findLineById：带 idMap 时走映射（O(1)），结果与线性扫一致', async () => {
+    const dir = mkDir();
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1), REC(2), REC(3)]);
+    const r = await archive.openArchive(dir, 'capture-20261206-001.zst', {});
+    // 映射路径
+    assert.strictEqual(archive.findLineById(r.entries, 2, r.idMap), 2);
+    assert.strictEqual(archive.findLineById(r.entries, 999, r.idMap), null);
+    // 无映射 → 线性扫（两条路径口径必须一致）
+    assert.strictEqual(archive.findLineById(r.entries, 2), 2);
+    assert.strictEqual(archive.findLineById(r.entries, 999), null);
 });
 
 test('getArchiveRecordRaw 返回盘上原样的行文本（保留转义与键序）', async () => {
