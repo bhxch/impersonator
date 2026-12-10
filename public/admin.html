@@ -5122,8 +5122,19 @@ try {
                 // 顶部警示条（spec §7.6：截断流的可信度必须标注）——先挂警示再挂时间线：
                 // renderFamilyTimeline 会清空自己的容器，故时间线渲染到宿主 div 里再挂上
                 renderSseWarnings(p, a);
+                // 族解析器可能内部抛错（IR 的 notices 只覆盖"解析告警"，覆盖不到"抛异常"这一路）：
+                // SSE 分支与已修的非 SSE 分支同源——不接住的话整块结构化档会空白，
+                // 且错误只进控制台（用户只看到"什么都没有"）
+                var sseIr = null;
+                try {
+                    sseIr = F.parseResponseFamily(a.family, a.result);
+                } catch (errS) {
+                    p.appendChild(el('p', 'fam-notice',
+                        '协议族解析失败（' + String(errS && errS.message ? errS.message : errS) + '）：本档暂不可用'));
+                    return;
+                }
                 var tlHost = el('div');
-                renderFamilyTimeline(tlHost, F.parseResponseFamily(a.family, a.result), { onShowRaw: function () { activate('raw'); } });
+                renderFamilyTimeline(tlHost, sseIr, { onShowRaw: function () { activate('raw'); } });
                 p.appendChild(tlHost);
                 return;
             }

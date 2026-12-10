@@ -702,3 +702,28 @@ test('族解析器抛错:结构化档给明确告警(不空白、不吞异常)',
     await expect(sec.locator('.fam-notice')).toContainText('模拟解析器内部异常');
     expect(errs, '解析失败不得冒泡成未捕获异常').toEqual([]);
 });
+
+// SSE 结构化分支的族解析抛错：必须与已修的非 SSE 分支同口径——给可见告警，
+// 不得整块空白、不得让异常冒泡（回退修复后精确红在告警断言上）。
+test('SSE 族解析器抛错:结构化档给明确告警(不空白、不吞异常)', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const flushed = await seedOneRecord(page, '/mock/v1/sse-anthropic',
+        { model: 'claude-sse-boom', messages: [] });
+    const errs = [];
+    page.on('pageerror', (e) => errs.push(String(e && e.message)));
+
+    await page.goto('/_admin/archive');
+    await page.locator('#archive-files .arc-file', { hasText: flushed.name })
+        .locator('.arc-file-name').click();
+    await expect(page.locator('#archive-entries .jv-line:visible')).toHaveCount(1);
+    // 让响应侧族解析器抛错（SSE 分支走的就是 parseResponseFamily）
+    await page.evaluate(() => {
+        window.ViewerFamilies.parseResponseFamily = function () { throw new Error('模拟SSE解析器内部异常'); };
+    });
+    await page.locator('#archive-entries .jv-line:visible').first().click();
+
+    const sec = page.locator('#archive-detail .cap-sec').filter({ hasText: '响应体 responseBody' });
+    await expect(sec.locator('.fam-notice')).toContainText('解析失败', { timeout: 15_000 });
+    await expect(sec.locator('.fam-notice')).toContainText('模拟SSE解析器内部异常');
+    expect(errs, '解析失败不得冒泡成未捕获异常').toEqual([]);
+});
