@@ -352,6 +352,21 @@ test('同一 chunk 内两个无 index 的 tool_calls 各成一条、函数名不
     assert.deepStrictEqual(calls.map((c) => c.function.name), ['f', 'g'], '函数名不该被串接');
 });
 
+// function.name 的口径：**覆盖**（官方 SDK 同此），不做累加——
+// 累加会把并行/重发的函数名串成一条（"fg"）。这条口径原为 77f5221 改的，
+// 但没有用例钉住：改回累加不会有任何测试变红（口径变更裸奔）。
+test('function.name 重复到达时是覆盖不是累加（SDK 口径）', () => {
+    // 同一 index 的 tool_call，name 在两个分片里各到一次（上游重发 name）
+    const text = [
+        'data: {"id":"c1","model":"gpt","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"tc1","type":"function","function":{"name":"f","arguments":""}}]}}]}\n\n',
+        'data: {"id":"c1","model":"gpt","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"f","arguments":"{}"}}]}}]}\n\n',
+    ].join('');
+    const r = assembleSse(text, {});
+    const call = r.result.choices[0].message.tool_calls[0];
+    assert.strictEqual(call.function.name, 'f', 'name 重复到达应覆盖（不得累加成 "ff"）');
+    assert.strictEqual(call.function.arguments, '{}', 'arguments 仍是累加口径');
+});
+
 test('同一 chunk 内两个无 index 的 choices 各成一条', () => {
     const text = [
         'data: {"id":"c1","model":"gpt","choices":[{"delta":{"content":"A"}},{"delta":{"content":"B"}}]}\n\n',
