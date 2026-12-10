@@ -238,7 +238,8 @@ describe('高峰闸门（实例 A）', () => {
                     { path: '/pkm', default_backend: 'up', mappings: [{ pattern: '^opus$', target_backend: 'up', peak: { tz: 'UTC', windows: [{ start, end }] } }] },
                     { path: '/pkb', default_backend: 'gated' },
                     // T4-3：全天双窗（直窗 + 跨午夜窗）恒有段内，POST 恒 429——确定性覆盖 wrap-active 分支
-                    { path: '/pkall', default_backend: 'up', peak: { tz: 'UTC', windows: [{ start: '00:00', end: '12:00' }, { start: '12:00', end: '00:00' }] } },
+                    // (spillMin:0 显式关闭溢出:全天双窗任何溢出都会延伸重叠)
+                    { path: '/pkall', default_backend: 'up', peak: { tz: 'UTC', spillMin: 0, windows: [{ start: '00:00', end: '12:00' }, { start: '12:00', end: '00:00' }] } },
                     { path: '/pk', default_backend: 'up', peak: { tz: 'UTC', windows: [{ start, end }] } },
                     { path: '/plain', default_backend: 'up' },
                 ]),

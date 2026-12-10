@@ -14,6 +14,11 @@ const { loginAndSudo, BADGE } = require('../helpers/ui');
 
 let api; // node 侧 request context(打代理与 mock 管理端点)
 
+// 浏览器时区显式固定(不随宿主机漂移):按周几用例按上海墙钟填窗、保存 tz=Asia/Shanghai,
+// peakSummary 对「配置时区 = 浏览器时区」原样展示,摘要断言与具体时区解耦;
+// DeepSeek 往返用例单独固定 UTC(其配置 tz 恒 UTC,原样展示保持 UTC 原值断言)
+test.use({ timezoneId: 'Asia/Shanghai' });
+
 test.beforeAll(async () => {
     api = await request.newContext();
     await api.post(`${MOCK}/__reset`);
@@ -292,8 +297,10 @@ test('高峰编辑器:按周几模式(工作日窗)保存→面板摘要与徽�
     await card.locator('.ep-actions button', { hasText: '编辑' }).click();
     await expect(page.locator('#edit-overlay')).toBeVisible();
 
-    // 按周几模式:窗口 09:00–10:00,仅周一~周五(去掉周六/周日两枚 chips)
+    // 按周几模式:窗口 09:00–10:00,仅周一~周五(去掉周六/周日两枚 chips);溢出显式 0
+    // (编辑器缺省 1 会延伸窗口,摘要断言按原窗)
     await page.locator('#edit-form input[name^="peak-mode"][value="weekdays"]').check();
+    await page.locator('#edit-form input[aria-label="peak 窗口溢出分钟"]').fill('0');
     await page.locator('#edit-form input[aria-label="窗口开始"]').fill('09:00');
     await page.locator('#edit-form input[aria-label="窗口结束"]').fill('10:00');
     await page.locator('#edit-form .peak-day', { hasText: '六' }).locator('input').uncheck();
@@ -319,15 +326,21 @@ test('高峰编辑器:按周几模式(工作日窗)保存→面板摘要与徽�
     await expect(page.locator('#peak-tbody tr', { hasText: '/mock/v1' })).toHaveCount(0, { timeout: 15_000 });
 });
 
-test('高峰编辑器:非节假日模式与 DeepSeek 模式往返', async ({ page }) => {
+// DeepSeek 挡的配置 tz 恒 UTC:浏览器侧也固定 UTC,摘要走 peakSummary 原样展示分支,
+// 断言保持 UTC 原值形态(换算展示分支由 admin-peak-tz.spec.js 独立覆盖)
+test.describe('高峰编辑器非节假日与 DeepSeek 往返(浏览器 UTC)', () => {
+    test.use({ timezoneId: 'UTC' });
+    test('高峰编辑器:非节假日模式与 DeepSeek 模式往返', async ({ page }) => {
     await loginAndSudo(page, creds);
     const card = page.locator('#endpoints-list .endpoint-card', { hasText: '/mock/v1' });
     await card.locator('.ep-actions button', { hasText: '编辑' }).click();
     await expect(page.locator('#edit-overlay')).toBeVisible();
 
-    // 非节假日模式:窗口 09:00–18:00(无 chips——窗口每天生效、休息日整日放行),holiday:'cn'
+    // 非节假日模式:窗口 09:00–18:00(无 chips——窗口每天生效、休息日整日放行),holiday:'cn';
+    // 溢出显式 0(编辑器缺省 1 会延伸窗口,摘要断言按原窗)
     await page.locator('#edit-form input[name^="peak-mode"][value="workday"]').check();
     await expect(page.locator('#edit-form .peak-days').first()).toBeHidden(); // chips 仅按周几挡显示
+    await page.locator('#edit-form input[aria-label="peak 窗口溢出分钟"]').fill('0');
     await page.locator('#edit-form input[aria-label="窗口开始"]').fill('09:00');
     await page.locator('#edit-form input[aria-label="窗口结束"]').fill('18:00');
     await page.locator('#edit-form button[type=submit]').click();
@@ -358,6 +371,7 @@ test('高峰编辑器:非节假日模式与 DeepSeek 模式往返', async ({ pag
     await page.locator('#edit-form button[type=submit]').click();
     await page.locator('#ep-save').click();
     await expect(page.locator('#peak-tbody tr', { hasText: '/mock/v1' })).toHaveCount(0, { timeout: 15_000 });
+    });
 });
 
 // 节假日数据源注记(数据源可配置特性):env 固定 /mock/peak 绑定 → peak-section 常显,

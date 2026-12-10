@@ -17,6 +17,11 @@ const PROXY = `http://127.0.0.1:${creds.listenPort}`;
 const MOCK = `http://127.0.0.1:${creds.mockPort}`;
 const { loginAndSudo } = require('../helpers/ui');
 
+// 浏览器时区显式固定 UTC = 服务器时区(start-impersonator.js TZ=UTC):peakSummary 对
+// 「配置时区 = 浏览器时区」原样展示,本文件的时段摘要断言(UTC 原值形态)由此保持确定;
+// 换算展示分支由 admin-peak-tz.spec.js(浏览器时区 Asia/Kolkata)独立覆盖
+test.use({ timezoneId: 'UTC' });
+
 let api; // node 侧 request context(打代理与 mock 管理端点)
 
 test.beforeAll(async () => {
@@ -106,9 +111,13 @@ test('端点编辑器给 /mock/v1 加 peak → 保存 → 面板出现新绑定(
     await card.locator('button[title="编辑端点"]').click();
     const overlay = page.locator('#edit-overlay');
     await expect(overlay).toBeVisible();
-    // peak 区:radio 切「按周几」,tz 留空 = 服务器本地,窗口 [start, end)
+    // peak 区:radio 切「按周几」,tz 显式选回首项「服务器本地时区」(新配置现默认浏览器时区,
+    // 浏览器=UTC;tz=null 路径须显式选回),窗口 [start, end)
     // (radio 组名按控件实例自增唯一,用前缀匹配)
     await page.locator('#edit-form input[name^="peak-mode"][value="weekdays"]').check();
+    await page.locator('#edit-form select[aria-label="peak 时区 tz"]').selectOption('');
+    // 溢出显式 0(编辑器缺省 1 会把窗口前后各延伸 1 分钟,摘要断言按原窗)
+    await page.locator('#edit-form input[aria-label="peak 窗口溢出分钟"]').fill('0');
     await page.locator('#edit-form input[aria-label="窗口开始"]').fill(start);
     await page.locator('#edit-form input[aria-label="窗口结束"]').fill(end);
     await page.locator('#edit-form button[type=submit]').click();

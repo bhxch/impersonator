@@ -19,25 +19,38 @@ const MAX_WINDOWS = 16; // 窗口数上限(下限 1):封顶配置复杂度
 
 /**
  * 校验 peak 配置,非法抛 Error(消息以 label 开头);p 为 null/undefined 直接返回(未配置合法)。
- * 顺序:对象形状 → 未知键拒绝(白名单 tz/windows/holiday)→ windows 数组 1..16 → 每窗 HH:MM 严格两位
- * → start≠end → 重叠检测 → tz 经 Intl 校验(不自做白名单,别名交给 Intl)。
+ * 顺序:对象形状 → 未知键拒绝(白名单 tz/windows/holiday/spillMin)→ spillMin 范围 → windows
+ * 数组 1..16 → 每窗 HH:MM 严格两位 → start≠end → 重叠检测(按溢出延伸后的窗口)→ tz 经 Intl
+ * 校验(不自做白名单,别名交给 Intl)。
  * holiday:可选 'cn'(排除中国法定节假日,休息日放行/补班与未知照拦,数据源 holiday-cn);
  * 其他值/其他 Key 拒绝。
+ * spillMin:窗口溢出分钟数——实际拦截窗口在配置窗口基础上前后各延伸 spillMin 分钟
+ * (如官方 01:00–04:00 + 1 → 00:59–04:01);缺省 DEFAULT_SPILL=1,显式 0 关闭。
  */
+const MAX_SPILL = 30; // 溢出定位为分钟级缓冲,过大失去意义
+const DEFAULT_SPILL = 1;
+
+function spillOf(p) {
+    return p.spillMin == null ? DEFAULT_SPILL : p.spillMin;
+}
+
 function validatePeakConfig(p, label) {
     if (p == null) return;
     if (typeof p !== 'object' || Array.isArray(p)) {
         throw new Error(`${label}: peak 配置须为对象,收到 [${typeof p}]`);
     }
     for (const k of Object.keys(p)) {
-        if (k !== 'tz' && k !== 'windows' && k !== 'holiday') {
-            throw new Error(`${label}: peak 含未知字段 [${k}](仅允许 tz/windows/holiday)`);
+        if (k !== 'tz' && k !== 'windows' && k !== 'holiday' && k !== 'spillMin') {
+            throw new Error(`${label}: peak 含未知字段 [${k}](仅允许 tz/windows/holiday/spillMin)`);
         }
+    }
+    if (p.spillMin != null && (!Number.isInteger(p.spillMin) || p.spillMin < 0 || p.spillMin > MAX_SPILL)) {
+        throw new Error(`${label}: peak spillMin 须为 0..${MAX_SPILL} 的整数(窗口前后各延伸的分钟数),收到 [${JSON.stringify(p.spillMin)}]`);
     }
     if (p.holiday != null && p.holiday !== 'cn') {
         throw new Error(`${label}: peak holiday 仅支持 'cn'(排除中国法定节假日),收到 [${JSON.stringify(p.holiday)}]`);
     }
-    parseWindowMinutes(p.windows, label); // windows 全部校验(数组/格式/相等/重叠),此处只问是否抛错
+    parseWindowMinutes(p.windows, label, spillOf(p)); // windows 全部校验(数组/格式/相等/延伸后重叠)
     if (p.tz != null) {
         try {
             new Intl.DateTimeFormat('en', { timeZone: p.tz });
@@ -48,17 +61,21 @@ function validatePeakConfig(p, label) {
 }
 
 /**
- * 解析 peak 配置 → null | { tz, holiday: 'cn'|null, windows: [{startMin,endMin,days?}],
- * windowsRaw: [{start,end,days?}] }。null/undefined → null;先全量校验再解析;
- * windowsRaw 保留原始 'HH:MM'/days 供管理页回显。
+ * 解析 peak 配置 → null | { tz, holiday: 'cn'|null, spill, windows: [{startMin,endMin,days?}],
+ * windowsRaw: [{start,end,days?}] }。null/undefined → null;先全量校验再解析。
+ * windows 为溢出延伸并模 1440 归一后的分钟窗(判定/Retry-After/赦免的单一出处——跨午夜、
+ * 跨日延伸由此自然表达);windowsRaw 保留原始 'HH:MM'/days 供管理页回显;spill 为生效溢出值
+ * (缺省 DEFAULT_SPILL),管理页据此展示延伸后窗口。
  */
 function parsePeakConfig(p, label) {
     if (p == null) return null;
     validatePeakConfig(p, label);
-    const windows = parseWindowMinutes(p.windows, label);
+    const spill = spillOf(p);
+    const windows = parseWindowMinutes(p.windows, label, spill);
     return {
         tz: p.tz || null,
         holiday: p.holiday === 'cn' ? 'cn' : null,
+        spill,
         windows,
         windowsRaw: windows.map((w, i) => ({
             start: p.windows[i].start,
@@ -68,13 +85,15 @@ function parsePeakConfig(p, label) {
     };
 }
 
-// windows 数组校验 + 'HH:MM' → 分钟数:数组须 1..16 个;每窗 start/end 严格两位 HH:MM 且 start≠end;
-// 重叠检测:跨午夜窗归一化为 [startMin,1440) 与 [0,endMin) 两段,全部段两两判交(s1<e2 && s2<e1,
-// 相邻端点不算交)。校验失败抛 Error(消息以 label 开头)。
-function parseWindowMinutes(windows, label) {
+// windows 数组校验 + 'HH:MM' → 分钟数(应用 spill 延伸并模 1440 归一):数组须 1..16 个;
+// 每窗 start/end 严格两位 HH:MM;延伸后 start===end(窗长+2spill 恰为 24h 的退化形态)抛错;
+// 重叠检测在延伸后的窗口上做:跨午夜窗归一化为 [startMin,1440) 与 [0,endMin) 两段,全部段
+// 两两判交(s1<e2 && s2<e1,相邻端点不算交)。校验失败抛 Error(消息以 label 开头)。
+function parseWindowMinutes(windows, label, spill = 0) {
     if (!Array.isArray(windows) || windows.length < 1 || windows.length > MAX_WINDOWS) {
         throw new Error(`${label}: peak windows 须为 1..${MAX_WINDOWS} 个 {start,end} 窗口的数组`);
     }
+    const norm = m => ((m % 1440) + 1440) % 1440;
     const mins = windows.map(w => {
         if (!w || typeof w !== 'object' || !HHMM_RE.test(w.start) || !HHMM_RE.test(w.end)) {
             throw new Error(`${label}: 窗口须为 'HH:MM' 形态的 {start,end}(严格两位),收到 [${JSON.stringify(w)}]`);
@@ -92,9 +111,15 @@ function parseWindowMinutes(windows, label) {
             }
             days = [...new Set(w.days)].sort((a, b) => a - b);
         }
-        const startMin = Number(w.start.slice(0, 2)) * 60 + Number(w.start.slice(3));
-        const endMin = Number(w.end.slice(0, 2)) * 60 + Number(w.end.slice(3));
-        if (startMin === endMin) throw new Error(`${label}: 窗口 start 不得等于 end [${w.start}]`);
+        const rawStart = Number(w.start.slice(0, 2)) * 60 + Number(w.start.slice(3));
+        const rawEnd = Number(w.end.slice(0, 2)) * 60 + Number(w.end.slice(3));
+        if (rawStart === rawEnd) throw new Error(`${label}: 窗口 start 不得等于 end [${w.start}]`);
+        // 溢出延伸 + 模 1440 归一:直窗起端前移跨日/尾端后移跨日自然落进跨午夜窗表达,
+        // 判定/Retry-After/赦免的现有跨午夜语义全部适用;days 缺省下前后语义等价无歧义,
+        // 带 days 时延伸跨日段归属起点日(与跨午夜窗「起点日归属」既有语义一致)
+        const startMin = norm(rawStart - spill);
+        const endMin = norm(rawEnd + spill);
+        if (startMin === endMin) throw new Error(`${label}: 窗口延伸后长度为 0(窗长恰为 24h−2×spill) [${w.start}–${w.end} +${spill}min]`);
         return { startMin, endMin, ...(days ? { days } : {}) };
     });
     // 归一化为线段后两两判交(线段记录来源窗口下标,重叠报错回显两窗原始 HH:MM);

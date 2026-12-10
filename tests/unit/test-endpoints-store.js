@@ -55,13 +55,13 @@ describe('validateNoDupPath', () => {
     });
 });
 
-describe('atomicWrite0600', () => {
-    it('atomicWrite0600: 内容落位且权限 0600', () => {
+describe('atomicWrite0660', () => {
+    it('atomicWrite0660: 内容落位且权限 0600', () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'epstore-'));
         const fp = path.join(dir, 'endpoints.env');
-        store.atomicWrite0600(fp, 'A=1\nB=2\n');
+        store.atomicWrite0660(fp, 'A=1\nB=2\n');
         assert.equal(fs.readFileSync(fp, 'utf8'), 'A=1\nB=2\n');
-        assert.equal(fs.statSync(fp).mode & 0o777, 0o600);
+        assert.equal(fs.statSync(fp).mode & 0o777, 0o660);
         assert.deepEqual(fs.readdirSync(dir), ['endpoints.env']); // 无 tmp 残留
     });
 });

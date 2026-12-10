@@ -170,6 +170,7 @@ function displayPeak(p) {
     if (!p) return null;
     return {
         tz: p.tz,
+        spillMin: p.spill, // 恒写生效值（缺省物化 1）——缺席会让前端按缺省物化，显式 0 回写时漂移成 1
         ...(p.holiday ? { holiday: p.holiday } : {}),
         windows: p.windowsRaw,
     };
@@ -234,6 +235,7 @@ function buildPeakBindings(BACKENDS, ENDPOINTS, peakBackendSource, peakOverridde
         tz: p.tz || SERVER_TZ,
         tzRaw: p.tz,
         windowsRaw: p.windowsRaw,
+        spillMin: p.spill, // 生效溢出分钟(parse 已物化缺省):面板时段展示/本地判定据此延伸
         ...(p.holiday ? { holiday: p.holiday } : {}),
         exemptUntil: exemptLookup(key) || 0,
     });

@@ -28,7 +28,7 @@ fs.writeFileSync(endpointsFile, JSON.stringify([
     { path: '/mock/anthropic', protocol: 'anthropic', default_backend: 'mock',
       mappings: [{ pattern: '^claude-', target_backend: 'mock', target_model: 'mock-model' }] },
     { path: '/mock/peak', protocol: 'openai', default_backend: 'mock',
-      peak: { tz: 'UTC', windows: [{ start: '00:00', end: '12:00' }, { start: '12:00', end: '00:00' }] } },
+      peak: { tz: 'UTC', spillMin: 0, windows: [{ start: '00:00', end: '12:00' }, { start: '12:00', end: '00:00' }] } },
 ], null, 2));
 
 const envFile = path.join(tmp, 'imp.env');
@@ -62,6 +62,7 @@ fs.writeFileSync(path.join(__dirname, '.e2e-credentials.json'), JSON.stringify({
     listenPort: LISTEN_PORT,
     mockPort: MOCK_PORT,
     captureDir,
+    endpointsFile, // 重载用例直接改写该文件再点「重载配置」(agent 免 SIGHUP 全链路)
 }));
 
 const child = spawn('bun', ['src/impersonator.js'], {

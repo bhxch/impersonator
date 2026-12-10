@@ -235,7 +235,25 @@ input[type="checkbox"], input[type="radio"] {
 }
 .ep-head { display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; justify-content: space-between; }
 .ep-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+/* 拖拽排序手柄（端点卡头部 / 映射行首列）：⠿ 视觉提示 + grab 光标；touch-action:none
+   让触屏按下即由 JS 接管（长按激活拖拽），不会被浏览器滚动/选择打断 */
+.drag-handle {
+    cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none;
+    color: var(--muted-fg, #888); font-size: 16px; letter-spacing: -1px;
+    padding: 2px 6px; border-radius: 4px; flex: none;
+}
+.drag-handle:hover { background: var(--accent-bg, rgba(0,0,0,.05)); }
+.drag-handle:active { cursor: grabbing; }
+.ep-head-left { display: flex; align-items: center; gap: 4px; min-width: 0; }
+/* 折叠钮：纯字形 chevron，aria-expanded 由 JS 维护 */
+.ep-fold { cursor: pointer; background: none; border: none; padding: 2px 4px; color: var(--muted-fg, #888); font-size: 13px; flex: none; }
+/* 拖拽中的元素与全局抑制（文本选择在拖动路径上会造成误选/闪烁） */
+.endpoint-card.dragging, .mappings-table tr.dragging { opacity: .45; outline: 2px dashed var(--accent-fg, #06c); }
+body.drag-active { user-select: none; -webkit-user-select: none; }
+/* 筛选激活时禁用拖拽：隐藏卡片使 DOM 序 ≠ 数据序，重排语义不清 */
+.drag-handle.drag-disabled { pointer-events: none; opacity: .35; cursor: default; }
 .cell-check { width: 30px; text-align: center; }
+.cell-drag { width: 34px; text-align: center; padding: 0; }
 .cell-ops { white-space: nowrap; }
 .cell-ops .btn-sm { margin-left: 4px; }
 /* 映射表 pattern/target_model 列换行：长正则/长模型名不断行会撑爆横向滚动（全局 th,td nowrap 不动） */
@@ -564,6 +582,8 @@ try {
             <button type="button" id="ep-select-matches" class="btn-sm hidden">全选匹配项</button>
             <span id="ep-filter-count" class="ctrl-note"></span>
             <span class="flex-spacer"></span>
+            <!-- 重载:仅重读 ENDPOINTS_FILE 并热重载(env 层不动)——外部/agent 修改配置 JSON 后免 SIGHUP -->
+            <button type="button" id="ep-reload" class="btn-sm" title="重读 ENDPOINTS_FILE 并热重载（env 配置不动；外部/agent 修改配置 JSON 后可用）">重载配置</button>
             <span id="dirty-badge" class="badge badge-warn hidden">有未保存更改</span>
             <button type="button" id="ep-save" class="hidden">保存</button>
             <button type="button" id="ep-discard" class="btn-sm btn-danger hidden">放弃更改</button>
@@ -974,7 +994,10 @@ try {
             // peak 摘要取 workingPeaks（编辑工作副本）：可编辑模式下改高峰即刷新（rerender 重绘本表），
             // 只读模式下 workingPeaks 恒等于服务端基线；「不限」即未绑定（workingPeaks 无该键）
             var peakTd = document.createElement('td');
-            peakTd.appendChild(el('span', 'peak-summary mono', peakSummary(workingPeaks[id] || null)));
+            var peakPs = peakSummary(workingPeaks[id] || null);
+            var peakSpan = el('span', 'peak-summary mono', peakPs.text);
+            if (peakPs.title) peakSpan.title = peakPs.title; // 换算展示时悬停可见配置原值
+            peakTd.appendChild(peakSpan);
             if (canEdit()) {
                 peakTd.appendChild(actionBtn('高峰', '编辑后端高峰时段（命中窗口内请求 429 拒答）', false, function () { openBackendPeakEditor(id); }));
             }
@@ -1045,9 +1068,17 @@ try {
 
     function renderEndpointsRead(list) {
         endpointsList.textContent = '';
+        var ft = filterLower();
         list.forEach(function (ep) {
             var card = el('div', 'card endpoint-card');
-            card.appendChild(el('h3', 'endpoint-path mono', ep.path));
+            var head = el('div', 'ep-head');
+            var headLeft = el('div', 'ep-head-left');
+            var body = el('div', 'ep-body');
+            headLeft.appendChild(foldBtnFor(ep.path, body, !!ft));
+            headLeft.appendChild(el('h3', 'endpoint-path mono', ep.path));
+            head.appendChild(headLeft);
+            card.appendChild(head);
+            card.appendChild(body);
 
             var badges = el('div', 'badge-row');
             badges.appendChild(badge('protocol: ' + (ep.protocol || 'passthrough'), 'badge-accent'));
@@ -1055,14 +1086,14 @@ try {
             if (ep.stripPathPrefix) badges.appendChild(badge('剥离前缀'));
             if (!isNull(ep.default_backend)) badges.appendChild(badge('default_backend: ' + ep.default_backend));
             if (!isNull(ep.maxRetryAfter)) badges.appendChild(badge('maxRetryAfter: ' + ep.maxRetryAfter));
-            card.appendChild(badges);
+            body.appendChild(badges);
 
             var inbound = el('div', 'inbound-row');
             inbound.appendChild(inboundItem('inboundBearer', ep.inboundBearer));
             inbound.appendChild(inboundItem('inboundApiKey', ep.inboundApiKey));
-            card.appendChild(inbound);
+            body.appendChild(inbound);
 
-            card.appendChild(buildMappings(ep.mappings));
+            body.appendChild(buildMappings(ep.mappings));
             endpointsList.appendChild(card);
         });
     }
@@ -1125,9 +1156,18 @@ try {
             shownCards++;
             shownRows += rows.filter(function (m) { return rowMatches(m, ft); }).length; // 行高亮/计数仍按行级命中
             var card = el('div', 'card endpoint-card');
+            card.setAttribute('data-ep-idx', i); // 拖拽提交按 DOM 序映射回 working 索引
 
             var head = el('div', 'ep-head');
-            head.appendChild(el('h3', 'endpoint-path mono', ep.path));
+            var headLeft = el('div', 'ep-head-left');
+            var body = el('div', 'ep-body');
+            headLeft.appendChild(foldBtnFor(ep.path, body, !!ft));
+            var dragHandle = el('span', 'drag-handle' + (ft ? ' drag-disabled' : ''), '⠿');
+            dragHandle.title = ft ? '筛选激活时不可拖拽排序' : '拖拽排序（顺序敏感，首中生效；触屏长按后拖动）';
+            dragHandle.setAttribute('aria-label', '拖拽排序端点 ' + ep.path);
+            headLeft.appendChild(dragHandle);
+            headLeft.appendChild(el('h3', 'endpoint-path mono', ep.path));
+            head.appendChild(headLeft);
             var acts = el('div', 'ep-actions');
             acts.appendChild(actionBtn('↑', '上移该端点（顺序敏感，首中生效）', i === 0, function () { moveEndpoint(i, -1); }, '上移该端点'));
             acts.appendChild(actionBtn('↓', '下移该端点', i === list.length - 1, function () { moveEndpoint(i, 1); }, '下移该端点'));
@@ -1136,6 +1176,7 @@ try {
             acts.appendChild(actionBtn('删除', '删除端点', false, function () { deleteEndpoint(i); }));
             head.appendChild(acts);
             card.appendChild(head);
+            card.appendChild(body);
 
             var badges = el('div', 'badge-row');
             badges.appendChild(badge('protocol: ' + (ep.protocol || 'passthrough'), 'badge-accent'));
@@ -1143,15 +1184,17 @@ try {
             if (ep.stripPathPrefix) badges.appendChild(badge('剥离前缀'));
             if (!isNull(ep.default_backend)) badges.appendChild(badge('default_backend: ' + ep.default_backend));
             if (!isNull(ep.maxRetryAfter)) badges.appendChild(badge('maxRetryAfter: ' + ep.maxRetryAfter));
-            card.appendChild(badges);
+            body.appendChild(badges);
 
             var inbound = el('div', 'inbound-row');
             inbound.appendChild(inboundItemEdit(i, 'inboundBearer', 'inboundBearer'));
             inbound.appendChild(inboundItemEdit(i, 'inboundApiKey', 'inboundApiKey'));
-            card.appendChild(inbound);
+            body.appendChild(inbound);
 
-            card.appendChild(buildMappingsEdit(i, rows, ft));
+            body.appendChild(buildMappingsEdit(i, rows, ft));
             endpointsList.appendChild(card);
+            // 拖拽接线(仅非筛选态:隐藏卡片使 DOM 序≠数据序)
+            if (!ft) enableDragReorder(dragHandle, card, endpointsList, 'ep-idx', reorderEndpointsByDom);
         });
         if (ft) {
             epFilterCount.textContent = '命中 ' + shownCards + ' 个端点 / ' + shownRows + ' 行映射';
@@ -1177,6 +1220,9 @@ try {
         var table = el('table', 'mappings-table');
         var thead = document.createElement('thead');
         var headRow = document.createElement('tr');
+        var thDrag = el('th', 'cell-drag', '');
+        thDrag.title = '行首 ⠿ 拖拽排序（首中语义靠前优先）';
+        headRow.appendChild(thDrag);
         var thSel = el('th', 'cell-check');
         var selAll = document.createElement('input'); // 行首“全选本端点”
         selAll.type = 'checkbox';
@@ -1204,7 +1250,15 @@ try {
         var tbody = document.createElement('tbody');
         rows.forEach(function (m, mi) {
             var tr = document.createElement('tr');
+            tr.setAttribute('data-map-key', i + ':' + mi); // 拖拽提交按 DOM 序映射回映射下标
             if (rowMatches(m, ft)) tr.classList.add('row-match');
+            var tdDrag = el('td', 'cell-drag');
+            var rowHandle = el('span', 'drag-handle' + (ft ? ' drag-disabled' : ''), '⠿');
+            rowHandle.title = ft ? '筛选激活时不可拖拽排序' : '拖拽排序（首中语义靠前优先；触屏长按后拖动）';
+            rowHandle.setAttribute('aria-label', '拖拽排序映射 ' + m.pattern);
+            tdDrag.appendChild(rowHandle);
+            tr.appendChild(tdDrag);
+            if (!ft) enableDragReorder(rowHandle, tr, tbody, 'map-key', function (order) { reorderMappingsByDom(i, order); });
             var tdSel = el('td', 'cell-check');
             var cb = document.createElement('input');
             cb.type = 'checkbox';
@@ -1659,6 +1713,7 @@ try {
     var epEditNote = document.getElementById('ep-edit-note');
     var epSave = document.getElementById('ep-save');
     var epDiscard = document.getElementById('ep-discard');
+    var epReload = document.getElementById('ep-reload');
     var dirtyBadge = document.getElementById('dirty-badge');
     var epSaveBanner = document.getElementById('ep-save-banner');
     var epSaveError = document.getElementById('ep-save-error');
@@ -1862,6 +1917,9 @@ try {
         if (isNull(p)) return null;
         var out = {
             tz: isNull(p.tz) ? null : p.tz,
+            // spillMin 恒写(数字,0..30):配置稳定键序的一部分,缺省语义(未写=1)由编辑器
+            // 回显时物化,避免「写了 1」与「没写」的配置形态漂移
+            spillMin: peakClampSpill(p.spillMin),
             windows: (Array.isArray(p.windows) ? p.windows : []).map(function (w) {
                 var entry = { start: w.start, end: w.end };
                 if (w.days && w.days.length) entry.days = w.days;
@@ -1902,11 +1960,101 @@ try {
 
     // peak 原始值 → 摘要文本：'08:30–00:30（周一至周五） Asia/Shanghai'（多窗逗号连接）；
     // 无绑定 → '不限'；tz 留空（null）→ 显示 '服务器本地'
+    // 浏览器 IANA 时区名（取不到返回 null）：peakSummary 换算、peak 编辑器 tz 默认值、
+    // 赦免行标注共用单一出处
+    function browserTzName() {
+        try { return Intl.DateTimeFormat().resolvedOptions().timeZone || null; } catch (e) { return null; }
+    }
+
+    // 分钟数 → 'HH:MM'（补零）
+    function peakFmtHHMM(min) {
+        var h = Math.floor(min / 60), m = min % 60;
+        return (h < 10 ? '0' : '') + h + ':' + (m < 10 ? '0' : '') + m;
+    }
+
+    // 生效溢出值 clamp（编辑器输入/回显/展示共用）：非数字 → 缺省 1（与服务端 DEFAULT_SPILL 同语义），越界夹 0..30
+    function peakClampSpill(v) {
+        var n = Number(v);
+        if (!isFinite(n)) return 1;
+        return Math.min(30, Math.max(0, Math.round(n)));
+    }
+
+    // 原值窗 + 溢出 → 展示用延伸窗（'HH:MM' 层模 1440，与服务端 parse 物化同式）：
+    // days 保留——延伸跨日段归属起点日，与服务端跨午夜窗既有语义一致；非法窗原样返回
+    function peakApplySpill(wins, spillMin) {
+        var spill = peakClampSpill(spillMin);
+        if (!spill) return wins;
+        return (Array.isArray(wins) ? wins : []).map(function (w) {
+            var s = peakParseHHMM(w.start), e = peakParseHHMM(w.end);
+            if (s === null || e === null) return w;
+            var out = {
+                start: peakFmtHHMM(((s - spill) % 1440 + 1440) % 1440),
+                end: peakFmtHHMM((e + spill) % 1440),
+            };
+            if (w.days) out.days = w.days;
+            return out;
+        });
+    }
+
+    // 墙钟日期序数差（a − b，单位天）：跨时区换算窗口的归属平移量（−1/0/+1）
+    function peakDayDiff(a, b) {
+        return (Date.UTC(a.y, a.mo - 1, a.d) - Date.UTC(b.y, b.mo - 1, b.d)) / 86400000;
+    }
+
+    // 配置窗口（w = {start,end,days}，fromTz 墙钟语义）换算为浏览器本地墙钟：
+    // start 锚 fromTz 当日，end 晚于 start 锚当日、否则锚次日（保持区间连续）；非法窗返回 null。
+    // days（ISO 1..7）按 start 的归属平移量平移——窗口归属按起点日，与服务器 windowDayMatch
+    // 同语义；换算数学复用区块 13 的 peakParseHHMM/peakEpochForTzMinute/peakYmdInTz/
+    // peakMinuteOfDay（函数声明提升，运行时可用），DST ±1h 近似与判定同源，展示用途可接受
+    function shiftWindowToBrowserTz(w, fromTz, nowMs) {
+        var sMin = peakParseHHMM(w.start), eMin = peakParseHHMM(w.end);
+        if (sMin === null || eMin === null || sMin === eMin) return null;
+        var eS = peakEpochForTzMinute(fromTz, nowMs, sMin, 0);
+        var eE = peakEpochForTzMinute(fromTz, nowMs, eMin, eMin > sMin ? 0 : 1);
+        var days = w.days;
+        var shift = peakDayDiff(peakYmdInTz(null, eS), peakYmdInTz(fromTz, nowMs));
+        if (shift !== 0 && Array.isArray(days) && days.length && days.length !== 7) {
+            days = days.map(function (d) { return ((d - 1 + shift) % 7 + 7) % 7 + 1; })
+                .sort(function (a, b) { return a - b; });
+        }
+        return { start: peakFmtHHMM(peakMinuteOfDay(null, eS)), end: peakFmtHHMM(peakMinuteOfDay(null, eE)), days: days };
+    }
+
+    // peak 摘要（后端卡片 peakTd 与高峰面板时段列共用）：默认把窗口墙钟换算到浏览器时区
+    // 展示（用户不必心算 UTC 偏移），窗口先按溢出值延伸（显示实际拦截窗口），尾注换算来源
+    // 与溢出量，配置原值进 title 提示；配置时区与浏览器相同、任一侧时区不可知（serverTzName
+    // 未加载 / 浏览器无 tz）或窗口非法时原样展示（仍应用溢出延伸）。
+    // 返回 {text, title}，title 由调用方挂到 span
     function peakSummary(p) {
-        if (!p) return '不限';
-        var wins = (Array.isArray(p.windows) ? p.windows : [])
+        if (!p) return { text: '不限', title: '' };
+        var spill = peakClampSpill(p.spillMin);
+        var spillNote = spill > 0 ? '（含溢出 ' + spill + ' 分钟）' : '';
+        var wins = peakApplySpill(p.windows, spill);
+        var raw = (Array.isArray(p.windows) ? p.windows : [])
             .map(function (w) { return w.start + '–' + w.end + daysLabel(w.days); }).join(', ');
-        return wins + ' ' + (p.tz ? p.tz : '服务器本地');
+        var rawTz = p.tz ? p.tz : '服务器本地';
+        var fromTz = p.tz || serverTzName; // 服务器本地（null）→ 服务端 IANA 名（config.serverTz）
+        var bTz = browserTzName();
+        var convertible = !!(fromTz && bTz && fromTz !== bTz && wins.length);
+        if (convertible) {
+            var conv = [];
+            for (var i = 0; i < wins.length; i++) {
+                var s = shiftWindowToBrowserTz(wins[i], fromTz, Date.now());
+                if (!s) { convertible = false; break; }
+                conv.push(s.start + '–' + s.end + daysLabel(s.days));
+            }
+            if (convertible) {
+                return {
+                    text: conv.join(', ') + ' · ' + bTz + '（换算自 ' + rawTz + '）' + spillNote,
+                    title: '配置原值：' + raw + ' ' + rawTz,
+                };
+            }
+        }
+        return {
+            text: wins.map(function (w) { return w.start + '–' + w.end + daysLabel(w.days); }).join(', ')
+                + ' ' + rawTz + spillNote,
+            title: spill > 0 ? '配置原值：' + raw + ' ' + rawTz : '',
+        };
     }
 
     // 映射白名单整形（固定键序，保证 JSON 比较稳定）
@@ -2020,6 +2168,160 @@ try {
         } else {
             hide(epSaveBanner);
         }
+    }
+
+    // --- 端点卡片折叠（localStorage 按 path 记忆;筛选激活时一律展开——隐藏卡片会让
+    // 「命中计数对但看不见行」,筛选命中语义优先于折叠记忆） ---
+    var COLLAPSE_KEY = 'impersonator.epCollapsed';
+    var collapsedPaths = (function () {
+        try {
+            var raw = localStorage.getItem(COLLAPSE_KEY);
+            var obj = raw ? JSON.parse(raw) : null;
+            var s = new Set();
+            if (obj && typeof obj === 'object') {
+                Object.keys(obj).forEach(function (k) { if (obj[k]) s.add(k); });
+            }
+            return s;
+        } catch (e) { return new Set(); }
+    })();
+    function persistCollapsed() {
+        try {
+            var obj = {};
+            collapsedPaths.forEach(function (p) { obj[p] = true; });
+            localStorage.setItem(COLLAPSE_KEY, JSON.stringify(obj));
+        } catch (e) { /* 存储不可用:仅本次会话生效 */ }
+    }
+    // 折叠钮（chevron 字形,aria-expanded 供读屏）:点击切换记忆并就地显隐 body,
+    // 不走 rerender(筛选输入/结构操作触发的重绘自会按记忆重建)
+    function foldBtnFor(path, bodyEl, filtering) {
+        var btn = el('button', 'ep-fold');
+        btn.type = 'button';
+        var sync = function () {
+            var folded = !filtering && collapsedPaths.has(path);
+            btn.textContent = folded ? '▸' : '▾';
+            btn.setAttribute('aria-expanded', folded ? 'false' : 'true');
+            btn.setAttribute('aria-label', (folded ? '展开' : '收起') + '端点 ' + path);
+            if (bodyEl) setHidden(bodyEl, folded);
+        };
+        btn.addEventListener('click', function () {
+            if (collapsedPaths.has(path)) collapsedPaths.delete(path); else collapsedPaths.add(path);
+            persistCollapsed();
+            sync();
+        });
+        sync();
+        return btn;
+    }
+
+    // --- 拖拽排序（端点卡 / 映射行共用;pointer events 统一鼠标与触屏） ---
+    // 鼠标按下即拖;触屏/手写笔长按 DRAG_LONGPRESS_MS 激活(快速滑动视为滚动手势,让给
+    // 浏览器——handle 上 touch-action:none 只拦截拖拽激活后的默认行为)。激活后实时移动
+    // DOM 所见即所得;松手按 DOM 序回调 onCommit(构建时索引数组),由调用方重排 working
+    // 副本并 rerender。拖拽期间无全量重建风险:renderEndpoints 仅在结构操作/筛选输入/
+    // 门控翻转时调用,常态每秒 tick 只写状态单元格文本(peak 面板同款指纹保护)
+    var DRAG_LONGPRESS_MS = 250;  // 触屏长按激活延迟
+    var DRAG_MOVE_CANCEL_PX = 10; // 激活前指针位移超过该值取消长按(视为滚动)
+    function enableDragReorder(handle, item, listEl, idxAttr, onCommit) {
+        var timer = null, startX = 0, startY = 0, active = false;
+        // 拖拽中的 move/up 挂 document(指针常离开小手柄;setPointerCapture 对合成
+        // 指针/部分触控栈不可靠,document 级监听是兼容面最稳的做法)
+        var onDragMove = function (ev) {
+            if (!active) return;
+            ev.preventDefault();
+            // 找列表中第一个「中线在指针之下」的兄弟项插入其前;全在指针上方则插到末尾
+            var below = null;
+            Array.prototype.forEach.call(listEl.children, function (c) {
+                if (c === item || below) return;
+                var r = c.getBoundingClientRect();
+                if (ev.clientY < r.top + r.height / 2) below = c;
+            });
+            if (below) listEl.insertBefore(item, below);
+            else listEl.appendChild(item);
+        };
+        var onDragUp = function () {
+            if (!active) { cleanup(); return; } // 长按未激活的松手:纯清理
+            var order = Array.prototype.map.call(listEl.children, function (c) {
+                return Number(c.getAttribute('data-' + idxAttr));
+            });
+            cleanup();
+            onCommit(order); // 数据重排 + rerender(按数据重建 DOM,拖拽态样式随之清除)
+        };
+        var onDragCancel = function () {
+            var wasActive = active;
+            cleanup();
+            if (wasActive) rerender(); // 系统打断(来电/手势接管):DOM 已被移动,按数据恢复
+        };
+        var cleanup = function () {
+            if (timer) { clearTimeout(timer); timer = null; }
+            document.removeEventListener('pointermove', onDragMove);
+            document.removeEventListener('pointerup', onDragUp);
+            document.removeEventListener('pointercancel', onDragCancel);
+            document.body.classList.remove('drag-active');
+            item.classList.remove('dragging');
+            active = false;
+        };
+        var activate = function (ev) {
+            timer = null;
+            active = true;
+            item.classList.add('dragging');
+            document.body.classList.add('drag-active');
+            document.addEventListener('pointermove', onDragMove);
+            document.addEventListener('pointerup', onDragUp);
+            document.addEventListener('pointercancel', onDragCancel);
+            if (ev.pointerType !== 'mouse' && navigator.vibrate) {
+                try { navigator.vibrate(10); } catch (e) { /* 无振动硬件 */ } // 长按激活触觉反馈
+            }
+        };
+        handle.addEventListener('pointerdown', function (ev) {
+            if (ev.button !== undefined && ev.button !== 0) return; // 仅主键
+            ev.preventDefault(); // 阻止原生文本选择/拖图
+            startX = ev.clientX; startY = ev.clientY;
+            if (ev.pointerType === 'mouse') { activate(ev); return; }
+            // 触屏长按窗口:先超时激活;窗口内大幅位移即放弃(不抢滚动手势)
+            timer = setTimeout(function () { activate(ev); }, DRAG_LONGPRESS_MS);
+            var onFirstMove = function (m) {
+                if (Math.hypot(m.clientX - startX, m.clientY - startY) > DRAG_MOVE_CANCEL_PX) {
+                    if (timer) { clearTimeout(timer); timer = null; }
+                    handle.removeEventListener('pointermove', onFirstMove);
+                }
+            };
+            handle.addEventListener('pointermove', onFirstMove);
+            handle.addEventListener('pointerup', function () { handle.removeEventListener('pointermove', onFirstMove); }, { once: true });
+        });
+    }
+
+    // 端点拖拽提交:order 为构建时索引的 DOM 序;working/originalPaths/baseIdx 三平行数组
+    // 同序重排,选中键按排列重映射(mi 不变)。拖回原位不标脏不重绘
+    function reorderEndpointsByDom(order) {
+        if (order.length !== working.length || order.some(function (v) { return !isFinite(v); })) return;
+        var ident = order.every(function (v, idx) { return v === idx; });
+        if (ident) return;
+        working = order.map(function (old) { return working[old]; });
+        originalPaths = order.map(function (old) { return originalPaths[old]; });
+        baseIdx = order.map(function (old) { return baseIdx[old]; });
+        var map = {};
+        order.forEach(function (old, neu) {
+            var rows = working[neu].mappings || [];
+            for (var mi = 0; mi < rows.length; mi++) map[old + ':' + mi] = neu + ':' + mi;
+        });
+        var next = new Set();
+        selected.forEach(function (k) { next.add(map[k] || k); });
+        selected = next;
+        rerender();
+    }
+
+    // 映射行拖拽提交:仅重排该端点 mappings,选中键按排列重映射(同端点内 mi 变换)
+    function reorderMappingsByDom(ei, order) {
+        var arr = working[ei] && working[ei].mappings;
+        if (!arr || order.length !== arr.length || order.some(function (v) { return !isFinite(v); })) return;
+        var ident = order.every(function (v, idx) { return v === idx; });
+        if (ident) return;
+        working[ei].mappings = order.map(function (old) { return arr[old]; });
+        var map = {};
+        order.forEach(function (old, neu) { map[ei + ':' + old] = ei + ':' + neu; });
+        var next = new Set();
+        selected.forEach(function (k) { next.add(map[k] || k); });
+        selected = next;
+        rerender();
     }
 
     // --- 区块 6：结构操作（移动/删除/复制；working 与 originalPaths 同步平移，选中键重映射） ---
@@ -2233,6 +2535,19 @@ try {
     // tz 合法性交服务端校验（PUT 400 原文展示）；type=time 由浏览器保证 HH:MM 形态
     // radio 组名按控件实例自增唯一：杜绝未来同表单挂多个 peak 控件时互斥串扰（单实例内
     // 「不限/配置时段」两枚仍同组互斥）
+    // DeepSeek 挡说明文案：UTC 官方窗按浏览器时区动态换算（模态打开时定格一次；模态生命
+    // 周期短，DST 切换窗口内打开的偏差可接受，不随 tick 刷新）
+    function deepseekNoteText() {
+        var head = 'DeepSeek 官方高峰定义：UTC 周一至周五 01:00–04:00 与 06:00–10:00';
+        var tail = '。节假日与周末全天错峰放行。';
+        var bTz = browserTzName();
+        if (!bTz || bTz === 'UTC') return head + tail;
+        var w1 = shiftWindowToBrowserTz({ start: '01:00', end: '04:00', days: [1, 2, 3, 4, 5] }, 'UTC', Date.now());
+        var w2 = shiftWindowToBrowserTz({ start: '06:00', end: '10:00', days: [1, 2, 3, 4, 5] }, 'UTC', Date.now());
+        if (!w1 || !w2) return head + '（本地换算不可用）' + tail;
+        return head + '（' + bTz + ' ' + w1.start + '–' + w1.end + '、' + w2.start + '–' + w2.end + daysLabel(w1.days) + '）' + tail;
+    }
+
     var peakEditorSeq = 0;
     function buildPeakEditor(initial) {
         var wrap = el('div', 'cred-block');
@@ -2262,6 +2577,7 @@ try {
         var tzInput = document.createElement('select');
         tzInput.setAttribute('aria-label', 'peak 时区 tz');
         var initialTz = initial && !isNull(initial.tz) ? initial.tz : '';
+        var browserTz = browserTzName(); // tz 下拉默认值与选项标注（取不到时降级为服务器本地缺省）
         var addTzOption = function (value, label) {
             var opt = document.createElement('option');
             opt.value = value;
@@ -2273,11 +2589,18 @@ try {
         var tzList = (typeof Intl.supportedValuesOf === 'function')
             ? Intl.supportedValuesOf('timeZone')
             : ['Asia/Shanghai', 'Asia/Hong_Kong', 'Asia/Tokyo', 'Asia/Singapore', 'Europe/London', 'Europe/Berlin', 'America/New_York', 'America/Los_Angeles']; // 极老浏览器兜底短表
-        tzList.forEach(function (z) { if (z !== 'UTC') addTzOption(z, z); });
+        tzList.forEach(function (z) { if (z !== 'UTC') addTzOption(z, z === browserTz ? z + '（浏览器）' : z); });
         if (initialTz && tzList.indexOf(initialTz) === -1 && initialTz !== serverTzName) {
             addTzOption(initialTz, initialTz + '（配置现值）');
         }
-        tzInput.value = initialTz;
+        // 新配置（无 initial）默认选浏览器时区——窗口 time 输入所见即所得（填的就是浏览器墙钟），
+        // 不必再手动对齐 tz 下拉；已存配置 tz=null（服务器本地）保持首项回显，避免重开模态时
+        // 回显漂移、保存语义静默改变（null=跟随服务器 ≠ 固定时区）
+        var defaultTz = !initial && browserTz ? browserTz : '';
+        if (defaultTz && !Array.prototype.some.call(tzInput.options, function (o) { return o.value === defaultTz; })) {
+            addTzOption(defaultTz, defaultTz + '（浏览器）'); // 兜底短表不含浏览器时区时动态补齐
+        }
+        tzInput.value = initialTz || defaultTz;
         editor.appendChild(formRow('tz', tzInput));
 
         // 窗口行增删直接操作 DOM（value() 时现查现取，不维护平行数组，避免删除后索引错位）
@@ -2334,10 +2657,27 @@ try {
         editor.appendChild(modeNote);
         wrap.appendChild(editor);
 
-        // DeepSeek 挡的固定说明（官方定义）；挡位切换只改编辑器可见性，随「应用」进工作副本
-        var dsNote = el('p', 'ctrl-note',
-            'DeepSeek 官方高峰定义：UTC 周一至周五 01:00–04:00 与 06:00–10:00（北京 09:00–12:00、14:00–18:00）。节假日与周末全天错峰放行。');
+        // DeepSeek 挡的固定说明（官方定义）；挡位切换只改编辑器可见性，随「应用」进工作副本。
+        // 括号内的本地换算按浏览器时区动态渲染（此前硬编码「北京」，非上海时区用户会看到对不上
+        // 的本地时间）；浏览器时区不可用或本身就是 UTC 时省略换算段
+        var dsNote = el('p', 'ctrl-note', deepseekNoteText());
         wrap.appendChild(dsNote);
+
+        // 窗口溢出行（公共区，off 隐藏；DeepSeek 挡编辑区收起但溢出仍可调）：实际拦截窗口
+        // 在配置窗口基础上前后各延伸 N 分钟。回显/缺省 1（与服务端 DEFAULT_SPILL 同语义）
+        var spillWrap = el('div', 'cred-block');
+        spillWrap.appendChild(el('p', 'field-label', '窗口溢出（分钟，配置窗口前后各延伸）'));
+        var spillInput = document.createElement('input');
+        spillInput.type = 'number';
+        spillInput.min = '0';
+        spillInput.max = '30';
+        spillInput.step = '1';
+        spillInput.value = initial && initial.spillMin != null ? initial.spillMin : 1;
+        spillInput.setAttribute('aria-label', 'peak 窗口溢出分钟');
+        spillWrap.appendChild(spillInput);
+        spillWrap.appendChild(el('p', 'ctrl-note',
+            '实际拦截窗口 = 配置窗口前后各延伸该分钟数（如官方 01:00–04:00 + 1 → 00:59–04:01）；0 = 不延伸，上限 30'));
+        wrap.appendChild(spillWrap);
 
         // ISO days 数组逐位相等（缺省 undefined 不等于显式全周）
         var daysEq = function (a, b) {
@@ -2366,6 +2706,7 @@ try {
             var editorVisible = mode === 'weekdays' || mode === 'workday';
             setHidden(editor, !editorVisible);
             setHidden(dsNote, mode !== 'deepseek');
+            setHidden(spillWrap, mode === 'off'); // 溢出属窗口属性,「不限」无窗口故隐藏
             winList.classList.toggle('peak-days-hidden', mode !== 'weekdays'); // chips 仅按周几挡显示
             // 说明随挡位走，绝不跨挡残留
             if (mode === 'weekdays') {
@@ -2384,11 +2725,13 @@ try {
         return {
             value: function () {
                 if (mode === 'off') return null;
+                var spill = peakClampSpill(spillInput.value); // 非法/空 → 缺省 1,越界夹 0..30
                 if (mode === 'deepseek') {
-                    // 固定组合：编辑态不暴露字段，应用即官方定义（忽略隐藏编辑器的残留值）
+                    // 固定组合：编辑态不暴露窗口字段，应用即官方定义 + 溢出设置（忽略隐藏编辑器的残留值）
                     return {
                         tz: 'UTC',
                         holiday: 'cn',
+                        spillMin: spill,
                         windows: [
                             { start: '01:00', end: '04:00', days: [1, 2, 3, 4, 5] },
                             { start: '06:00', end: '10:00', days: [1, 2, 3, 4, 5] },
@@ -2415,7 +2758,7 @@ try {
                 }
                 if (windows.length === 0) return { error: '该模式下至少需要一个时间窗口' };
                 var tz = tzInput.value.trim();
-                var out = { tz: tz === '' ? null : tz, windows: windows };
+                var out = { tz: tz === '' ? null : tz, spillMin: spill, windows: windows };
                 if (mode === 'workday') out.holiday = 'cn';
                 return out;
             },
@@ -3044,6 +3387,27 @@ try {
     epAdd.addEventListener('click', function () { openEndpointEditor(-1); });
     epSave.addEventListener('click', function () { doSave(); });
     epDiscard.addEventListener('click', function () { doDiscard(); });
+    epReload.addEventListener('click', async function () {
+        // dirty 确认:重载以磁盘上的 ENDPOINTS_FILE 为准,未保存 working 将被丢弃
+        if (isDirty() && !(await confirmDialog({ title: '重载配置', body: '有未保存更改，重载后将丢弃（以磁盘上的配置文件为准）。继续？', tone: 'warning' }))) return;
+        hide(epSaveError); hide(saveOk);
+        var res;
+        try {
+            res = await fetchJSON('/_admin/api/endpoints/reload', { method: 'POST' });
+        } catch (e) {
+            setError(epSaveError, '重载请求失败', { error: e.message });
+            return;
+        }
+        if (res.status === 200 && res.data && res.data.ok) {
+            if (isDirty()) resetEditState(); // 确认丢弃后复位 working(loadConfig 干净态才与新配置对齐)
+            setText(saveOk, '配置已重载');
+            show(saveOk);
+            await loadConfig();
+            return;
+        }
+        // 403 由 fetchJSON 全局挂钩自动弹提权表单;500 透传服务端首个具体校验错误
+        setError(epSaveError, '重载失败（HTTP ' + res.status + '）', res.data);
+    });
     epFilter.addEventListener('input', function () {
         filterText = epFilter.value;
         renderEndpoints(); // 仅重绘列表：选中集与批量栏保持不变
@@ -5689,7 +6053,9 @@ try {
     function peakWindowStatus(b, nowMs) {
         var m = peakMinuteOfDay(b.tz, nowMs);
         var wd = peakIsoWeekdayInTz(b.tz, nowMs);
-        var wins = Array.isArray(b.windowsRaw) ? b.windowsRaw : [];
+        // windowsRaw + 溢出 → 实际拦截窗口（与服务端 parse 物化同式）：面板「段内·剩 mm:ss」
+        // 与服务端判定/Retry-After 同语义
+        var wins = peakApplySpill(b.windowsRaw, b.spillMin);
         for (var i = 0; i < wins.length; i++) {
             var s = peakParseHHMM(wins[i].start);
             var e = peakParseHHMM(wins[i].end);
@@ -5853,8 +6219,13 @@ try {
         tr.appendChild(targetTd);
         tr.appendChild(el('td', '', b.source === 'env' ? 'env' : 'file'));
         var winTd = document.createElement('td');
-        // 时段列消费原值 tzRaw（null → peakSummary 显示「服务器本地」），状态判定才用解析后的 tz
-        winTd.appendChild(el('span', 'peak-summary mono', peakSummary({ tz: b.tzRaw, windows: b.windowsRaw })));
+        // 时段列默认按浏览器时区换算展示（peakSummary 消费原值 tzRaw：null → 服务器本地经
+        // serverTzName 换算；windowsRaw + spillMin 先延伸为实际拦截窗口），状态判定才用解析
+        // 后的 tz；换算展示时 title 悬停可见配置原值
+        var winPs = peakSummary({ tz: b.tzRaw, windows: b.windowsRaw, spillMin: b.spillMin });
+        var winSpan = el('span', 'peak-summary mono', winPs.text);
+        if (winPs.title) winSpan.title = winPs.title;
+        winTd.appendChild(winSpan);
         tr.appendChild(winTd);
         var statusTd = document.createElement('td');
         statusTd.className = 'peak-status';
@@ -5922,8 +6293,7 @@ try {
         cancelBtn.addEventListener('click', function () {
             if (row.parentNode) row.parentNode.removeChild(row);
         });
-        var tzName = '';
-        try { tzName = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (e) { /* 无 tz 时用兜底文案 */ }
+        var tzName = browserTzName() || ''; // 无 tz 时用兜底文案
         row.appendChild(input);
         row.appendChild(okBtn);
         row.appendChild(cancelBtn);

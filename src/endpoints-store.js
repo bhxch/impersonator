@@ -1,5 +1,5 @@
 // endpoints-store.js
-// 端点配置写侧：凭据合并、白名单整形、重复 path 校验、0600 原子写、保存串行链
+// 端点配置写侧：凭据合并、白名单整形、重复 path 校验、0660 原子写（保持组共享可编辑）、保存串行链
 // PUT /_admin/api/endpoints（Task 10）的写盘前置工具，全部零依赖纯函数（串行链除外）
 
 const fs = require('fs');
@@ -90,13 +90,14 @@ function validateNoDupPath(arr) {
 }
 
 /**
- * 原子写：tmp 同目录（同文件系统保证 rename 原子），0600 落盘，失败清理 tmp。
+ * 原子写：tmp 同目录（同文件系统保证 rename 原子），0660 落盘（保持组共享可编辑），失败清理 tmp。
  */
-function atomicWrite0600(filePath, content) {
+function atomicWrite0660(filePath, content) {
     // randomBytes 定长 8 hex:Math.random().toString(36) 可能短于 6 字符(0 开头等),碰撞面更大
     const tmp = `${filePath}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
     try {
-        fs.writeFileSync(tmp, content, { mode: 0o600 });
+        fs.writeFileSync(tmp, content, { mode: 0o660 });
+        fs.chmodSync(tmp, 0o660); // writeFileSync 的 mode 受进程 umask 掩蔽(systemd 默认 022 抹组写位)，显式 chmod 保证组共享可编辑
         fs.renameSync(tmp, filePath);
     } catch (err) {
         try { fs.unlinkSync(tmp); } catch (_) { /* tmp 可能尚未建出 */ }
@@ -149,10 +150,10 @@ function parseEndpointsFileText(text) {
 
 /**
  * ENDPOINTS_FILE 写盘序列化：对象形态整体落盘（endpoints 数组 + backendPeaks 绑定表），
- * 由 atomicWrite0600 的调用方取其返回值写入。
+ * 由 atomicWrite0660 的调用方取其返回值写入。
  */
 function serializeEndpointsFile(endpoints, backendPeaks) {
     return JSON.stringify({ endpoints, backendPeaks }, null, 2);
 }
 
-module.exports = { mergeCredentials, reshapeWhitelist, validateNoDupPath, atomicWrite0600, saveChain, REV_STALE_ERROR, parseEndpointsFileText, serializeEndpointsFile };
+module.exports = { mergeCredentials, reshapeWhitelist, validateNoDupPath, atomicWrite0660, saveChain, REV_STALE_ERROR, parseEndpointsFileText, serializeEndpointsFile };
