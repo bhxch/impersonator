@@ -919,3 +919,458 @@ test('SSE 认不出协议族：事件列表逐条给出事件名（route 拦截�
     await expect(struct.locator('.fam-timeline')).toHaveCount(0);
     expect(pageErrors, 'SSE 降级路径不得冒泡未捕获异常').toEqual([]);
 });
+
+// ---------------------------------------------------------------------------
+// 遗留项 A5：归档页的筛选 / 文件状态 / 分页 / 门禁护栏（此前无 e2e 覆盖，回归会静默）。
+//
+// 造数分两类，各有理由：
+//   ① 自造归档文件（往抓包目录直写 zstd 压缩的 JSON 行）——用于需要**精确控制记录
+//      内容 / 时间戳 / 条数**的场景（时间范围筛选、>200 行分页、unreadable 态）。
+//      抓包目录路径由 start-impersonator.js 写进 .e2e-credentials.json 的 captureDir。
+//   ② 真打代理造抓包记录——用于**截断标记**：截断是抓包时按 CAPTURE_MAX_BODY 发生的
+//      行为，伪造记录绕过了它就等于没测。
+//
+// 记录字段集与 src/impersonator.js 落盘的记录同形（扫描器按字段名取元数据，
+// 少字段的整行 parse 回落路径也能吃下，但字段齐备才能走快路径、语义才对得上）。
+// ---------------------------------------------------------------------------
+
+const zlib = require('zlib');
+// 抓包目录：start-impersonator.js 把 CAPTURE_DIR 写进凭据文件，但服务端是按
+// src/capture.js 的 resolveCaptureDirPath 解析的——末段不是 "impersonator" 时
+// 实际落在 <CAPTURE_DIR>/impersonator 子目录 → 这里同口径解析（归档 API 不回目录路径）。
+const CAPTURE_DIR = path.basename(creds.captureDir) === 'impersonator'
+    ? creds.captureDir
+    : path.join(creds.captureDir, 'impersonator');
+
+// 自造文件的序号基线：与服务端自己开的文件（序号 1 起）错开，避免撞名
+let fabSeq = 900;
+// 自造文件清单：用例收尾清掉（抓包目录是服务端运行态，残留会串到别的 spec）
+const fabPaths = [];
+
+test.afterEach(async () => {
+    while (fabPaths.length) {
+        const p = fabPaths.pop();
+        try { fs.unlinkSync(p); } catch (e) { /* 已不在盘上：忽略 */ }
+    }
+});
+
+// 造一条归档记录（字段集与落盘记录同形）
+function fabRecord(o) {
+    const t = o.t || '2026-12-10T12:00:00.000Z';
+    const model = o.model || 'claude-e2e';
+    return {
+        v: 1,
+        t,
+        id: o.id,
+        method: o.method || 'POST',
+        path: o.path,
+        endpoint: o.endpoint || '/mock/v1',
+        backend: o.backend || 'mock',
+        modelRequested: model,
+        modelFinal: model,
+        status: o.status === undefined ? 200 : o.status,
+        protocolConverted: false,
+        stream: false,
+        durationMs: o.durationMs === undefined ? 12 : o.durationMs,
+        requestBodyTruncated: !!o.requestBodyTruncated,
+        responseBodyTruncated: !!o.responseBodyTruncated,
+        requestBodyBytes: o.requestBodyBytes === undefined ? 40 : o.requestBodyBytes,
+        responseBodyBytes: o.responseBodyBytes === undefined ? 80 : o.responseBodyBytes,
+        upstreamRequestBodyBytes: 0,
+        requestHeaders: ['content-type', 'application/json'],
+        responseHeaders: ['content-type', 'application/json'],
+        requestBody: o.requestBody === undefined ? JSON.stringify({ model }) : o.requestBody,
+        responseBody: o.responseBody === undefined ? JSON.stringify({ ok: true }) : o.responseBody,
+    };
+}
+
+// 造一个落盘归档文件（zstd 压缩的 JSON 行）→ 返回文件名
+//   records=null → 0 字节（未收尾的抓包文件在盘上就是这个形态）
+//   opts.broken  → 垃圾字节（文件损坏）
+function writeArchiveFile(records, opts) {
+    const o = opts || {};
+    const day = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const name = `capture-${day}-${String(++fabSeq).padStart(3, '0')}.zst`;
+    const p = path.join(CAPTURE_DIR, name);
+    fabPaths.push(p);
+    fs.mkdirSync(CAPTURE_DIR, { recursive: true, mode: 0o700 }); // 抓包未开过时目录可能还不存在
+    if (o.broken) {
+        fs.writeFileSync(p, Buffer.from('这不是一个 zstd 帧', 'utf8'));
+    } else if (records === null) {
+        fs.writeFileSync(p, Buffer.alloc(0));
+    } else {
+        const text = records.map(r => JSON.stringify(r)).join('\n') + '\n';
+        fs.writeFileSync(p, zlib.zstdCompressSync(Buffer.from(text, 'utf8')));
+    }
+    return name;
+}
+
+// 造数：一个抓包窗口内打多条代理请求 → 落盘收尾（记录落在同一文件）
+async function seedRecords(page, reqs) {
+    const capRes = await page.request.post('/_admin/api/capture', { data: { durationMin: 5 } });
+    expect(capRes.status()).toBe(200);
+    for (const r of reqs) {
+        const res = await api.post(`${PROXY}${r.path}`, {
+            headers: { authorization: 'Bearer inbound-e2e-token', 'content-type': 'application/json' },
+            data: r.body,
+        });
+        expect(res.status()).toBe(r.status || 200);
+    }
+    await page.waitForTimeout(300); // 响应已结算 → 服务端 ingest 紧随其后 → 稍候再落盘
+    const flushRes = await page.request.post('/_admin/api/capture/flush');
+    expect(flushRes.status()).toBe(200);
+    const flushed = (await flushRes.json()).flushed;
+    expect(flushed && flushed.name).toMatch(/^capture-\d{8}-\d+\.zst$/);
+    return flushed;
+}
+
+// A5-① 时间范围筛选（from/to）
+// 挡住的是哪类回归：
+//   ① 筛选参数被忽略/写反（from 与 to 传反、闭区间当开区间）→ 命中集与请求不符；
+//   ② total 退化成"当页条数"或"未筛选总数"→ 页面上的"筛选后 N 条"与实际不符；
+//   ③ totalAll 跟着筛选一起变 → 用户看不到"这个文件一共多少条"的真相；
+//   ④ 非法时间串被静默忽略（当没填）→ 用户以为筛过却拿到全量。
+// 造数：自造一个归档文件，三条记录的时间跨 40 分钟（分钟级互不重叠 → UI 的
+//      datetime-local 分钟窗能精确切出一条）。
+test('归档时间范围筛选:from/to 只留命中记录,total 是命中数,totalAll 不受筛选影响', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const T1 = '2026-12-10T10:00:00.000Z';
+    const T2 = '2026-12-10T10:20:00.000Z';
+    const T3 = '2026-12-10T10:40:00.000Z';
+    const file = writeArchiveFile([
+        fabRecord({ id: 9001, t: T1, path: '/mock/v1/time-a' }),
+        fabRecord({ id: 9002, t: T2, path: '/mock/v1/time-b' }),
+        fabRecord({ id: 9003, t: T3, path: '/mock/v1/time-c' }),
+    ]);
+
+    const q = async (qs) => {
+        const res = await page.request.get(
+            `/_admin/api/capture/archive?file=${encodeURIComponent(file)}${qs}`);
+        expect(res.status()).toBe(200);
+        return await res.json();
+    };
+
+    // 不筛选：三条
+    const all = await q('&offset=0&limit=10');
+    expect(all.total).toBe(3);
+    expect(all.totalAll).toBe(3);
+    expect(all.entries.length).toBe(3);
+
+    // 精确窗口（毫秒级闭区间）：只命中中间那条
+    const mid = await q(`&from=${encodeURIComponent(T2)}&to=${encodeURIComponent(T2)}&offset=0&limit=10`);
+    expect(mid.total).toBe(1, 'total 必须是筛选后的命中数');
+    expect(mid.totalAll).toBe(3, 'totalAll 是不受筛选影响的索引总数');
+    expect(mid.entries.length).toBe(1);
+    expect(mid.entries[0].t).toBe(T2);
+    expect(mid.entries[0].path).toBe('/mock/v1/time-b');
+
+    // 区间：from=T1&to=T2 → 两条（未命中的那条不得混进来）
+    const range = await q(`&from=${encodeURIComponent(T1)}&to=${encodeURIComponent(T2)}&offset=0&limit=10`);
+    expect(range.total).toBe(2);
+    expect(range.totalAll).toBe(3);
+    expect(range.entries.map(e => e.path).sort())
+        .toEqual(['/mock/v1/time-a', '/mock/v1/time-b']);
+
+    // 只有 from（T2 起）→ 后两条；只有 to（T2 止）→ 前两条
+    const fromOnly = await q(`&from=${encodeURIComponent(T2)}&offset=0&limit=10`);
+    expect(fromOnly.total).toBe(2);
+    expect(fromOnly.entries.every(e => e.t >= T2), 'from 之后的记录才该命中').toBe(true);
+    const toOnly = await q(`&to=${encodeURIComponent(T2)}&offset=0&limit=10`);
+    expect(toOnly.total).toBe(2);
+    expect(toOnly.entries.every(e => e.t <= T2), 'to 之前的记录才该命中').toBe(true);
+
+    // 非法时间串 → 400（不静默忽略）
+    const bad = await page.request.get(
+        `/_admin/api/capture/archive?file=${encodeURIComponent(file)}&from=not-a-time`);
+    expect(bad.status()).toBe(400);
+
+    // --- 页面：时间起/时间止 两栏 → 只剩中间那条 ---
+    await page.goto('/_admin/archive');
+    await page.locator('#archive-files .arc-file', { hasText: file })
+        .locator('.arc-file-name').click();
+    await expect(page.locator('#archive-entries .jv-line:visible')).toHaveCount(3);
+
+    // datetime-local 只到分钟 → 用**浏览器本地时区**把 T2 折成 "YYYY-MM-DDTHH:mm"
+    const localMinute = await page.evaluate((iso) => {
+        const d = new Date(iso);
+        const p = n => String(n).padStart(2, '0');
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+    }, T2);
+    await page.locator('#arc-from').fill(localMinute);
+    await page.locator('#arc-to').fill(localMinute);
+
+    // 提示行：两个口径不得混（筛选后 1 条 / 索引 3 条）
+    await expect(page.locator('#arc-note')).toContainText('筛选后 1 条');
+    await expect(page.locator('#arc-note')).toContainText('索引 3 条');
+    // 记录列表只剩命中那条（未命中的两条不得混进来）
+    const rows = page.locator('#archive-entries .jv-line:visible');
+    await expect(rows).toHaveCount(1);
+    await expect(rows.first()).toContainText('/mock/v1/time-b');
+});
+
+// A5-② 只看截断（trunc=1）
+// 挡住的是哪类回归：
+//   ① trunc 筛选被忽略/写反 → 被截断的记录与完整记录混在一起，用户看不出哪条缺了内容；
+//   ② 只认某一侧的截断标记（漏掉 clientResponseBodyTruncated）→ 转换部署下
+//      "客户端拿到的是半截"这类记录筛不出来（spec §7.16：四侧任一被截断即命中）；
+//   ③ 截断标记与文件级"索引截断"（truncated 字段）语义串台。
+// 造数：真打代理（截断是抓包时按 CAPTURE_MAX_BODY=1MB 发生的，伪造记录绕不过去）：
+//   · 请求体 2MB → 请求侧被截断；· 响应体 ~3MB（mock 的 /__big?kb=3072）→ 响应侧被截断；
+//   · 一条正常请求 → 三侧都不截断。
+test('归档只看截断:trunc=1 只命中被截断的记录,完整记录不混进来', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const bigReq = JSON.stringify({
+        model: 'claude-trunc-req', messages: [], pad: 'x'.repeat(2 * 1024 * 1024),
+    });
+    const flushed = await seedRecords(page, [
+        { path: '/mock/v1/chat', body: bigReq },                                  // 请求侧超限
+        { path: '/mock/v1/__big?kb=3072', body: { model: 'claude-trunc-res', messages: [] } }, // 响应侧超限
+        { path: '/mock/v1/chat', body: { model: 'claude-trunc-ok', messages: [] } },          // 不截断
+    ]);
+
+    const q = async (qs) => {
+        const res = await page.request.get(
+            `/_admin/api/capture/archive?file=${encodeURIComponent(flushed.name)}${qs}`);
+        expect(res.status()).toBe(200);
+        return await res.json();
+    };
+
+    // 三条记录，截断标记各就各位（先钉住造数本身：标记没打上，后面的断言都是空的）
+    const all = await q('&offset=0&limit=10');
+    expect(all.total).toBe(3);
+    const byModel = {};
+    for (const e of all.entries) byModel[e.modelRequested] = e;
+    expect(byModel['claude-trunc-req'].requestBodyTruncated, '请求体超限 → 请求侧截断').toBe(true);
+    expect(byModel['claude-trunc-res'].responseBodyTruncated, '响应体超限 → 响应侧截断').toBe(true);
+    expect(byModel['claude-trunc-ok'].requestBodyTruncated).toBe(false);
+    expect(byModel['claude-trunc-ok'].responseBodyTruncated).toBe(false);
+
+    // trunc=1 → 只剩两条被截断的
+    const trunc = await q('&trunc=1&offset=0&limit=10');
+    expect(trunc.total, 'trunc=1 只该命中被截断的记录').toBe(2);
+    expect(trunc.totalAll, 'totalAll 不受筛选影响').toBe(3);
+    expect(trunc.entries.map(e => e.modelRequested).sort())
+        .toEqual(['claude-trunc-req', 'claude-trunc-res']);
+    expect(trunc.entries.some(e => e.modelRequested === 'claude-trunc-ok'),
+        '未截断的记录不得混进 trunc=1 的结果').toBe(false);
+
+    // --- 页面：勾「只看截断」→ 记录列表只剩两条，且行上带截断标记 ---
+    await page.goto('/_admin/archive');
+    await page.locator('#archive-files .arc-file', { hasText: flushed.name })
+        .locator('.arc-file-name').click();
+    await expect(page.locator('#archive-entries .jv-line:visible')).toHaveCount(3);
+    await page.locator('#arc-trunc').check();
+    const rows = page.locator('#archive-entries .jv-line:visible');
+    await expect(rows).toHaveCount(2);
+    await expect(rows.filter({ hasText: 'req*' })).toHaveCount(1);
+    await expect(rows.filter({ hasText: 'res*' })).toHaveCount(1);
+    await expect(page.locator('#arc-note')).toContainText('筛选后 2 条');
+    await expect(page.locator('#arc-note')).toContainText('索引 3 条');
+});
+
+// A5-③ 文件状态 unreadable（0 字节未收尾 / 文件损坏）
+// 挡住的是哪类回归：
+//   ① unreadable 被判成 ok → 用户点开一个坏文件，看到"读得好好的"空归档，
+//      真实原因（没写完/坏了）被吞掉，运维会被带偏；
+//   ② 状态虽有但错误原因不是中文/为空 → 页面只能显示 HTTP 码，用户看不懂；
+//   ③ 坏文件被当成 0 条记录的正常文件 → 与"这个文件里真的没有记录"混为一谈。
+// 造数：往抓包目录直写 0 字节文件（未收尾的抓包文件在盘上就是这个形态）与垃圾字节文件（损坏）。
+test('归档 unreadable 态:未收尾/损坏文件给中文原因,页面不得装作正常', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const emptyFile = writeArchiveFile(null);            // 0 字节：未收尾
+    const brokenFile = writeArchiveFile(null, { broken: true }); // 垃圾字节：损坏
+
+    // 0 字节 → state=unreadable + 中文原因
+    const st1 = await archiveStat(page, emptyFile);
+    expect(st1.state, '0 字节文件不得被判成 ok').toBe('unreadable');
+    expect(st1.error, '0 字节必须给"未收尾"的中文原因').toBe('抓包文件未收尾（0 字节，暂不可读）');
+    expect(st1.total).toBe(0);
+
+    // 损坏 → state=unreadable + 中文原因
+    const st2 = await archiveStat(page, brokenFile);
+    expect(st2.state, '损坏文件不得被判成 ok').toBe('unreadable');
+    expect(st2.error, '损坏必须给"可能已损坏"的中文原因').toBe('归档文件不可读（可能已损坏）');
+
+    // --- 页面：给明确提示（错误横幅 + 空态文案），不是空白也不是"假装 ok" ---
+    await page.goto('/_admin/archive');
+    await page.locator('#archive-files .arc-file', { hasText: emptyFile })
+        .locator('.arc-file-name').click();
+    await expect(page.locator('#arc-error')).toContainText('抓包文件未收尾（0 字节，暂不可读）');
+    await expect(page.locator('#arc-empty')).toContainText('暂不可读');
+    // 坏文件不得被当成正常文件列出记录
+    await expect(page.locator('#archive-entries .jv-line:visible')).toHaveCount(0);
+
+    // 损坏文件同样给提示（不是只对 0 字节那支有反馈）
+    await page.locator('#archive-files .arc-file', { hasText: brokenFile })
+        .locator('.arc-file-name').click();
+    await expect(page.locator('#arc-error')).toContainText('归档文件不可读（可能已损坏）');
+    await expect(page.locator('#arc-empty')).toContainText('暂不可读');
+});
+
+// A5-④ total（筛选后命中数）与 totalAll（索引总数）不得混
+// 挡住的是哪类回归：
+//   ① total 被写成 totalAll（筛选后仍报全量数）→ 用户以为筛出 10 条其实有 1000 条；
+//   ② total 被写成当页条数 → 分页时"筛选后 N 条"随翻页变，用户无法判断还有多少；
+//   ③ 两个字段直接互换 → 前端拿 total 当当页条数、拿 totalAll 当命中数，全错。
+// 造数：自造一个归档文件，三条记录状态码各异（200/500/404）。
+test('归档 total 与 totalAll 两个口径:筛选命中 1 条时 total=1,totalAll 仍是全部条数', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const file = writeArchiveFile([
+        fabRecord({ id: 9101, path: '/mock/v1/c-200', status: 200 }),
+        fabRecord({ id: 9102, path: '/mock/v1/c-500', status: 500 }),
+        fabRecord({ id: 9103, path: '/mock/v1/c-404', status: 404 }),
+    ]);
+
+    const q = async (qs) => {
+        const res = await page.request.get(
+            `/_admin/api/capture/archive?file=${encodeURIComponent(file)}${qs}`);
+        expect(res.status()).toBe(200);
+        return await res.json();
+    };
+
+    // 不筛选：total=totalAll=3
+    const all = await q('&offset=0&limit=10');
+    expect(all.total).toBe(3);
+    expect(all.totalAll).toBe(3);
+
+    // 按状态码筛到 1 条：total=1（筛选后命中数），totalAll 仍是 3（索引总数）
+    const one = await q('&status=500&offset=0&limit=10');
+    expect(one.total, 'total 必须是筛选后的命中数').toBe(1);
+    expect(one.totalAll, 'totalAll 是不受筛选影响的索引总数').toBe(3);
+    expect(one.entries.length).toBe(1);
+    expect(one.entries[0].status).toBe(500);
+    expect(one.entries[0].path).toBe('/mock/v1/c-500');
+
+    // 多状态码筛选：命中 2 条
+    const two = await q('&status=404,500&offset=0&limit=10');
+    expect(two.total).toBe(2);
+    expect(two.totalAll).toBe(3);
+
+    // --- 页面：状态码筛到 1 条 → 提示行两个口径分开报 ---
+    await page.goto('/_admin/archive');
+    await page.locator('#archive-files .arc-file', { hasText: file })
+        .locator('.arc-file-name').click();
+    await expect(page.locator('#archive-entries .jv-line:visible')).toHaveCount(3);
+    await page.locator('#arc-code').fill('500');
+    await expect(page.locator('#arc-note')).toContainText('筛选后 1 条');
+    await expect(page.locator('#arc-note')).toContainText('索引 3 条');
+    const rows = page.locator('#archive-entries .jv-line:visible');
+    await expect(rows).toHaveCount(1);
+    await expect(rows.first()).toContainText('/mock/v1/c-500');
+});
+
+// A5-⑤ 门禁：未登录 → 401（页面给登录卡，不崩溃）
+// 挡住的是哪类回归：
+//   ① 归档接口漏掉登录校验 → 未登录的人拿到抓包内容（抓包里含 Authorization 等凭据）；
+//   ② 401 时页面崩掉/白屏 → 用户看到浏览器报错页而不是登录卡。
+// 造数：node 侧 request context 不带任何 Cookie → 即"未登录"。
+test('归档门禁:未登录访问归档 API 返 401,页面给登录卡而不是崩溃', async ({ page }) => {
+    // 归档元数据接口：未登录 → 401
+    const res = await api.get(`${PROXY}/_admin/api/capture/archive?file=capture-20260101-001.zst&offset=0&limit=1`);
+    expect(res.status(), '未登录访问归档接口必须 401').toBe(401);
+    expect((await res.json()).error).toBe('Unauthorized');
+
+    // 页面本体照常返回（200，401 由页面 JS 处理）→ 收登录卡、藏归档区块
+    await page.goto('/_admin/archive');
+    await expect(page.locator('#auth-card'), '未登录应给登录卡').toBeVisible();
+    await expect(page.locator('#archive-block'), '未登录不得露出归档区块').toBeHidden();
+});
+
+// A5-⑥ 门禁：已登录未提权访问 sudo 级接口 → 403
+// 挡住的是哪类回归：
+//   ① sudo 门禁被摘掉 → 只要登录就能拿到完整报文（含请求体里的凭据）；
+//   ② 门禁位置放错（把登录级接口也拦成 403，或把 sudo 级接口放成登录级）→ 一头误伤、
+//      一头漏放；本用例两头都钉：未提权时 record/search 是 403，元数据接口是 200。
+// 造数：自造一个归档文件（有记录才能查详情）。
+test('归档门禁:已登录未提权访问 sudo 接口(记录详情/正文搜索)返 403', async ({ page }) => {
+    const file = writeArchiveFile([
+        fabRecord({ id: 9201, path: '/mock/v1/deny', model: 'claude-deny' }),
+    ]);
+
+    // 只登录，不提权（sudo 门禁未过的状态）
+    await page.goto('/_admin');
+    await page.locator('#password-input').fill(creds.adminPassword);
+    await page.locator('#login-btn').click();
+    await expect(page.locator('#sudo-badge')).toContainText('未提权');
+
+    // 记录详情（sudo 级）→ 403
+    const rec = await page.request.get(
+        `/_admin/api/capture/archive/record?file=${encodeURIComponent(file)}&line=1`);
+    expect(rec.status(), '未提权访问记录详情必须 403').toBe(403);
+    expect((await rec.json()).error, '403 必须给中文原因').toBe('需要 sudo 提权，请先完成提权');
+
+    // 正文搜索（sudo 级）→ 403
+    const srch = await page.request.get(
+        `/_admin/api/capture/archive/search?file=${encodeURIComponent(file)}&q=ok`);
+    expect(srch.status(), '未提权访问正文搜索必须 403').toBe(403);
+    expect((await srch.json()).error, '403 必须给中文原因').toBe('需要 sudo 提权，请先完成提权');
+
+    // 元数据接口只需登录 → 200（证明 403 来自 sudo 门禁，不是接口坏了）
+    const meta = await page.request.get(
+        `/_admin/api/capture/archive?file=${encodeURIComponent(file)}&offset=0&limit=1`);
+    expect(meta.status(), '元数据接口只需登录，不该被 sudo 门禁拦下').toBe(200);
+});
+
+// A5-⑦ 超过 200 行时的分页
+// 挡住的是哪类回归：
+//   ① offset/limit 被忽略或被夹在 200 → 翻页拿不到第 201 条之后的数据；
+//   ② 分页序号按"未筛选序号"算 → 筛选后翻页会漏记录/重记录；
+//   ③ 翻页内容重复（同一页被取两次）→ 用户看到重复条目，以为抓包重复了；
+//   ④ limit 上限被放大 → 一次拉爆内存（服务端定的是 1000）。
+// 造数：自造一个归档文件，1100 条记录（>200，页步长 200 → 6 页）。
+test('归档分页:超过 200 行时 offset/limit 仍正确,翻页内容不重复,limit 上限 1000', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const N = 1100;
+    const recs = [];
+    for (let i = 0; i < N; i++) {
+        recs.push(fabRecord({ id: 10000 + i, path: `/mock/v1/page-${i}` }));
+    }
+    const file = writeArchiveFile(recs);
+
+    const q = async (qs) => {
+        const res = await page.request.get(
+            `/_admin/api/capture/archive?file=${encodeURIComponent(file)}${qs}`);
+        expect(res.status()).toBe(200);
+        return await res.json();
+    };
+
+    // 第一页：limit=200 → 当页 200 条，total 是全部条数（不是当页条数）
+    const p1 = await q('&offset=0&limit=200');
+    expect(p1.entries.length, 'entries 是当页条目').toBe(200);
+    expect(p1.total, 'total 是命中总数').toBe(N);
+    expect(p1.totalAll).toBe(N);
+    expect(p1.offset).toBe(0);
+
+    // 第二页：offset=200 → 又 200 条，与第一页**不重复**（id 与 path 都不重复）
+    const p2 = await q('&offset=200&limit=200');
+    expect(p2.entries.length).toBe(200);
+    expect(p2.total).toBe(N);
+    expect(p2.offset).toBe(200);
+    const ids1 = p1.entries.map(e => e.id);
+    const ids2 = p2.entries.map(e => e.id);
+    expect(new Set(ids1).size, '页内 id 不得重复').toBe(200);
+    expect(new Set(ids2).size, '页内 id 不得重复').toBe(200);
+    expect(ids2.filter(id => ids1.includes(id)), '两页内容不得重叠').toEqual([]);
+
+    // 末页：offset=1000 → 剩 100 条；越界页 → 0 条但 total 仍是全部条数
+    const last = await q('&offset=1000&limit=200');
+    expect(last.entries.length).toBe(100);
+    expect(last.total).toBe(N);
+    const over = await q(`&offset=${N}&limit=200`);
+    expect(over.entries.length).toBe(0);
+    expect(over.total).toBe(N);
+
+    // limit 上限 1000：请求 5000 被钳到 1000（不是按请求值全量返回）
+    const capped = await q('&offset=0&limit=5000');
+    expect(capped.entries.length, 'limit 须钳在 1000').toBe(1000);
+
+    // --- 页面：提示行报全量条数（虚拟滚动按需翻页，不改 total 口径） ---
+    await page.goto('/_admin/archive');
+    await page.locator('#archive-files .arc-file', { hasText: file })
+        .locator('.arc-file-name').click();
+    await expect(page.locator('#arc-note')).toContainText(`筛选后 ${N} 条`);
+    await expect(page.locator('#arc-note')).toContainText(`索引 ${N} 条`);
+    // 首页行渲染的是第 0 条（虚拟滚动按需取页，不串号）
+    await expect(page.locator('#archive-entries .jv-line:visible').first())
+        .toContainText('/mock/v1/page-0');
+});
