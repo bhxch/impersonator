@@ -20,6 +20,33 @@ async function discardChanges(page) {
     await expect(page.locator('#confirm-modal')).not.toBeVisible();
 }
 
+// 拖拽落点必须相对「目标卡自身几何」算,且目标卡中线要在视口内可命中:
+// 端点数变多(列表变高)会把 v1 顶出视口,此时按视口绝对坐标算的落点会落到别的卡上,
+// 断言失败却看不出是「落点算错」还是「实现有 bug」。这里先把视口撑到整张列表可见,
+// 再按目标卡自身几何取「中线以上」的点,并对前提做显式断言(不满足即失败,不静默钳位)。
+async function fitListInViewport(page) {
+    const need = await page.evaluate(() => {
+        const list = document.getElementById('endpoints-list');
+        const r = list.getBoundingClientRect();
+        return Math.ceil(r.bottom + window.scrollY + 80);
+    });
+    const size = page.viewportSize();
+    if (need > size.height) await page.setViewportSize({ width: size.width, height: need });
+    await page.evaluate(() => window.scrollTo(0, 0));
+}
+
+// 目标卡「中线以上」的一点(插入语义:第一个中线在指针之下的元素 = 目标卡 → 拖动项插到其前)。
+// 前提(视口内、严格高于中线)写进断言,失败时直接暴露原因,不静默钳到视口边缘。
+async function dropPointAboveTarget(page, handle, target) {
+    const hb = await handle.boundingBox();
+    const tb = await target.boundingBox();
+    const vy = tb.y + tb.height * 0.3; // 目标卡 30% 高度处:严格高于其自身中线
+    expect(hb.y, '拖拽手柄应落在视口内').toBeGreaterThan(0);
+    expect(vy, '落点应落在视口内').toBeGreaterThan(0);
+    expect(vy, '落点应严格高于目标卡中线(否则插入到目标卡之后)').toBeLessThan(tb.y + tb.height / 2);
+    return { hb, tb, vy };
+}
+
 test('端点卡片折叠:开合 + localStorage 跨刷新记忆(只读模式同样可用)', async ({ page }) => {
     await page.goto('/_admin');
     await page.locator('#password-input').fill(creds.adminPassword);
@@ -75,10 +102,8 @@ test('端点拖拽(触屏长按):250ms 长按激活后拖动生效', async ({ pa
     expect(await relOrder()).toBe(true);
 
     const handle = peak.locator('.drag-handle');
-    await handle.scrollIntoViewIfNeeded();
-    const hb = await handle.boundingBox();
-    const tb = await v1.boundingBox();
-    const vy = Math.max(tb.y + tb.height * 0.3, 20);
+    await fitListInViewport(page); // 整张列表入视口:落点与手柄同屏,坐标才有意义
+    const { hb, tb, vy } = await dropPointAboveTarget(page, handle, v1);
     const px = hb.x + hb.width / 2, py = hb.y + hb.height / 2;
     const session = await context.newCDPSession(page);
     await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: px, y: py }] });
@@ -107,14 +132,12 @@ test('端点拖拽(mouse):交换卡片顺序 + 脏徽标,放弃更改恢复', as
     expect(await relOrder()).toBe(true);
 
     const handle = peak.locator('.drag-handle');
-    // 滚动手柄自身入视口(mouse 合成事件不命中视口外坐标);目标点取 v1 中线「以上」
-    // (插入语义:第一个中线在指针之下的元素 = v1 → peak 插到其前)且 clamp 在视口内
-    await handle.scrollIntoViewIfNeeded();
-    const hb = await handle.boundingBox();
+    // 整张列表入视口(mouse 合成事件不命中视口外坐标);落点取 v1 中线「以上」
+    // (插入语义:第一个中线在指针之下的元素 = v1 → peak 插到其前)
+    await fitListInViewport(page);
+    const { hb, tb, vy } = await dropPointAboveTarget(page, handle, v1);
     await page.mouse.move(hb.x + hb.width / 2, hb.y + hb.height / 2);
     await page.mouse.down();
-    const tb = await v1.boundingBox();
-    const vy = Math.max(tb.y + tb.height * 0.3, 20);
     await page.mouse.move(tb.x + tb.width / 2, vy, { steps: 8 });
     await page.mouse.up();
 
