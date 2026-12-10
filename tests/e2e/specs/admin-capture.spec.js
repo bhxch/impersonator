@@ -520,3 +520,61 @@ test('大 body 独立页:从抓包页进入时「← 返回」回抓包页', asy
     await page.locator('#capture-stop').click();
     await expect(page.locator('#capture-status')).toContainText('已停止', { timeout: 10_000 });
 });
+
+// ① 档的行数判定不得物化 pretty 串（spec §7.5「行数护栏是硬门槛」）：
+// 紧凑 JSON 的 pretty 会膨胀 2-4 倍，原实现先造出整份 pretty 再数行——行数超限时
+// 整份白付（还占内存）。改判后：行数超限 → 不造 pretty 串，直接落 ② 档。
+// 探针：拦下页面内 JSON.stringify(_, null, 2)（带缩进的那条 = pretty 路径），按入参
+// 的 items 元素数区分是哪一侧 body —— 同一张卡片还有响应体等其它段，它们各自判档。
+test('① 档行数超限时不物化 pretty 串(不白付一次全量 pretty)', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    await page.locator('#btn-capture').click();
+    await page.locator('#capture-minutes').fill('2');
+    await page.locator('#capture-start').click();
+    await expect(page.locator('#capture-status')).toContainText('运行中', { timeout: 10_000 });
+    await page.keyboard.press('Escape');
+    await page.goto('/_admin/capture');
+    await expect(page.locator('#cap-status')).toContainText('运行中', { timeout: 10_000 });
+
+    // 紧凑数组：原始 ~14KB(≤64KB)，但 pretty 后 3000+ 行(>2000)→ 必须落 ② 档
+    const raw = '{"model":"claude-nopretty","items":['
+        + Array.from({ length: 3000 }, (_, i) => i).join(',') + ']}';
+    expect(raw.length, '原始 body 应 ≤64KB').toBeLessThan(64 * 1024);
+    await api.post(`${PROXY}/mock/v1/chat`, {
+        headers: { authorization: 'Bearer inbound-e2e-token', 'content-type': 'application/json' },
+        data: raw,
+    });
+    const card = page.locator('#cap-list .cap-item').filter({ hasText: 'claude-nopretty' }).first();
+    await expect(card).toBeVisible({ timeout: 15_000 });
+
+    // 探针：数带缩进的 JSON.stringify 调用次数
+    await page.evaluate(() => {
+        window.__prettyCalls = [];
+        const orig = JSON.stringify;
+        JSON.stringify = function (value, replacer, space) {
+            if (space === 2) {
+                window.__prettyCalls.push({
+                    items: (value && Array.isArray(value.items)) ? value.items.length : -1,
+                    stack: new Error('pretty').stack,
+                });
+            }
+            return orig.apply(JSON, arguments);
+        };
+    });
+    await card.locator('.cap-expand').click();
+    const reqSec = card.locator('.cap-sec').filter({ hasText: '请求体 requestBody' });
+    await expect(reqSec.locator('.cap-pre')).toBeVisible({ timeout: 10_000 });
+    // 落 ② 档（预览 = 原文逐字节）
+    expect(await reqSec.locator('.cap-pre').textContent()).toBe(raw);
+    const calls = await page.evaluate(() => window.__prettyCalls);
+    // 同一张卡片还有响应体等其它 body 段（它们各自独立判档，可能合法地落 ① 档）。
+    // 本用例只关心**请求体段**：它的 pretty 行数超限 → 不得为它物化 pretty 串。
+    const targetCalls = calls.filter(c => c.items === 3000);
+    expect(targetCalls.length, '行数超限时不得为该 body 物化 pretty 串（造出来再丢弃是白付）').toBe(0);
+
+    // 收尾:停表恢复关闭态(不向后续 spec 泄漏运行态)
+    await page.goto('/_admin');
+    await page.locator('#btn-capture').click();
+    await page.locator('#capture-stop').click();
+    await expect(page.locator('#capture-status')).toContainText('已停止', { timeout: 10_000 });
+});

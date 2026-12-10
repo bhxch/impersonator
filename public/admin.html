@@ -4124,6 +4124,50 @@ try {
         return out;
     }
 
+    // JSON.stringify(_, null, 2) 的**行数**（不物化 pretty 串）：
+    // 排版规则：容器开括号独占一行、每个成员/元素独占一行、闭括号独占一行；
+    // 字符串里的换行是转义字面量，不产生新行。
+    // 用来在 ① 档判定"渲染后行数 ≤ CAP_INLINE_LINES"——先数行再决定要不要造 pretty 串，
+    // 避免"造出整份 pretty（紧凑 JSON 膨胀 2-4 倍）再整份丢弃"。
+    function prettyLineCount(v) {
+        if (v === null || typeof v !== 'object') return 1;   // 标量：1 行
+        if (Array.isArray(v)) {
+            if (v.length === 0) return 1;                   // []：1 行
+            var an = 2;                                     // [ 与 ] 各 1 行
+            for (var i = 0; i < v.length; i++) an += prettyLineCount(v[i]);
+            return an;
+        }
+        var keys = Object.keys(v);
+        if (keys.length === 0) return 1;                    // {}：1 行
+        var on = 2;                                         // { 与 } 各 1 行
+        for (var j = 0; j < keys.length; j++) on += prettyLineCount(v[keys[j]]);
+        return on;
+    }
+
+    // ① 档的准入判定：解析正文 → 按排版规则数行 → 行数在限内才返回 pretty 串。
+    // 返回三态（**"不是 JSON"与"行数超限"必须分开**：前者走原文路径，
+    // 后者直接落 ② 档——若混为一谈，超限时又会去 bodyDisplayText 里做一次
+    // 全量 parse+pretty，恰好是本函数要省掉的那份白付）：
+    //   {kind:'pretty', text} → 落 ① 档，渲染这份 pretty
+    //   {kind:'raw'}           → 不是 JSON，按原文处理
+    //   {kind:'tooMany'}       → 行数超限，落 ② 档（不物化 pretty 串）
+    function inlinePrettyText(text, maxLines) {
+        var out = String(text);
+        if (out.length > CAP_JSON_PRETTY_MAX) return { kind: 'tooMany' };
+        var v;
+        try {
+            v = JSON.parse(out);
+        } catch (e) {
+            return { kind: 'raw' };                         // 非 JSON：走原文路径
+        }
+        if (prettyLineCount(v) > maxLines) return { kind: 'tooMany' };
+        var pretty = JSON.stringify(v, null, 2);
+        // 二次上限检查（按渲染后体积）：2 空格缩进对紧凑 JSON 膨胀 2-4 倍+，
+        // pretty 结果超渲染硬上限即回退原文，不让膨胀文本绕过">2MB 不进 DOM"
+        if (pretty.length > CAP_FULL_HARD) return { kind: 'tooMany' };
+        return { kind: 'pretty', text: pretty };
+    }
+
     function buildBodyPre(text, allowPretty) {
         return el('pre', 'cap-pre', bodyDisplayText(text, allowPretty));
     }
@@ -4319,8 +4363,20 @@ try {
             // 逐行建 span 到万级节点、展开秒级；字节门槛单独不够。
             // 安全边界不再依赖“≤64KB pretty 天然不膨胀”的旧假设，而是 bodyDisplayText 内的
             // 二次上限复检（pretty 结果超 CAP_FULL_HARD 即回退原文）。
-            var inlineText = bodyDisplayText(full, true);
-            if (countLines(inlineText) <= CAP_INLINE_LINES) {
+            // 行数判定先数行再决定要不要造 pretty 串：行数超限时不再白付一次全量
+            // parse+pretty（紧凑 JSON 的 pretty 串会膨胀 2-4 倍，整份造出来再丢弃是纯浪费）。
+            var inlineText = null;
+            var plan = inlinePrettyText(full, CAP_INLINE_LINES);
+            if (plan.kind === 'pretty') {
+                inlineText = plan.text;
+            } else if (plan.kind === 'raw') {
+                // 非 JSON 正文：bodyDisplayText 内部 parse 失败回退原文，行数按原文算
+                // （≤64KB 的纯文本 body 是常见形态，不能因"不是 JSON"就误落 ② 档）
+                inlineText = bodyDisplayText(full, true);
+                if (countLines(inlineText) > CAP_INLINE_LINES) inlineText = null;
+            }
+            // plan.kind === 'tooMany' → 行数超限：既不造 pretty 串也不走原文路径，直接落 ② 档
+            if (inlineText !== null) {
                 // 直渲带语法着色（键/串/数/字面量/标点分色）
                 previewBox.appendChild(buildHighlightedPre(inlineText));
                 return;
