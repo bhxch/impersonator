@@ -840,3 +840,82 @@ test('归档筛选 + 分页:total 是筛选后总数,entries 是当页条目', a
     expect(page2.total).toBe(1);
     expect(page2.entries.length).toBe(0, '超出命中数的页应为空');
 });
+
+// ---------------------------------------------------------------------------
+// 遗留项 A5-②：SSE「认不出协议族」的降级路径。
+// 族识别只看**事件结构**（src/viewer/sse-assemble.js 的 detectFamily：认 Anthropic 靠事件名、
+// 认 Chat 靠 choices、认 Responses 靠 response.* 前缀）——三者都不沾 → assembleSse 返回
+// { ok:false, reason:'unknown-family' } → 结构化档降级为**事件列表**
+// （不是空白页，也不是族解析器崩了）。
+// 挡住的是哪类回归：
+//   ① 降级分支被改坏 → 结构化档空白，用户只看到「什么都没有」（最常见的坏法）；
+//   ② 组装/族识别内部抛错且未被接住 → 异常冒泡，整块渲染中断；
+//   ③ 降级时硬套某一族 → 给出与真实协议不符的结构化视图（比空白更危险：看错协议）。
+// 造数：mock 的 /mock/v1/sse —— 通用 SSE（data: {chunk,n} ×3 + data: [DONE]），
+//   不含任何族特征（无 Anthropic 事件名、无 choices、无 response.* ）→ 必然认不出族。
+
+test('SSE 认不出协议族：结构化档降级为事件列表（不空白、不吞异常）', async ({ page }) => {
+    // 未捕获异常收集：降级路径不得把异常抛到页面外（抛了就等于整块渲染中断）
+    const pageErrors = [];
+    page.on('pageerror', e => pageErrors.push(String(e && e.message ? e.message : e)));
+    await loginAndSudo(page, creds);
+    const flushed = await seedOneRecord(page, '/mock/v1/sse',
+        { model: 'claude-sse-unknown', messages: [] });
+    const sec = await openArchiveSec(page, flushed.name, '响应体 responseBody');
+
+    // 认不出族 → 默认落在 JSON 档（同一条降级逻辑的另一路，不得静默空白）
+    await expect(sec.locator('.body-tab-panel[data-tab="json"]'))
+        .toContainText('事件流组装失败，JSON 档不可用：认不出协议族');
+
+    // 结构化档：降级为事件列表 + 明确原因
+    await sec.locator('.body-tab', { hasText: '结构化' }).click();
+    const struct = sec.locator('.body-tab-panel[data-tab="structured"]');
+    await expect(struct.locator('.fam-notice')).toContainText('事件流无法组装为结构化视图：认不出协议族');
+    // 事件列表在位且**有可见内容**（不是空盒）：4 个事件（3 条 data + 1 条 [DONE]）
+    await expect(struct.locator('.fam-events')).toBeVisible();
+    await expect(struct.locator('.fam-events .fam-seg-label')).toContainText('事件序列（4 个）');
+    await expect(struct.locator('.fam-event')).toHaveCount(4);
+    await expect(struct.locator('.fam-event-name').first()).toHaveText(/\S/);
+    await expect(struct.locator('.fam-event-name').last()).toHaveText(/\S/);
+    // 认不出族不得硬套某一族：不该出现族时间线
+    await expect(struct.locator('.fam-timeline')).toHaveCount(0);
+    // 降级路径不得抛未捕获异常
+    expect(pageErrors, 'SSE 降级路径不得冒泡未捕获异常').toEqual([]);
+});
+
+// 事件名的可见性：通用 SSE 没有 event 名，事件列表只能给回退名。
+// 这里用 route 拦截正文接口，塞一条**有事件名但仍无族特征**的流
+// （event: mystery_* ；data 里既无 Anthropic 事件名、也无 choices、也无 response.* 前缀）
+// → 认不出族，但事件名必须逐条可见（事件列表不是「无名事件堆」）。
+test('SSE 认不出协议族：事件列表逐条给出事件名（route 拦截正文接口造命名事件流）', async ({ page }) => {
+    const pageErrors = [];
+    page.on('pageerror', e => pageErrors.push(String(e && e.message ? e.message : e)));
+    await loginAndSudo(page, creds);
+    const sseBody = [
+        'event: mystery_alpha',
+        'data: {"step": 1}',
+        '',
+        'event: mystery_beta',
+        'data: {"step": 2}',
+        '',
+    ].join('\n');
+    await page.route('**/_admin/api/capture/body*', route => route.fulfill({
+        status: 200,
+        contentType: 'text/event-stream; charset=utf-8',
+        headers: { 'X-Capture-Bytes': String(Buffer.byteLength(sseBody, 'utf8')) },
+        body: sseBody,
+    }));
+
+    await page.goto('/_admin/capture/body?id=1&file=capture-20260101-001.zst&side=response');
+    await expect(page.locator('.body-tab')).toHaveCount(3);
+    await page.locator('.body-tab', { hasText: '结构化' }).click();
+
+    const struct = page.locator('.body-tab-panel[data-tab="structured"]');
+    await expect(struct.locator('.fam-notice')).toContainText('认不出协议族');
+    await expect(struct.locator('.fam-events')).toBeVisible();
+    await expect(struct.locator('.fam-event')).toHaveCount(2);
+    await expect(struct.locator('.fam-event-name').nth(0)).toHaveText('mystery_alpha');
+    await expect(struct.locator('.fam-event-name').nth(1)).toHaveText('mystery_beta');
+    await expect(struct.locator('.fam-timeline')).toHaveCount(0);
+    expect(pageErrors, 'SSE 降级路径不得冒泡未捕获异常').toEqual([]);
+});
