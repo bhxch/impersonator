@@ -5411,12 +5411,15 @@ try {
         var bodyBytes = Number(resp.headers.get('X-Capture-Bytes') || resp.headers.get('content-length') || 0);
         if (bodyBytes > BODY_CONFIRM_BYTES) {
             var ask = '该报文体积较大（约 ' + fmtBytes(bodyBytes) + '），取回全文可能占用较多内存。是否继续？';
-            if (!window.confirm(ask)) {
+            // 用台内通用的 confirmDialog 模态，不用原生 window.confirm：
+            // 原生确认框阻塞 JS 线程（页面交互全冻），且与全台确认层风格不一致
+            if (!await confirmDialog({ title: '正文体积较大', body: ask, tone: 'warning' })) {
                 try { if (resp.body && resp.body.cancel) resp.body.cancel(); } catch (e) { /* 取消下载失败无所谓：正文本就不读 */ }
                 bodySetEmpty('已取消加载（正文约 ' + fmtBytes(bodyBytes) + '，超过 '
                     + fmtBytes(BODY_CONFIRM_BYTES) + ' 需二次确认）');
                 return;
             }
+            if (gen !== bodyEpoch) return; // 等确认期间换了记录/页面 → 丢弃本次响应
         }
         var text = await resp.text();
         if (gen !== bodyEpoch) return;

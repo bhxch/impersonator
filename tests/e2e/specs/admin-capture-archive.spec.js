@@ -661,19 +661,19 @@ test('大 body 独立页:超 64MB 二次确认(取消不加载正文 / 确认照
     });
 
     // ① 取消 → 二次确认出现，正文不加载（明确文案，不静默空白）
-    let ask = '';
-    page.on('dialog', async (d) => { ask = d.message(); await d.dismiss(); });
+    // 确认层用台内通用 confirmDialog 模态（不用原生 window.confirm：阻塞 JS 线程）
     await page.goto(`/_admin/capture/body?id=${rec.id}&file=${encodeURIComponent(flushed.name)}&side=response`);
-    await expect.poll(() => ask, { timeout: 15_000 }).toContain('体积较大');
+    await expect(page.locator('#confirm-modal')).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator('#confirm-body')).toContainText('体积较大');
+    await page.locator('#confirm-cancel').click();
     await expect(page.locator('#body-empty')).toContainText('已取消加载');
     await expect(page.locator('.body-tab')).toHaveCount(0);
 
     // ② 确认 → 正文照常加载
-    page.removeAllListeners('dialog');
-    let ask2 = '';
-    page.on('dialog', async (d) => { ask2 = d.message(); await d.accept(); });
     await page.goto(`/_admin/capture/body?id=${rec.id}&file=${encodeURIComponent(flushed.name)}&side=response`);
-    await expect.poll(() => ask2, { timeout: 15_000 }).toContain('体积较大');
+    await expect(page.locator('#confirm-modal')).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator('#confirm-body')).toContainText('体积较大');
+    await page.locator('#confirm-ok').click();
     await expect(page.locator('.body-tab')).toHaveCount(3);
     await expect(page.locator('#body-empty')).toBeHidden();
 });
