@@ -153,11 +153,11 @@ function bodyCutFromPositions(text, positions) {
  * 一次扫出**全部四侧** body 键的位置（Map<key, positions[]>）。
  *
  * 搜索路径此前要把同一份 body 键位置扫两遍：inspectRow 的快路径经 fastParse →
- * findBodyCut 扫一遍找切点，之后 findBodyLiteral 又按侧各扫一遍（4 侧 → 4 遍）。
+ * findBodyCut 扫一遍找切点，之后每侧又各扫一遍（4 侧 → 4 遍）。
  * 实测 20000 行：body 键定位 60ms > 快路径前缀 parse 52ms——纯重复劳动。
  * 这里一次扫完给两处复用。
  *
- * positions 元素 { keyStart, valueStart }：与 findBodyKeyPositions 同口径
+ * positions 元素 { keyStart, valueStart }
  * （键前跳过空白后须紧邻 '{' 或 ','，避免命中 body 字符串内部的同名键）。
  */
 function findAllBodyKeyPositions(text) {
@@ -913,51 +913,18 @@ function buildCoarsePattern(term) {
     return out;
 }
 
-/**
- * 在一行原始 JSON 文本里找出某个 body 字段的**键位出现处**。
- *
- * 返回 [{ keyStart, valueStart }]（text 下标）：keyStart 指向键的首引号，
- * valueStart 指向值的起始位置（通常是值的首引号）。
- *
- * 只认**键位置**：字面量前必须是 { 或 ,。body 内容里的形似片段（`\"requestBody\":`）
- * 前面是反斜杠，不会被误当成键。
- */
-function findBodyKeyPositions(text, key) {
-    const needle = `"${key}":`;
-    const out = [];
-    let from = 0;
-    for (;;) {
-        const at = text.indexOf(needle, from);
-        if (at < 0) break;
-        from = at + needle.length;
-        let p = at - 1;
-        while (p >= 0 && (text[p] === ' ' || text[p] === '\t')) p -= 1;
-        if (p < 0 || (text[p] !== '{' && text[p] !== ',')) continue;
-        out.push({ keyStart: at, valueStart: at + needle.length });
-    }
-    return out;
-}
 
-/**
- * 定位某个 body 字段的字符串字面量区间（宽松定位：只管范围，不管内容合法性）。
- *
- * 返回 { start, end, closed }（text 下标）：
- *   start/end —— 含首尾引号的字面量区间；正文为 text.slice(start + 1, end - 1)；
- *   closed    —— 字面量是否闭合（false = 行被截断在字面量里）。
- * 字段缺失 / 值不是字符串 → null。
- *
- * 取**最后一个**键位出现处：当前记录 schema 是扁平的（无嵌套同名键），首个与末个等价；
- * 但将来元数据里若出现嵌套的 requestBody 键，**顶层字段总在其后** → 取末个才是顶层那个。
- */
-function findBodyLiteral(text, key, literalRe) {
-    const positions = findBodyKeyPositions(text, key);
-    if (positions.length === 0) return null;
-    return bodyLiteralAt(text, positions[positions.length - 1], literalRe);
-}
-
-// 从**已定位**的 body 键位置求字面量区间（findBodyLiteral 的复用版：
-// 键位置已由 findAllBodyKeyPositions 扫出，不必再扫一遍全文）。
-// 取最后一个键位：当前记录 schema 是扁平的（无嵌套同名键），首个与末个等价；
+// 从**已定位**的 body 键位置求字面量区间（宽松定位：只管范围，不管内容合法性）。
+//
+// 返回 { start, end, closed }（text 下标）：
+//   start/end —— 含首尾引号的字面量区间；正文为 text.slice(start + 1, end - 1)；
+//   closed    —— 字面量是否闭合（false = 行被截断在字面量里）。
+// 值不是字符串 → null。
+//
+// 键位置由 findAllBodyKeyPositions 一次扫出（只认**键位置**：字面量前必须是 { 或 ,，
+// body 内容里的形似片段前面是反斜杠，不会被误当成键）。
+//
+// 取**最后一个**键位：当前记录 schema 是扁平的（无嵌套同名键），首个与末个等价；
 // 但将来元数据里若出现嵌套的 requestBody 键，顶层字段总在其后 → 取末个才是顶层那个。
 function bodyLiteralAt(text, last, literalRe) {
     if (text[last.valueStart] !== '"') return null;      // 值不是字符串（正常不会发生）
@@ -968,7 +935,7 @@ function bodyLiteralAt(text, last, literalRe) {
 }
 
 // 从**已扫出**的 body 键位置表里取某侧的字面量区间（键位缺失 → null）。
-// 与 findBodyLiteral 同口径（取末个键位），但不再扫全文。
+// 取末个键位（与旧的逐侧扫描同口径），但不再扫全文。
 function bodyLiteralFromPositions(text, positions, key, literalRe) {
     if (!positions) return null;
     const poss = positions.get(key);
