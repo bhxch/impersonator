@@ -125,51 +125,83 @@
 
     /**
      * 读一个值 token 并产出对应事件；容器则把新帧压栈。
+     *
      * mode 决定字符串的归类：
      *   'top'     —— 顶层：字符串恒为 string
      *   'key'     —— 对象键位：其后是 ':'（或文本到此为止）才是 key，否则为 string
      *   'objValue'—— 对象值位：其后是 ':' 时仍按简报字面规则判为 key（畸形输入的已知取舍）
      *   'elem'    —— 数组元素位：字符串恒为 string
-     * 返回 { end, kind, type, closed }；kind ∈ 'object'|'array'|'scalar'。
-     * 无法识别的 token 返回 null（调用方据此判非法）。
+     *
+     * 结果写进 res（调用方复用的容器）：
+     *   res.event  —— 本次要发出的事件（至多一个；readValue 从不产出零个或多个）
+     *   res.kind   —— 'object' | 'array' | 'scalar'
+     *   res.closed —— 字符串是否闭合（非字符串 token 恒为 true）
+     * 返回 false 表示 token 无法识别（调用方据此判非法）。
+     *
+     * 性能注记：本函数是普通函数而非生成器 —— 扫描器对每个 token 都要读一次值，
+     * 生成器委派（yield*）每次都要建/恢复一个生成器帧，在几十万 token 的量级上
+     * 累积成三成左右的回退。事件对象仍逐个新建（消费方会长期持有它们），但描述
+     * 结果的容器由调用方复用，避免每 token 一次额外分配。
      */
-    function* readValue(src, i, len, stack, mode) {
+    function readValue(src, i, len, stack, mode, res) {
         const c = src.charCodeAt(i);
         if (c === CH_LBRACE) {
-            yield { type: 'beginObject', start: i, end: i + 1 };
             stack.push({ type: 'object', state: F_KEY, seenComma: false });
-            return { end: i + 1, kind: 'object', type: 'beginObject', closed: true };
+            res.event = { type: 'beginObject', start: i, end: i + 1 };
+            res.kind = 'object';
+            res.closed = true;
+            return true;
         }
         if (c === CH_LBRACKET) {
-            yield { type: 'beginArray', start: i, end: i + 1 };
             stack.push({ type: 'array', state: F_VALUE, seenComma: false });
-            return { end: i + 1, kind: 'array', type: 'beginArray', closed: true };
+            res.event = { type: 'beginArray', start: i, end: i + 1 };
+            res.kind = 'array';
+            res.closed = true;
+            return true;
         }
         if (c === CH_QUOTE) {
             const s = scanString(src, i);
             // 未闭合的字符串恒为 string：它还没成形，不能凭"处在键位"就断言是键
             let type = 'string';
-            if (s.closed) {
+            // 只有"键位/对象值位"要靠后随字符判 key；顶层与数组元素位恒为 string，
+            // 那两种模式下不必再向后找非空白字符
+            if (s.closed && (mode === 'key' || mode === 'objValue')) {
                 const after = nextNonWhitespace(src, s.end);
-                if (mode === 'key' && (after === CH_COLON || after === -1)) type = 'key';
-                else if (mode === 'objValue' && after === CH_COLON) type = 'key';
+                if (mode === 'key' ? (after === CH_COLON || after === -1) : after === CH_COLON) type = 'key';
             }
-            yield { type, value: s.value, start: s.start, end: s.end };
-            return { end: s.end, kind: 'scalar', type, closed: s.closed };
+            res.event = { type, value: s.value, start: s.start, end: s.end };
+            res.kind = 'scalar';
+            res.closed = s.closed;
+            return true;
         }
         if (c === CH_MINUS || (c >= CH_ZERO && c <= CH_NINE)) {
             const start = i;
             while (i < len && isNumberChar(src.charCodeAt(i))) i++;
-            yield { type: 'number', value: src.slice(start, i), start, end: i };
-            return { end: i, kind: 'scalar', type: 'number', closed: true };
+            res.event = { type: 'number', value: src.slice(start, i), start, end: i };
+            res.kind = 'scalar';
+            res.closed = true;
+            return true;
         }
         if (c === CH_T || c === CH_F || c === CH_N) {
             const lit = matchLiteral(src, i);
-            if (!lit) return null; // 非法字面量
-            yield { type: lit.type, value: lit.value, start: i, end: lit.end };
-            return { end: lit.end, kind: 'scalar', type: lit.type, closed: true };
+            if (!lit) return false; // 非法字面量
+            res.event = { type: lit.type, value: lit.value, start: i, end: lit.end };
+            res.kind = 'scalar';
+            res.closed = true;
+            return true;
         }
-        return null; // 未知字符
+        return false; // 未知字符
+    }
+
+    // 容器闭合：父帧回到"刚发了值"位（顶层则标记完成）
+    // 写成模块级纯函数（而不是 scan 里的闭包）：闭包会把 topDone/stack 塞进
+    // context，热循环里每次读都要走一次间接寻址。
+    function closeParent(stack, topDone) {
+        if (stack.length === 0) return true;
+        const p = stack[stack.length - 1];
+        p.state = F_COMMA;
+        p.seenComma = false;
+        return topDone;
     }
 
     /**
@@ -193,16 +225,10 @@
         if (i > len) i = len;
 
         const stack = [];     // 容器帧栈：{ type, state, seenComma }
+        // readValue 的复用结果容器（见 readValue 注释）：每次 scan 只建一个
+        const res = { event: null, kind: '', closed: true };
         let topDone = false;  // 顶层值是否已完整解析
         let broken = false;   // 是否检出语法错误
-
-        // 容器闭合：父帧回到"刚发了值"位（顶层则标记完成）
-        function closeParent() {
-            if (stack.length === 0) { topDone = true; return; }
-            const p = stack[stack.length - 1];
-            p.state = F_COMMA;
-            p.seenComma = false;
-        }
 
         while (i < len) {
             while (i < len && isWhitespace(src.charCodeAt(i))) i++;
@@ -215,12 +241,12 @@
             if (!frame) {
                 if (topDone) { broken = true; break; }            // 顶层值之后还有内容
                 if (c === CH_COMMA || c === CH_COLON) { broken = true; i++; continue; } // 顶层孤立分隔符
-                const r = yield* readValue(src, i, len, stack, 'top');
-                if (!r) { broken = true; break; }
-                i = r.end;
-                if (r.kind === 'scalar') {
+                if (!readValue(src, i, len, stack, 'top', res)) { broken = true; break; }
+                yield res.event;
+                i = res.event.end;
+                if (res.kind === 'scalar') {
                     topDone = true;
-                    if (!r.closed) { broken = true; break; } // 顶层裸字符串未闭合 → 语法坏
+                    if (!res.closed) { broken = true; break; } // 顶层裸字符串未闭合 → 语法坏
                 }
                 continue;
             }
@@ -233,28 +259,29 @@
                         stack.pop();
                         yield { type: 'endObject', start: i, end: i + 1 };
                         i++;
-                        closeParent();
+                        topDone = closeParent(stack, topDone);
                         continue;
                     }
                     if (c === CH_QUOTE) {
-                        const r = yield* readValue(src, i, len, stack, 'key');
-                        i = r.end;
-                        if (r.type === 'key') {
+                        readValue(src, i, len, stack, 'key', res);
+                        yield res.event;
+                        i = res.event.end;
+                        if (res.event.type === 'key') {
                             frame.state = F_COLON;
                             frame.seenComma = false;
                         } else {
                             broken = true;      // 键位上的字符串其后不是 ':' → 语法坏
                             frame.state = F_COMMA;
                         }
-                        if (!r.closed) break;   // 字符串未闭合 → 截断
+                        if (!res.closed) break;   // 字符串未闭合 → 截断
                         continue;
                     }
                     // 键位期待键名却拿到别的 token → 语法坏，按值处理
                     broken = true;
-                    const r = yield* readValue(src, i, len, stack, 'objValue');
-                    if (!r) break;
-                    i = r.end;
-                    if (r.kind === 'scalar') frame.state = F_COMMA;
+                    if (!readValue(src, i, len, stack, 'objValue', res)) break;
+                    yield res.event;
+                    i = res.event.end;
+                    if (res.kind === 'scalar') frame.state = F_COMMA;
                     continue;
                 }
                 // ---- 冒号位：期待 ':' ----
@@ -271,7 +298,7 @@
                         stack.pop();
                         yield { type: 'endObject', start: i, end: i + 1 };
                         i++;
-                        closeParent();
+                        topDone = closeParent(stack, topDone);
                         continue;
                     }
                     if (c === CH_COMMA) { // 缺值
@@ -281,14 +308,14 @@
                         i++;
                         continue;
                     }
-                    const r = yield* readValue(src, i, len, stack, 'objValue');
-                    if (!r) { broken = true; break; }
-                    i = r.end;
-                    if (r.kind === 'scalar') {
+                    if (!readValue(src, i, len, stack, 'objValue', res)) { broken = true; break; }
+                    yield res.event;
+                    i = res.event.end;
+                    if (res.kind === 'scalar') {
                         frame.state = F_COMMA;
                         frame.seenComma = false;
-                        if (r.type === 'key') broken = true; // 值位出现键 → 语法坏
-                        if (!r.closed) break;              // 字符串未闭合 → 截断
+                        if (res.event.type === 'key') broken = true; // 值位出现键 → 语法坏
+                        if (!res.closed) break;              // 字符串未闭合 → 截断
                     }
                     continue;
                 }
@@ -303,15 +330,15 @@
                     stack.pop();
                     yield { type: 'endObject', start: i, end: i + 1 };
                     i++;
-                    closeParent();
+                    topDone = closeParent(stack, topDone);
                     continue;
                 }
                 if (c === CH_COLON) { broken = true; i++; continue; } // 孤立冒号
                 broken = true; // 期待 ',' 或 '}'
-                const r = yield* readValue(src, i, len, stack, 'objValue');
-                if (!r) break;
-                i = r.end;
-                if (r.kind === 'scalar') frame.state = F_COMMA;
+                if (!readValue(src, i, len, stack, 'objValue', res)) break;
+                yield res.event;
+                i = res.event.end;
+                if (res.kind === 'scalar') frame.state = F_COMMA;
                 continue;
             }
 
@@ -322,7 +349,7 @@
                     stack.pop();
                     yield { type: 'endArray', start: i, end: i + 1 };
                     i++;
-                    closeParent();
+                    topDone = closeParent(stack, topDone);
                     continue;
                 }
                 if (c === CH_COMMA) { // 缺元素
@@ -331,13 +358,13 @@
                     i++;
                     continue;
                 }
-                const r = yield* readValue(src, i, len, stack, 'elem');
-                if (!r) { broken = true; break; }
-                i = r.end;
-                if (r.kind === 'scalar') {
+                if (!readValue(src, i, len, stack, 'elem', res)) { broken = true; break; }
+                yield res.event;
+                i = res.event.end;
+                if (res.kind === 'scalar') {
                     frame.state = F_COMMA;
                     frame.seenComma = false;
-                    if (!r.closed) break;
+                    if (!res.closed) break;
                 }
                 continue;
             }
@@ -352,14 +379,14 @@
                 stack.pop();
                 yield { type: 'endArray', start: i, end: i + 1 };
                 i++;
-                closeParent();
+                topDone = closeParent(stack, topDone);
                 continue;
             }
             broken = true; // 期待 ',' 或 ']'
-            const r = yield* readValue(src, i, len, stack, 'elem');
-            if (!r) break;
-            i = r.end;
-            if (r.kind === 'scalar') frame.state = F_COMMA;
+            if (!readValue(src, i, len, stack, 'elem', res)) break;
+            yield res.event;
+            i = res.event.end;
+            if (res.kind === 'scalar') frame.state = F_COMMA;
             continue;
         }
 

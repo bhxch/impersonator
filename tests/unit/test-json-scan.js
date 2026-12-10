@@ -175,6 +175,15 @@ test('数组里的字符串不会被误判成键', () => {
     assert.deepStrictEqual(events.filter(e => e.type === 'string').map(e => e.value), ['x', 'y']);
 });
 
+test('顶层与数组元素位的字符串恒为 string（后随冒号也不改判 key）', () => {
+    // 只有"对象键位/对象值位"才按后随的 ':' 判 key；顶层与数组元素位恒为 string。
+    // 扫描器据此省掉这两处的后随字符前瞻 —— 该口径必须钉死，否则优化会改变事件形状。
+    assert.deepStrictEqual(scanAll('"a":1').events.map(e => e.type), ['string']);
+    assert.deepStrictEqual(scanAll('["a":1]').events.map(e => e.type), ['beginArray', 'string']);
+    assert.deepStrictEqual(scanAll('{"k":["a":1]}').events.map(e => e.type),
+        ['beginObject', 'key', 'beginArray', 'string']);
+});
+
 test('嵌套对象的键与值各自正确', () => {
     const { events } = scanAll('{"o":{"i":"v"},"t":"w"}');
     assert.deepStrictEqual(events.filter(e => e.type === 'key').map(e => e.value), ['o', 'i', 't']);
