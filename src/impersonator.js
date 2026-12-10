@@ -381,9 +381,13 @@ const isCaptureFileName = (name) =>
 
 // body 的四侧：侧别 → 记录里的正文字段名 + 该侧的截断标记字段名
 // （clientResponseBody 仅转换/改写场景有：直连未改写时字段缺失，该侧自然取不到正文）
+//
+// upstreamRequest 侧**从不截断**：存的是协议转换后的完整请求体（转换需要原文，
+// 截了就没法转发），只受入站读体的 100MB 上限约束 → 故该侧没有截断标记字段，
+// truncated 恒为 null（下游读它等于读 false，即"未截断"——语义正确）。
 const BODY_SIDE_FIELDS = {
     request: { body: 'requestBody', truncated: 'requestBodyTruncated' },
-    upstreamRequest: { body: 'upstreamRequestBody', truncated: 'upstreamRequestBodyTruncated' },
+    upstreamRequest: { body: 'upstreamRequestBody', truncated: null },
     response: { body: 'responseBody', truncated: 'responseBodyTruncated' },
     clientResponse: { body: 'clientResponseBody', truncated: 'clientResponseBodyTruncated' },
 };
@@ -1083,7 +1087,7 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             res.writeHead(200, {
                 'Content-Type': 'text/plain; charset=utf-8',
                 'Content-Length': String(bytes),
-                'X-Capture-Truncated': rec[field.truncated] ? '1' : '0',
+                'X-Capture-Truncated': (field.truncated && rec[field.truncated]) ? '1' : '0',
                 'X-Capture-Bytes': String(bytes),
                 'X-Capture-Side': side,
                 // 权威协议信号（空串 = 查不到，前端退回结构判据）

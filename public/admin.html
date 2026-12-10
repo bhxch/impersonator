@@ -4467,6 +4467,8 @@ try {
         // 「在新页面查看」要 captureFile（e 里没有）——两者 rec 都有，id 与 e.id 同值
         detail.appendChild(buildBodySection('请求体 requestBody', rec.requestBody, rec, 'requestBody', !!rec.requestBodyTruncated, 'capture'));
         if (!isNull(rec.upstreamRequestBody)) {
+            // 截断标记恒 false：上游请求体**从不截断**（存的是转换后的完整 body，
+            // 截了就没法转发；只受入站读体 100MB 上限约束）——不是漏传
             detail.appendChild(buildBodySection('上游请求体 upstreamRequestBody（转换后）', rec.upstreamRequestBody, rec, 'upstreamRequestBody', false, 'capture'));
         }
         detail.appendChild(buildBodySection('响应体 responseBody', rec.responseBody, rec, 'responseBody', !!rec.responseBodyTruncated, 'capture'));
@@ -6427,6 +6429,7 @@ try {
         archiveDetail.appendChild(buildHeaderSection('响应头', rec.responseHeaders));
         archiveDetail.appendChild(buildBodySection('请求体 requestBody', rec.requestBody, rec, 'requestBody', !!rec.requestBodyTruncated, 'archive'));
         if (!isNull(rec.upstreamRequestBody)) {
+            // 截断标记恒 false：上游请求体从不截断（见抓包页同段的说明）
             archiveDetail.appendChild(buildBodySection('上游请求体 upstreamRequestBody（转换后）', rec.upstreamRequestBody, rec, 'upstreamRequestBody', false, 'archive'));
         }
         archiveDetail.appendChild(buildBodySection('响应体 responseBody', rec.responseBody, rec, 'responseBody', !!rec.responseBodyTruncated, 'archive'));
