@@ -18,32 +18,32 @@
 
 | # | 位置 | 缺口 | 影响 | 状态 |
 |---|---|---|---|---|
-| A1 | `src/impersonator.js`（`/body` 响应头） | **大 body 独立页拿不到权威 protocol 信号**：`/body` 只回正文 + 3 个头，没有该记录的 `endpoint` / `backend`，页面只能靠结构判据认族 → 默认的 anthropic-compat 部署里，典型 Anthropic 请求体（无 `system`/`tools`/`thinking`）结构判据返回 null → 每次都要手动选族 | 中：手动选择器可用，但每次都要点 | 待办 |
-| A2 | `src/capture-archive.js` + `src/impersonator.js`（`/archive/record`） | **大记录整行 parse + 整条 stringify**：`getArchiveRecord` 同步 `JSON.parse` 整行，`adminJson` 再 stringify 一遍。实测 50MB body 的记录 233ms（阻塞事件循环）+ 再 ~200ms 与数百 MB 瞬时内存；`CAPTURE_MAX_BODY` 上限是 100MB | 中：默认 1MB 无感，调大后是秒级 | 待办 |
-| A3 | `src/impersonator.js`（`/archive`） | **每次请求对全量索引同步过滤 + 复制整份 entries 数组**（模块上限 50 万条）→ 数十 ms + 数 MB 分配/请求；归档页按需分页取数时频率高 | 中：管理员旁路操作 | 待办 |
-| A4 | `src/viewer/families.js`（块数护栏的 notice） | **块数超限的提示里没有「在新页面查看」入口**（spec §7.5 要求"只渲染前 N 条并提示 + 给在新页面查看按钮"）→ 500 块 × 段的 DOM 量仍在 | 低 | 待办 |
+| A1 | `src/impersonator.js`（`/body` 响应头） | **大 body 独立页拿不到权威 protocol 信号**：`/body` 只回正文 + 3 个头，没有该记录的 `endpoint` / `backend`，页面只能靠结构判据认族 → 默认的 anthropic-compat 部署里，典型 Anthropic 请求体（无 `system`/`tools`/`thinking`）结构判据返回 null → 每次都要手动选族 | 中：手动选择器可用，但每次都要点 | **已修**（`75e1869`：服务端按记录的 endpoint/backend 查当前配置，协议随响应头下发） |
+| A2 | `src/capture-archive.js` + `src/impersonator.js`（`/archive/record`） | **大记录整行 parse + 整条 stringify**：`getArchiveRecord` 同步 `JSON.parse` 整行，`adminJson` 再 stringify 一遍。实测 50MB body 的记录 233ms（阻塞事件循环）+ 再 ~200ms 与数百 MB 瞬时内存；`CAPTURE_MAX_BODY` 上限是 100MB | 中：默认 1MB 无感，调大后是秒级 | **已修**（`7ab2aa2`：盘上那行本身是合法 JSON → 直接回原文行，零 parse 零 stringify） |
+| A3 | `src/impersonator.js`（`/archive`） | **每次请求对全量索引同步过滤 + 复制整份 entries 数组**（模块上限 50 万条）→ 数十 ms + 数 MB 分配/请求；归档页按需分页取数时频率高 | 中：管理员旁路操作 | **已修**（`17bc190`：筛选+分页一次扫完，只收当页窗口；索引 entries 不再每次复制） |
+| A4 | `src/viewer/families.js`（块数护栏的 notice） | **块数超限的提示里没有「在新页面查看」入口**（spec §7.5 要求"只渲染前 N 条并提示 + 给在新页面查看按钮"）→ 500 块 × 段的 DOM 量仍在 | 低 | **已修**（`c0a5c11`：溢出提示走独立 `overflowNotices`，渲染端挂「看全量」入口） |
 | A5 | `tests/e2e/specs/*` | **e2e 覆盖缺口**：归档页的时间范围筛选 / 只看截断 / unreadable 态 / total vs totalAll / 401/403 / >200 行分页；SSE「认不出族」降级路径；新页面（archive / body）未纳入 `admin-mobile.spec.js` 的横向溢出检查 | 低（覆盖缺口，非行为缺陷） | 待办 |
-| A6 | `src/viewer/json-scan.js` | **扫描器性能回退约 33%**（`readValue` 每 token 一次生成器委派；3.0MB / 72 万事件 141ms → 187ms） | 低：大 body 热路径 | 待办 |
-| A7 | `src/capture-archive.js` | **`findLineById` 线性扫**（50 万条数毫秒/次）→ 每个走磁盘回落的 `/body` 请求都要扫一遍 | 低 | 待办 |
-| A8 | `src/capture-archive.js` | **搜索成本升到索引构建的 1.25–1.4×**（坏行口径与扫描器同源的代价） | 低 | 待办 |
-| A9 | `src/capture-archive.js` | **`stateOf` 用错误消息字符串判流错误** → 错误 message 为空串时，损坏文件被判成 ok | 低 | 待办 |
-| A10 | `src/viewer/families.js` | **对象型参数在无原文时静默落空值且无 notice**（与当初被判 Important 的"看起来正常但数据已损坏"同形） | 低 | 待办 |
-| A11 | `src/viewer/families.js` | **`function.name` 由累加改覆盖**（SDK 口径）**无任何用例护栏**，口径变更裸奔 | 低 | 待办 |
+| A6 | `src/viewer/json-scan.js` | **扫描器性能回退约 33%**（`readValue` 每 token 一次生成器委派；3.0MB / 72 万事件 141ms → 187ms） | 低：大 body 热路径 | **已修**（`420f7b2`：`readValue` 改普通函数，去掉每 token 一次生成器委派；3.0MB/51 万事件 92.5ms → 60.5ms，事件序列逐项不变） |
+| A7 | `src/capture-archive.js` | **`findLineById` 线性扫**（50 万条数毫秒/次）→ 每个走磁盘回落的 `/body` 请求都要扫一遍 | 低 | **已修**（`7ab2aa2`：扫描时一并建 id→行号映射，随索引缓存，查询 O(1)） |
+| A8 | `src/capture-archive.js` | **搜索成本升到索引构建的 1.25–1.4×**（坏行口径与扫描器同源的代价） | 低 | **已修（口径需订正）**（`fbc46b8`：搜索不再把 body 键位置扫两遍。实测搜索**不比索引构建贵**——无命中 0.57–0.81×、有命中因早停 0.02–0.22×，原文记的方向相反；本条改的是其中确凿存在的重复扫描） |
+| A9 | `src/capture-archive.js` | **`stateOf` 用错误消息字符串判流错误** → 错误 message 为空串时，损坏文件被判成 ok | 低 | **已修**（`901d622`：扫描结果增布尔 `hasError`，判定不再依赖消息文本） |
+| A10 | `src/viewer/families.js` | **对象型参数在无原文时静默落空值且无 notice**（与当初被判 Important 的"看起来正常但数据已损坏"同形） | 低 | **已修**（`ac2f633`：参数告警独立计数（不再被嵌套对象那条吞掉）+ 摘要条目标 `unparsed`，渲染端显示「未解析」而非 null） |
+| A11 | `src/viewer/families.js` | **`function.name` 由累加改覆盖**（SDK 口径）**无任何用例护栏**，口径变更裸奔 | 低 | **已修**（`f879518`：新增用例钉住覆盖口径——改回累加即红） |
 | A12 | ~~`src/capture.js`~~ | ~~**`estSize` 未计客户端侧 body**~~ → **已由 `2431434` 修掉**（`estSize` 现含 `cliBytes`，`src/capture.js:413`）；本文原记于该修复之前，现订正 | — | **已修**（`2431434`） |
-| A13 | `public/admin.html`（`buildJsonBodyPanel` 的 ① 档分支） | **① 档超限路径先 pretty 一遍再丢弃**：`bodyDisplayText(full, true)` 先做一次全量 `JSON.parse`+`JSON.stringify`，`countLines` 超 `CAP_INLINE_LINES` 就丢弃落 ② 档（白付一次全量 parse）。**位置原记为 `src/capture.js`，实为 admin.html** | 低 | 待办 |
-| A14 | `src/viewer/families.js` | **「两族判据不重叠」只有部分回归防线**（F15 已加 20 例语料，但"新增一条会误判别的 body 的判据"挡不住） | 低 | 待办 |
-| A15 | `src/viewer/families.js` | **若干判据缺独立隔离用例**（`tools[].function` 的嵌套写法、响应侧 `choices[].message`、Anthropic 响应侧 `contentIsArray`、`input` 的 bool/null 形态） | 低 | 待办 |
+| A13 | `public/admin.html`（`buildJsonBodyPanel` 的 ① 档分支） | **① 档超限路径先 pretty 一遍再丢弃**：`bodyDisplayText(full, true)` 先做一次全量 `JSON.parse`+`JSON.stringify`，`countLines` 超 `CAP_INLINE_LINES` 就丢弃落 ② 档（白付一次全量 parse）。**位置原记为 `src/capture.js`，实为 admin.html** | 低 | **已修**（`4cb3d9f`：先按 `JSON.stringify(_,null,2)` 的排版规则从对象树数行，行数超限就不造 pretty 串） |
+| A14 | `src/viewer/families.js` | **「两族判据不重叠」只有部分回归防线**（F15 已加 20 例语料，但"新增一条会误判别的 body 的判据"挡不住） | 低 | **已修**（`ac8bf3f`：判据矩阵 + 判据清单完备性交叉核对——新增判据而不改表直接变红） |
+| A15 | `src/viewer/families.js` | **若干判据缺独立隔离用例**（`tools[].function` 的嵌套写法、响应侧 `choices[].message`、Anthropic 响应侧 `contentIsArray`、`input` 的 bool/null 形态） | 低 | **已修**（`ac8bf3f`：四种形态各补隔离用例 + 负向探针） |
 
 ## B. 契约 / 文档不一致（建议随手带上）
 
 | # | 位置 | 问题 | 状态 |
 |---|---|---|---|
-| B1 | `README.md` / `README.en.md`（内存上界段） | **内存上界仍低估**：现写「三侧各截断至 `CAPTURE_MAX_BODY` ≈ 64 × 3」，但转换部署下**四侧**并存（request / upstreamRequest / response / clientResponse），且**上游请求体从不截断**（存的是转换后的完整 body，只受 `readBody` 的 100MB 上限约束）→ 真实最坏值大于 64 × 3 × `CAPTURE_MAX_BODY` | 待办 |
-| B2 | `impersonator.env.example`（`CAPTURE_MAX_BODY` 说明） | 同上：仍写「单侧报文最大收集字节数（请求/响应各算一侧…）」，未反映四侧 + 上游侧不截断 | 待办 |
-| B3 | `src/viewer/json-scan.js`（文件头 JSDoc） | 仍写「大 body 页据此建行索引即可随机渲染任意行」，与 Ruling 8 矛盾（不得用原文切片重拼 pretty 行） | 待办 |
-| B4 | `public/admin.html`（F19 的 SSE 分支） | **SSE 结构化分支仍未 try/catch 包裹**（`:5126` 附近），与已修的非 SSE 分支同源 → 解析器抛错会白掉整个档 | 待办 |
-| B5 | `public/admin.html`（F6 失败分支） | 加载失败后 `#arc-note` 仍留「正在扫描该文件…」，与错误横幅并列 | 待办 |
-| B6 | `public/admin.html`（F9 确认框） | 用了原生 `window.confirm()`，而同文件已有通用 `confirmDialog` 模态（`admin.html:1783-1808`，7 处在用，z-index 50）→ 原生 confirm 阻塞 JS 线程且与全台风格不一致 | 待办 |
+| B1 | `README.md` / `README.en.md`（内存上界段） | **内存上界仍低估**：现写「三侧各截断至 `CAPTURE_MAX_BODY` ≈ 64 × 3」，但转换部署下**四侧**并存（request / upstreamRequest / response / clientResponse），且**上游请求体从不截断**（存的是转换后的完整 body，只受 `readBody` 的 100MB 上限约束）→ 真实最坏值大于 64 × 3 × `CAPTURE_MAX_BODY` | **已修**（`a3be0e4`：改为四侧口径，给出转换/直连两种部署的真实最坏值） |
+| B2 | `impersonator.env.example`（`CAPTURE_MAX_BODY` 说明） | 同上：仍写「单侧报文最大收集字节数（请求/响应各算一侧…）」，未反映四侧 + 上游侧不截断 | **已修**（`a3be0e4`） |
+| B3 | `src/viewer/json-scan.js`（文件头 JSDoc） | 仍写「大 body 页据此建行索引即可随机渲染任意行」，与 Ruling 8 矛盾（不得用原文切片重拼 pretty 行） | **已修**（`7385da1`：改为「srcStart/srcEnd 只用于估算扫描进度；随机渲染靠扫描器产出的行文本」） |
+| B4 | `public/admin.html`（F19 的 SSE 分支） | **SSE 结构化分支仍未 try/catch 包裹**（`:5126` 附近），与已修的非 SSE 分支同源 → 解析器抛错会白掉整个档 | **已修**（`c92cef2`：SSE 分支同样包 try/catch，抛错 → 明确中文告警） |
+| B5 | `public/admin.html`（F6 失败分支） | 加载失败后 `#arc-note` 仍留「正在扫描该文件…」，与错误横幅并列 | **已修**（`55d0c8e`：失败分支清掉 note） |
+| B6 | `public/admin.html`（F9 确认框） | 用了原生 `window.confirm()`，而同文件已有通用 `confirmDialog` 模态（`admin.html:1783-1808`，7 处在用，z-index 50）→ 原生 confirm 阻塞 JS 线程且与全台风格不一致 | **已修**（`7496acd`：改用 confirmDialog 模态 + 等确认期间的 bodyEpoch 复检） |
 | B7 | ~~`public/admin.html`（① 档注释）~~ | ~~曾把"非 JSON ≤2MB 仍全文 `<pre>`"写成"Task 15 现状，语义勿改"~~ → **复核后不成立**：全文已无该措辞，`admin.html:4113` 现为「非 JSON 或超限按原文。全链路 try/catch」，与代码一致 | **不成立** |
 | B8 | ~~`tests/e2e/specs/admin-capture-archive.spec.js`~~ | ~~**F6 的 e2e 依赖前序 spec 播种的文件**~~ → **复核后不成立**：该 spec 用到 `flushed` 的用例各自调 `seedArchiveFile()`/`seedOneRecord()` 自播种；各 spec 之间无 `require` 互引，不存在跨 spec 播种依赖 | **不成立** |
 | B9 | ~~`src/viewer/families.js` / `src/viewer/json-scan.js`~~ | ~~若干**形参名与语义相反**~~ → **复核后不成立**：`buildBodySection(label, text, rec, side, truncated, from)` 已在 `38d504b` 改名；families.js / json-scan.js 剩余的单字母形参（`c`/`i`/`s`/`v`/`ev`）语义与用途一致 | **不成立** |
@@ -61,9 +61,18 @@
 - 抓包页 / 归档页的手动选族只记内存（刷新即丢）；只有大 body 独立页钉住 `?family=`
 - `package.json` 的 `engines.node` 已按 F12 提到 `>=22.15`（生产运行时是 Bun；README 已注明）
 
-## D. 本轮复核订正（2026-12-10）
+## D. 本轮复核与修复（2026-12-10）
 
-对本文逐条回查当前代码后，**3 条不成立、1 条已被更早的提交修掉**（A12 / B7 / B8 / B9）——已在 A、B 两表的「状态」列标注，条目保留不删（"清单被清空"看起来像"问题不存在"）。
+对本文逐条回查当前代码后：**3 条不成立**（B7 / B8 / B9）、**1 条已被更早的提交修掉**（A12）——已在 A、B 两表的「状态」列标注，条目保留不删（"清单被清空"看起来像"问题不存在"）。
+
+其余 16 条（B1–B6、A1–A4、A6–A11、A13–A15）已在本轮逐条修复，各带提交号见状态列。修复要点：
+
+- **口径类**（A1 / B1 / B2）：把"三侧""请求/响应各算一侧"等旧口径改成实际口径（转换部署四侧并存 + 上游请求体不截断），文档与代码对齐。
+- **判据类**（A10 / A11 / A14 / A15）：参数告警独立计数 + 摘要条目标 `unparsed`；`function.name` 覆盖口径与三族判据各补判据级护栏（改判据即红）。
+- **性能类**（A2 / A3 / A6 / A7 / A8 / A13）：归档详情直接回原文行（省两次物化）、筛选分页一次扫完、id→行号走映射、搜索不重复扫 body 键位置、扫描器去掉每 token 一次的生成器委派（-35%）、① 档先数行再决定要不要造 pretty 串。
+- **健壮性类**（A4 / A9 / B3 / B4 / B5 / B6）：块数护栏给"看全量"入口、文件是否出错改用布尔事实、json-scan JSDoc 与 Ruling 8 对齐、SSE 分支补 try/catch、失败分支清残影、二次确认改用台内模态。
+
+另订正一处**记述方向相反**的条目：A8 原文称"搜索成本升到索引构建的 1.25–1.4×"，实测搜索**不比索引构建贵**（无命中 0.57–0.81×、有命中因早停 0.02–0.22×）。本轮改的是其中确凿存在的重复扫描（body 键位置被扫两遍），并补了切点口径的随机差分护栏。
 
 不成立的判定依据：
 
