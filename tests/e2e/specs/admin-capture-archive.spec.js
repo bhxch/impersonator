@@ -225,6 +225,8 @@ test('归档页：空关键词/未提权搜索/清单失败/取页重试/旧选�
     await page.route(/\/_admin\/api\/capture\/archive\?/, route => route.abort('failed'));
     await page.locator('#arc-refresh').click();
     await expect(page.locator('#arc-error')).toContainText('归档记录拉取失败');
+    // 失败后不得留「正在扫描该文件…」——扫描没在进行，与错误横幅并列会误导
+    await expect(page.locator('#arc-note')).not.toContainText('正在扫描该文件');
     await page.unroute(/\/_admin\/api\/capture\/archive\?/);
 
     // ④b 取页失败 → 自动重试自愈（断一次 → 重试成功 → 记录行回来，不留死占位）

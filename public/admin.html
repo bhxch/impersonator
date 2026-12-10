@@ -6123,6 +6123,7 @@ try {
             arch.loading = false;     // 加载态结束（错误由错误横幅承担，不留"扫描中"）
             archiveEntriesEmpty.textContent = '';
             hide(archiveEntriesEmpty);
+            archiveSetNote('');        // 清掉「正在扫描该文件…」——扫描没在进行，别与错误横幅并列
             archiveSetError('归档记录拉取失败：' + e.message);
             archiveScheduleRetry(offset, file, gen); // 网络层失败 → 安排重试（见 archiveScheduleRetry）
             return;
@@ -6134,6 +6135,7 @@ try {
             arch.loading = false;     // 加载态结束（错误由错误横幅承担，不留"扫描中"）
             archiveEntriesEmpty.textContent = '';
             hide(archiveEntriesEmpty);
+            archiveSetNote('');        // 同上：失败后不留"扫描中"残影
             archiveSetError('归档记录拉取失败：' + archiveErrMsg(res, 'HTTP ' + res.status));
             archiveScheduleRetry(offset, file, gen);
             return;
