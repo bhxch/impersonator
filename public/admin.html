@@ -4732,7 +4732,9 @@ try {
                 if (s.kind === 'usage' || s.kind === 'usageTotal') cls += ' badge-ok';
                 else if (s.kind === 'model') cls += ' badge-accent';
                 else if (s.kind === 'stop') cls += ' badge-warn';
-                sum.appendChild(el('span', cls, s.label + '：' + s.value));
+                // unparsed —— 值没解析出来（不是"值就是 null"）：显示「未解析」，
+                // 否则与 API 真的传了 null 的参数在摘要卡上长得一模一样
+                sum.appendChild(el('span', cls, s.label + '：' + (s.unparsed ? '未解析' : s.value)));
             });
             wrap.appendChild(sum);
         }

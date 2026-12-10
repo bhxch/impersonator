@@ -647,7 +647,33 @@ test('对象型参数:无原文时落 null 并告警', () => {
     const param = ir.summary.find(s => s.kind === 'param' && s.label === 'response_format');
     assert.ok(param, '应有条目');
     assert.strictEqual(param.value, null, '没有原文时参数值应落 null');
+    assert.strictEqual(param.unparsed, true, '必须标记为"未解析"——渲染端据此显示「未解析」而非 null');
     assert.ok(ir.notices.some(n => /未提供原文/.test(n)), '应告警');
+});
+
+// 参数的告警不能被嵌套对象的告警吞掉：两条原本共用一个「只报一次」标志，
+// body 里先闭合的嵌套对象（tools[].function.parameters）会把参数那条吃掉，
+// 于是 response_format 静默落 null——摘要卡渲染成「response_format：null」，
+// 与 API 真的传了 null 无法区分（看起来正常，实际数据没解析出来）。
+test('对象型参数的告警不被嵌套对象的告警吞掉', () => {
+    const parser = createRequestParser('openai-chat');
+    const body = JSON.stringify({
+        model: 'm',
+        tools: [{ type: 'function', function: { name: 'f', parameters: { type: 'object' } } }],
+        response_format: { type: 'json_object' },
+    });
+    const it = require('../../src/viewer/json-scan').scan(body);
+    let step = it.next();
+    while (!step.done) { parser.handle(step.value); step = it.next(); }
+    const ir = parser.finish(false);
+    assert.ok(
+        ir.notices.some(n => /未提供原文/.test(n) && /参数/.test(n)),
+        '参数自身的告警必须出现（不得被嵌套对象的告警吞掉）'
+    );
+    assert.ok(
+        ir.notices.some(n => /未提供原文/.test(n) && /嵌套对象/.test(n)),
+        '嵌套对象的告警也必须保留'
+    );
 });
 
 test('对象型参数:内容被截断时标"未解析"而非残缺 JSON', () => {

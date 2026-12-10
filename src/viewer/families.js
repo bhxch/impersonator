@@ -316,8 +316,13 @@
     const BLOB_RAW_LIMIT = 65536;   // 子片段 parse 失败时保留的原始串上限（截断的大片段别整段留内存里）
 
     // 摘要卡条目
-    function summaryEntry(label, value, kind) {
-        return { label: label, value: value, kind: kind };
+    // unparsed —— 该值**没能解析出来**（不是"解析出来就是 null"）：
+    // 渲染端据此显示「未解析」而不是 null，避免与 API 真的传了 null 混淆
+    // （两者在摘要卡上都渲染成「参数名：null」，看起来正常，实际数据没解析出来）。
+    function summaryEntry(label, value, kind, unparsed) {
+        const e = { label: label, value: value, kind: kind };
+        if (unparsed) e.unparsed = true;
+        return e;
     }
 
     // 标量取值：数字事件带的是**原始文本**，能转数值就转（转不动留原串）
@@ -1030,7 +1035,10 @@
         const src = typeof text === 'string' ? text : '';
         const stack = [];            // JSON 容器栈
         let sawRoot = false;         // 是否见到顶层 JSON 对象
-        let blobNoticeShown = false; // "未提供原文"告警只报一次
+        let blobNoticeShown = false; // "未提供原文"告警（嵌套对象）只报一次
+        // param 的告警**独立计数**：与 blob 共用一个标志时，body 里先闭合的嵌套对象
+        // 会把参数这条吞掉 → 参数静默落空值，用户看不出"这个参数没解析出来"。
+        let paramNoticeShown = false;
 
         // 容器打开：定上下文、建块
         function openContainer(frame, ev, parent) {
@@ -1122,11 +1130,14 @@
             if (c === 'param') {
                 // 顶层对象型参数（如 Chat 的 response_format）：整段取出来进摘要卡
                 if (!src) {
-                    // 没有原文 → 切不出参数值：落 null（**不是空串**）+ 告警（同 blob 口径）
-                    env.summary(frame.blob.name, null, 'param');
-                    if (!blobNoticeShown) {
-                        blobNoticeShown = true;
-                        env.notice('未提供原文，嵌套对象无法解析', frame.path);
+                    // 没有原文 → 切不出参数值：落 null（**不是空串**）+ 告警
+                    // 告警**独立于 blob 那条**：共用标志时，先闭合的嵌套对象会把这条吞掉，
+                    // 参数就静默落空值——摘要卡渲染成「response_format：null」，
+                    // 与 API 真的传了 null 无法区分（看起来正常，实际数据没解析出来）。
+                    env.summary(frame.blob.name, null, 'param', true);
+                    if (!paramNoticeShown) {
+                        paramNoticeShown = true;
+                        env.notice('未提供原文，参数值无法解析', frame.path);
                     }
                     return;
                 }
@@ -1282,8 +1293,8 @@
     function makeEnv(builder, opts) {
         const o = opts || {};
         return {
-            summary: function (label, value, kind) {
-                builder.pushSummary(summaryEntry(label, value, kind));
+            summary: function (label, value, kind, unparsed) {
+                builder.pushSummary(summaryEntry(label, value, kind, unparsed));
             },
             notice: function (msg, path) {
                 builder.notice(path && path.length ? msg + '（' + formatPath(path) + '）' : msg);
