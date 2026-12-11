@@ -78,7 +78,9 @@ Note: a successful config reload (`systemctl reload` / an admin-page save) also 
 
 ### Capture observation page (`/_admin/capture`)
 
-This is the "request stream" page described above. Opening a record renders each body section by size: small bodies inline with syntax highlighting, large ones with virtual scrolling, and oversized ones get a "view on its own page" entry — truncated or over-2MB bodies are read with virtual scrolling on the standalone page `/_admin/capture/body?id=&file=&side=`, alongside a download path.
+This is the "request stream" page described above. Opening a record renders each body section by size: small bodies inline with syntax highlighting, large ones with virtual scrolling, and oversized ones get a "view on its own page" entry — truncated or over-2MB bodies are read with virtual scrolling on the standalone page `/_admin/capture/body?id=&file=&side=`, alongside a download path. That page shows scan progress at the top ("scanning (N% scanned)"), ending at "scan complete (100% scanned)": a large JSON is scanned in background slices, so the main thread stays responsive while it scans.
+
+Records that have been written to disk (their row carries the file name) also get an **"archive" link** on the card row, straight to that file in the archive browser — no page switching and hunting.
 
 Each body section has three switchable views:
 
