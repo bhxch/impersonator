@@ -467,15 +467,22 @@ SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
 - `impersonator.service`：注释示例加 `Environment=ENDPOINTS_FILE=/etc/impersonator/endpoints.json`
   等可选行。
 
-## 10. 留给实现者的决策
+## 10. 留给实现者的决策——**已于实现时定稿**,2026-12-11 逐条回填
 
-- 模块边界(定案):impersonator.js 只保留 HTTP 入口、转发链路、reload 编排与管理
-  路由分发;会话/脱敏在 admin.js,logbuf、capture、endpoints 写盘/校验各自独立
-  模块,主文件只 require 与挂钩——"附加功能不写进主 js"。
-- tmp 文件命名、utf8 截断的边界处理（Buffer 切到字节边界，容忍尾字符损毁）。
-- 日志轮询失败退避的具体策略（抓包写盘队列上限已定案：64 条、超限丢新）。
-- UI 细节打磨（间距、徽标文案），保持现有视觉体系。
-- sudo TTL 如未来需要可调，再引入 env；当前固定 15 分钟。
+> 口径订正:原文是"留给实现者的决策",实现早已全部落地。逐条回填如下。
+
+- 模块边界(定案) → **已按此拆分**:`impersonator.js` 只保留 HTTP 入口、转发链路、reload 编排与
+  管理路由分发;会话/脱敏在 `admin.js`,`logbuf`、`capture`、`endpoints` 写盘/校验各自独立模块,
+  主文件只 require 与挂钩——"附加功能不写进主 js"。
+- tmp 文件命名 → **同目录** `<目标路径>.tmp-<pid>-<8 位 hex>`(pid 防同进程多写,
+  `crypto.randomBytes(4).toString('hex')` 定长随机段防碰撞),写完 `renameSync` 原子替换,
+  失败清理 tmp。
+- utf8 截断的边界处理 → **按 Buffer 字节边界截断**(capped tee 用 `chunk.subarray(0, take)`),
+  容忍尾字符损毁(半个多字节字符解码为替换字符,不因此丢整条记录)。
+- 日志轮询失败退避 → **不指数退避**:按固定间隔继续轮询,只用"连续失败只提示一次"的闩
+  (`logFailing`)避免提示刷屏,成功一轮即清除(抓包写盘队列上限已定案：64 条、超限丢新)。
+- UI 细节打磨（间距、徽标文案）→ 沿用既有视觉体系。
+- sudo TTL → **固定 15 分钟**(如未来需要可调再引入 env)。
 
 ## 11. builder check 落定记录（设计者拍板，2026-12-05）
 

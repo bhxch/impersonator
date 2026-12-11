@@ -77,11 +77,15 @@ ExecReload=/bin/kill -HUP $MAINPID
 - 推荐拆分与权限布置示例(写进 README):`impersonator.env`(LISTEN/LOG/ADMIN_PASSWORD/BACKENDS,root 属主严格权限,**不含 ENDPOINTS**)+ `endpoints.env`(仅 ENDPOINTS,交给常维护端点的人写);写明**信任边界**:端点维护者可在非敏感 key 范围内改端点/映射/入口鉴权(对外暴露时有配额盗用风险),但覆盖不了 root 已定义的 key、新增不了敏感 key、读不到后端凭据(违规放置会让重载被拒并留日志);`/_admin` 脱敏视图同样不泄露。
 - README(中/英)部署信息与管理章节补 reload 用法与语义、`User=` 部署下服务用户对 ENV_FILE 列表全部文件需有读权限的注意点。
 
-## 留给实现者的点
+## 留给实现者的点——**已按此实现**(2026-12-11 补注)
 
-- `parseEnvFile` 对转义引号(引号内再出现引号)按 systemd/shell 惯例处理,以现有示例文件全部语法为验收基准。
-- 登录限流 `loginFailures` Map 为进程全局,重载不清空(保守方向,保留)。
-- admin JWT 由口令派生,重载改 `ADMIN_PASSWORD` 后旧会话自然失效,符合预期,无需迁移。
+> 口径订正:本节原文是"留给实现者的点",三条在实现时都已定了做法。逐条补注如下。
+
+- `parseEnvFile` 对转义引号(引号内再出现引号)按 systemd/shell 惯例处理,**以现有示例文件全部语法为验收基准**
+  ——已按此实现(`src/config.js` 的 `parseEnvFile`;验收用例见 `tests/unit/test-reload.js`)。
+- 登录限流 `loginFailures` Map 为进程全局,**重载不清空**(保守方向,保留)——已按此实现。
+- admin JWT 由口令派生,重载改 `ADMIN_PASSWORD` 后旧会话自然失效,符合预期,无需迁移——已按此实现
+  (`src/admin.js` 的签发/校验;密钥取 `sha256(ADMIN_PASSWORD)` 派生值)。
 
 ## 测试
 
