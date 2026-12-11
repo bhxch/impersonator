@@ -110,7 +110,8 @@ README 与当前代码逐条核对）。本轮发现的项**全部已修**，列
 
 | # | 位置 | 缺口 | 状态 |
 |---|---|---|---|
-| E1-a | `src/capture.js`（`META_FIELDS`）+ `public/admin.html`（`buildCapCard`） | **抓包列表页没有归档深链**：spec §7.1/§7.7 要求 `META_FIELDS` 带 `captureFile`、卡片行给一个跳 `/_admin/archive?file=…` 的入口，实现里 `META_FIELDS` 无该字段、前端的字段投影（白名单式逐字段校验）也没投影它 → 链路断在两处 | **已修**（`448d357`：服务端加字段 + 前端加投影 + 卡片给「归档」入口；单测钉住投影，e2e 断言 href 形态） |
+| E1-a | `src/capture.js`（`META_FIELDS`）+ `public/admin.html`（`buildCapCard`） | **抓包列表页没有归档深链**：spec §7.1/§7.7 要求 `META_FIELDS` 带 `captureFile`、卡片行给一个跳 `/_admin/archive?file=…` 的入口，实现里 `META_FIELDS` 无该字段、前端的字段投影（白名单式逐字段校验）也没投影它 → 链路断在两处 | **已修**（`448d357`：服务端加字段 + 前端加投影 + 卡片给「归档」入口；单测钉住投影，e2e 断言 href 形态）
+| | | **复审补正（`8dbd2a8`）**：`captureFile` 的语义是"已分配文件名/已入写队列"，**不是**"已落盘"——活动文件尚未收尾（压缩帧未落盘，盘上 0 字节）时归档页把它标成"写入中"且**不列任何记录** → 原实现给的是死链（点进去一片空）。改为活动文件不给入口（另加"尚未收到过 stream 响应"时的保守不给），活动文件名变化即重绘列表；「立即落盘」直接改 `capActiveFile` 的地方要自己触发重绘，否则下一轮轮询 prev 已等于新值、重绘路径不再触发、入口永不出现 |
 | E1-b | `src/capture.js`（`enable`/`extend`） | **`durationMin` 服务端无缺省**：spec 定"字段缺席按 15 分钟"，实现把"缺席"和"显式非法值"混为一谈——裸 API 不传该字段直接 400 | **已修**（`93b8b3c`：只把 `undefined` 当缺省，`null`/0/负数/非整数仍 400；单测 + 集成测试各钉一处） |
 | E1-c | `src/peak.js`（`pickGateHit`）+ `src/impersonator.js`（拒答日志） | **拒答日志缺窗口摘要**：spec 要求含命中级别/目标/**窗口摘要**/Retry-After，实现只有级别/目标/Retry-After——同一端点配多个窗次时看不出撞的是哪一个 | **已修**（`563acdd`：`pickGateHit` 带出 `windowSummary`（原始 HH:MM + spill 标注 + 中文星期），日志补「窗口=…」） |
 | E1-d | `public/admin.html`（`mountJsonIndexView`） | **大 body 独立页没有扫描进度**：spec §7.8 要求页面顶部显示"扫描中(已扫 N%)"，且 JSON 档走"后台异步分片扫描"——实现是一次同步扫描（进度来不及显示、扫描期间主线程被占死） | **已修**（`014fecb`：改后台分片推进（批上限翻倍、批间让出主线程），页面顶部给进度，扫完收尾为「扫描完成（已扫 100%）」） |
