@@ -496,7 +496,12 @@ what: scan() 生成器产出 begin/end/key/string/number/bool/null 事件，事�
     - `tokens` = `[{ cls, text }]`,`cls ∈ 'jv-key'|'jv-str'|'jv-num'|'jv-lit'|'jv-pun'|null`;`null` 表示纯文本片段。
     - **`srcStart` / `srcEnd` = 该逻辑行覆盖的原文区间**(不含缩进),`indent` = 该行缩进层数。
       → 大 body 页的行索引存这三项即可**随机渲染任意行**,**不需要"从字节偏移续扫"**
-      （续扫需要恢复容器栈,扫描器接口不承载该状态;见 ledger Ruling 5）。
+      （续扫需要恢复容器栈,扫描器接口不承载该状态）。
+      > **原 ledger 文档未入库,判定就地展开**——本条即原「ledger Ruling 5」的判定:
+      > 增量扫描器只支持"从给定起点顺序向前扫",**不支持从任意字节偏移续扫**
+      > （续扫需恢复该偏移处的容器栈:嵌套深度、当前在对象还是数组、键/值如何区分;
+      > 扫描器接口不承载该状态）。因此大 JSON 的随机访问只能靠**行索引**
+      > （行文本 + 该行覆盖的原文区间 + 缩进）,不能靠字节偏移续扫。
   - `formatScalar(event)` → `{ cls, text }`:字符串 → `{cls:'jv-str', text: JSON.stringify(value)}`;数字 → `{cls:'jv-num', text: JSON.stringify(Number(raw))}`;bool/null → `{cls:'jv-lit', text: String(value)}`。
 
 - [ ] **Step 1: 写失败的测试**
