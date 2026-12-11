@@ -127,6 +127,12 @@ function createState() {
 // durationMin 校验：正整数分钟，不设上限（sudo 使用，后果自负，有立即停止与重启兜底）
 const checkDuration = (durationMin) => Number.isInteger(durationMin) && durationMin >= 1;
 
+// 缺省窗口：字段**缺席**（undefined）时用 15 分钟（spec：开启/续期窗口默认 15）。
+// 只把"缺席"当缺省——显式传了 null / 0 / 负数 / 非整数 / 字符串一律照旧 400，
+// 不能被当成"没传"而静默放行一个非法值。
+const DEFAULT_DURATION_MIN = 15;
+const resolveDuration = (durationMin) => (durationMin === undefined ? DEFAULT_DURATION_MIN : durationMin);
+
 // 到期检查（测试可直调免去真实计时器）：已到期则自动停止并打审计日志
 function checkExpiry(state) {
     if (!state.enabled || Date.now() < state.expiresAt) return;
@@ -148,10 +154,11 @@ function armTimer(state) {
 // 开启抓包：截止时刻 = now + durationMin 分钟。
 // 每次开启重置写盘链：旧文件收尾（积压记录仍排空落盘）、目录缓存失效待重探测
 function enable(state, durationMin) {
-    if (!checkDuration(durationMin)) return { error: 'durationMin 需为正整数分钟' };
+    const mins = resolveDuration(durationMin);
+    if (!checkDuration(mins)) return { error: 'durationMin 需为正整数分钟' };
     closeCurrent(state);
     state.enabled = true;
-    state.expiresAt = Date.now() + durationMin * 60000;
+    state.expiresAt = Date.now() + mins * 60000;
     state.dirResolved = null;
     state.dirError = null;
     state.dirOpenFailing = false;
@@ -159,7 +166,7 @@ function enable(state, durationMin) {
     state.dirOpenFails = 0;
     state.files = null;
     armTimer(state);
-    return {};
+    return { durationMin: mins };   // 回传生效值（缺省时是 15）供调用方记审计日志
 }
 
 // 停止抓包：清计时器与截止时刻（内存缓冲保留供查看，另有清理途径）；
@@ -175,10 +182,11 @@ function disable(state) {
 // 未启用即拒绝（状态机自身设防；路由层另有 isEnabled 守卫做 enable/extend 语义分叉）
 function extend(state, durationMin) {
     if (!state.enabled) return { error: '抓包未运行' };
-    if (!checkDuration(durationMin)) return { error: 'durationMin 需为正整数分钟' };
-    state.expiresAt = Date.now() + durationMin * 60000;
+    const mins = resolveDuration(durationMin);
+    if (!checkDuration(mins)) return { error: 'durationMin 需为正整数分钟' };
+    state.expiresAt = Date.now() + mins * 60000;
     armTimer(state);
-    return {};
+    return { durationMin: mins };   // 回传生效值（缺省时是 15）供调用方记审计日志
 }
 
 // 订阅者每轮拉取打点：维持内存缓冲的惰性填充窗口
@@ -471,6 +479,7 @@ module.exports = {
     resolveCaptureDir, resolveCaptureDirPath, maskHeaders, fileDateOf, makeName,
     // 状态机区（checkExpiry/armTimer 供测试假计时与缩短窗口重挂）
     createState, enable, disable, extend, checkExpiry, armTimer, isEnabled,
+    DEFAULT_DURATION_MIN,
     noteStreamPoll, pushMem, memMetaSince, getDetail, reqInc, reqDec,
     // 写流水线区（dayStr 供测试对齐文件名日期段）
     ingest, closeCurrent, flushCurrent, cleanupOld, dayStr,

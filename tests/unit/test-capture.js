@@ -119,6 +119,26 @@ describe('抓包状态机', () => {
         }
     });
 
+    it('enable/extend: durationMin 缺席 → 缺省 15 分钟（显式非法值仍 400）', () => {
+        const s = capture.createState();
+        const before = Date.now();
+        const r = capture.enable(s, undefined);
+        assert.ok(!r.error);
+        assert.equal(r.durationMin, 15);                             // 回传生效值供审计日志
+        assert.equal(s.enabled, true);
+        assert.ok(s.expiresAt >= before + 15 * 60000);
+        assert.ok(s.expiresAt <= Date.now() + 15 * 60000);
+        capture.disable(s);
+        // 续期同理：缺席 → 15 分钟
+        const s2 = capture.createState();
+        capture.enable(s2, 5);
+        const r2 = capture.extend(s2, undefined);
+        assert.ok(!r2.error);
+        assert.equal(r2.durationMin, 15);
+        assert.ok(s2.expiresAt > Date.now() + 14 * 60000);
+        capture.disable(s2);
+    });
+
     it('checkExpiry 假计时: 未到期不动; 改过期时刻后自动停并打审计', () => {
         const s = capture.createState();
         capture.enable(s, 5);

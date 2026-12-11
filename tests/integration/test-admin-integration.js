@@ -1209,6 +1209,21 @@ describe('抓包路由与热路径', () => {
         assert.equal(r404.status, 404, '不存在的 id 应 404');
     });
 
+    it('durationMin 缺席 → 缺省 15 分钟（裸 API 不传字段）', async () => {
+        // spec：{durationMin} 开启/续期窗口默认 15 分钟。裸 API 调用不传该字段时
+        // 原实现直接 400（checkDuration(undefined) 为假）——与 spec 不符。
+        const r = await capPost('/_admin/api/capture', {}, `${capAdmin}; ${capSudo}`);
+        assert.equal(r.status, 200, 'durationMin 缺席应按缺省开窗');
+        const body = await r.json();
+        assert.equal(body.ok, true);
+        const delta = body.expiresAt - Date.now();
+        assert.ok(delta > 14 * 60000 && delta <= 15 * 60000,
+            `expiresAt 应约 15 分钟后，实际差 ${delta}ms`);
+        // 收尾：显式停窗（不把 15 分钟窗口泄漏给后续用例）
+        const rOff = await capPost('/_admin/api/capture', { enabled: false }, `${capAdmin}; ${capSudo}`);
+        assert.equal(rOff.status, 200);
+    });
+
     it('端到端: 开窗 → JSON/转换/SSE/admin 请求 → 停止 → 落盘成对/三元组/截断/掩码', async () => {
         const rOn = await capPost('/_admin/api/capture', { durationMin: 1 }, `${capAdmin}; ${capSudo}`);
         assert.equal(rOn.status, 200, '提权后开启抓包应 200');

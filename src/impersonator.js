@@ -848,7 +848,8 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                 ? capture.extend(capState, body.durationMin)
                 : capture.enable(capState, body.durationMin);
             if (r.error) return adminJson(res, 400, { error: r.error });
-            console.log(`[${new Date().toISOString()}] 抓包审计: 窗口${wasEnabled ? '续期' : '开启'} ${body.durationMin} 分钟`);
+            // 审计日志记**生效**时长（缺省时是 15，不是请求里的 undefined）
+            console.log(`[${new Date().toISOString()}] 抓包审计: 窗口${wasEnabled ? '续期' : '开启'} ${r.durationMin} 分钟`);
             return adminJson(res, 200, { ok: true, expiresAt: capState.expiresAt });
         }
         // 强制落盘当前抓包文件：压缩帧收尾 → 该文件变成可读的"已收尾"文件。
