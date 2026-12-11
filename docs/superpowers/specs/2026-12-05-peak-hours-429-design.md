@@ -55,7 +55,7 @@ mapping（入口内特定映射）。三层独立配置，任一层生效即拦�
 - PUT `/_admin/api/endpoints` 写链顺序不变：401 → 403 sudo → 403 未配
   ENDPOINTS_FILE → 409 rev 快速路径 → `saveChain` 串行段（rev 重查 →
   `buildMergedEnv` → `mergeCredentials` → `validateNoDupPath` →
-  `reshapeWhitelist` → 副本上 `buildConfig` 校验）→ `atomicWrite0600` →
+  `reshapeWhitelist` → 副本上 `buildConfig` 校验）→ `atomicWrite0660` →
   `reloadConfig` → rev 推进校验 → 审计。
 - admin.html 原生 JS 无构建；XSS 纪律：外部可控字符串一律 `textContent`。
 - 运行时内存态先例：`capState`（不进配置快照、API 启停即时、重启归零）、

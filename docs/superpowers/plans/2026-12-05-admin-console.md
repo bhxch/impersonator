@@ -216,7 +216,7 @@ it('KEEP_DAYS 清理: 预置过期日期文件被删, 今日不动', async () =>
 
 **Interfaces:**
 - Consumes: `config.buildConfig`（校验）、`admin.maskToken` 形态判定。
-- Produces: `mergeCredentials(submitted, currentEndpoints)` → `{arr}` 或 `{error}`（matchPath 缺省=自身 path 匹配现端点；inbound 字段缺席=保持/null=清除/字符串=设置；提交值匹配掩码形态 `/\*{3,}/` 或含 `'...'` 且尾 4 位重复现掩码 → error 文案）；`reshapeWhitelist(arr)` → 新数组（端点仅 path/protocol/stripPathPrefix/responseModel/maxRetryAfter/default_backend/inboundBearer/inboundApiKey/mappings；映射仅 pattern/target_backend/target_model；matchPath 剥离）；`validateNoDupPath(arr)` → `{warnings:[...]}`（完全重复=error 文案，前缀重叠=warnings）；`atomicWrite0600(filePath, content)`（tmp 同目录 + `writeFileSync(tmp, content, {mode:0o600})` + `renameSync`）；`saveChain(run)`（promise 链串行化，`run(revCheck)` 在执行段调 `revCheck()` 不符则 throw `{code:409}`）。Task 10 消费。
+- Produces: `mergeCredentials(submitted, currentEndpoints)` → `{arr}` 或 `{error}`（matchPath 缺省=自身 path 匹配现端点；inbound 字段缺席=保持/null=清除/字符串=设置；提交值匹配掩码形态 `/\*{3,}/` 或含 `'...'` 且尾 4 位重复现掩码 → error 文案）；`reshapeWhitelist(arr)` → 新数组（端点仅 path/protocol/stripPathPrefix/responseModel/maxRetryAfter/default_backend/inboundBearer/inboundApiKey/mappings；映射仅 pattern/target_backend/target_model；matchPath 剥离）；`validateNoDupPath(arr)` → `{warnings:[...]}`（完全重复=error 文案，前缀重叠=warnings）；`atomicWrite0660(filePath, content)`（tmp 同目录 + `writeFileSync(tmp, content, {mode:0o660})` + 显式 `chmodSync(tmp, 0o660)` + `renameSync`）；`saveChain(run)`（promise 链串行化，`run(revCheck)` 在执行段调 `revCheck()` 不符则 throw `{code:409}`）。Task 10 消费。
 
 - [ ] **Step 1: 失败测试**
 
@@ -238,7 +238,7 @@ it('白名单整形剥离杂字段与 matchPath', () => {
     assert.deepEqual(Object.keys(out[0].mappings[0]), ['pattern','target_backend','target_model']);
 });
 it('path 完全重复 400 文案 / 前缀重叠 warnings', () => { /* '/a' 与 '/a' → error; '/a' 与 '/a/v2' → warnings */ });
-it('atomicWrite0600: 内容落位且权限 0600', () => { /* 写后 statSync.mode&0o777===0o600, 内容一致 */ });
+it('atomicWrite0660: 内容落位且权限 0660', () => { /* 写后 statSync.mode&0o777===0o660, 内容一致 */ });
 ```
 
 - [ ] **Step 2: 失败**；**Step 3: 实现**；**Step 4: PASS** `node --test test-endpoints-store.js`
