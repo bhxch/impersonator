@@ -130,6 +130,14 @@ test('抓包开窗 → 代理请求 → 页 B 卡片/懒加载详情/JSON 查看
     const hugeCard = cards.nth(2);
     await expect(hugeCard).toContainText('*');
 
+    // 归档深链(spec §7.7):元数据带 captureFile(已落盘)→ 卡片行给「归档」入口,
+    // 指向归档浏览页的同一文件。未落盘的记录不给入口。
+    const archLink = cards.first().locator('.cap-row a.btn-sm');
+    await expect(archLink).toHaveCount(1);
+    await expect(archLink).toHaveText('归档');
+    await expect(archLink).toHaveAttribute('href', /^\/_admin\/archive\?file=capture-\d{8}-\d{3}\.zst$/);
+    await expect(archLink).toHaveAttribute('target', '_blank');
+
     // 未提权展开钮解释 title(发现⑮):route 改写 sudoActive=false → config 5s 轮询观测 +
     // stream sudo 翻转检测重绘,重建卡片 disabled 且带 title
     await page.route('**/_admin/api/config', async route => {

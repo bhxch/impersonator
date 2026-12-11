@@ -246,6 +246,21 @@ describe('抓包状态机', () => {
         assert.equal(all.entries[0].durationMs, 5);
     });
 
+    it('memMetaSince: 带 captureFile 的记录投影出该字段（列表页据此给归档深链）', () => {
+        const s = capture.createState();
+        capture.noteStreamPoll(s);
+        capture.pushMem(s, {
+            v: 1, t: 'T1', id: 'a', method: 'POST', path: '/p', status: 200,
+            captureFile: 'capture-20261211-001.zst',
+        });
+        capture.pushMem(s, { v: 1, t: 'T2', id: 'b', method: 'GET', path: '/q', status: 200 });
+        const all = capture.memMetaSince(s, 0);
+        assert.equal(all.entries.length, 2);
+        assert.equal(all.entries[0].captureFile, 'capture-20261211-001.zst');
+        // 未落盘的记录没有该字段 → 不得凭空补出空串（前端据此决定给不给深链）
+        assert.ok(!('captureFile' in all.entries[1]), '未落盘的记录不应带 captureFile 键');
+    });
+
     it('getDetail: 完整记录含 body/headers, 未命中返回 null', () => {
         const s = capture.createState();
         capture.noteStreamPoll(s);
