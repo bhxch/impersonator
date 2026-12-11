@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-06-capture-viewer-design.md` —— 实施时**必须先读该 spec**,本计划是它的执行分解,冲突处以 spec 为准。
 
+> **路径订正(2026-12-06 目录重整)**:本文 `Files:` 段的路径已按 2026-12-06 目录重整核对为当前真实路径(`src/` `tests/` `public/` `deploy/`)。本文写于目录重整之后,路径本就与重整后一致,无需改动;重整前的原始路径见 git 历史。
+
 ---
 
 ## Global Constraints

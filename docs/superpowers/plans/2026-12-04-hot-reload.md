@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-04-hot-reload-design.md`
 
+> **路径订正(2026-12-06 目录重整)**:本文 `Files:` 段的路径已按 2026-12-06 目录重整核对并订正为当前真实路径(`src/` `tests/` `public/` `deploy/`);重整前的原始路径见 git 历史。
+
 ## Global Constraints
 
 - 零 npm 依赖:只 `require` Node 内置模块与 `./converter`、`./admin`。
@@ -36,8 +38,8 @@
 ### Task 1: `config.js` 配置模块(env 解析 + 快照构建)
 
 **Files:**
-- Create: `config.js`
-- Test: `test-reload.js`
+- Create: `src/config.js`
+- Test: `tests/unit/test-reload.js`
 
 **Interfaces:**
 - Consumes: 无(独立模块;`/_admin` 冲突警告等日志直接 console)。
@@ -115,7 +117,7 @@ git commit -m "feat(config): 新增 env 文件解析与配置快照构建模块"
 ### Task 2: impersonator.js 接入配置快照(纯重构,无行为变化)
 
 **Files:**
-- Modify: `impersonator.js`(现行配置段 `:12-88`、admin 路由 `:110-250`、主处理器 `:258-595`)
+- Modify: `src/impersonator.js`(现行配置段 `:12-88`、admin 路由 `:110-250`、主处理器 `:258-595`)
 
 **Interfaces:**
 - Consumes: Task 1 的 `require('./config')`(`buildConfig`、`parseEnvFile`、`mergeEnvFirstWins`)。
@@ -180,8 +182,8 @@ git commit -m "refactor(proxy): 配置改为启动快照与请求级快照,为�
 ### Task 3: SIGHUP 热重载核心(单文件 + 失败保留旧配置)
 
 **Files:**
-- Modify: `impersonator.js`(Task 2 的 `let config` 附近新增重载逻辑)
-- Test: Create `test-reload-integration.js`
+- Modify: `src/impersonator.js`(Task 2 的 `let config` 附近新增重载逻辑)
+- Test: Create `tests/integration/test-reload-integration.js`
 
 **Interfaces:**
 - Consumes: Task 1 的 `mergeEnvFirstWins`/`buildConfig`;Task 2 的 `let config`、`readEnvFiles()`、`cfg` 约定。
@@ -259,7 +261,7 @@ git commit -m "feat(reload): SIGHUP 触发配置热重载,失败保留旧配置"
 ### Task 4: 多文件分层与失败语义集成用例
 
 **Files:**
-- Test: Modify `test-reload-integration.js`(新增独立 describe 块,自带 before/after 与第二个子进程实例,模式同现有"登录失败限流"块)
+- Test: Modify `tests/integration/test-reload-integration.js`(新增独立 describe 块,自带 before/after 与第二个子进程实例,模式同现有"登录失败限流"块)
 
 **Interfaces:**
 - Consumes: Task 3 全部产物(`reloadConfig` 行为、ENV_FILE 列表语义)。
@@ -293,7 +295,7 @@ git commit -m "test(reload): 多文件分层与失败语义集成用例"
 ### Task 5: systemd 单元、env 示例与 README
 
 **Files:**
-- Modify: `impersonator.service`
+- Modify: `deploy/impersonator.service`
 - Modify: `impersonator.env.example`
 - Modify: `README.md`、`README.en.md`(部署信息与管理页面章节)
 

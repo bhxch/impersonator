@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-06-admin-ux-overhaul-design.md`（§编号在下文引用；约束继承 `2026-12-05-admin-console-design.md` §2/§3）。
 
+> **路径订正（2026-12-06 目录重整）**：本文 `Files:` 段的路径已按 2026-12-06 目录重整核对并订正为当前真实路径（`src/` `tests/` `public/` `deploy/`）；重整前的原始路径见 git 历史。
+
 ## Global Constraints（每个任务隐含遵守）
 
 - 零 npm 依赖、无构建链；`admin.html` 单文件多模式；reload 整体重读机制不动（`impersonator.js:43-49,195`）。
@@ -52,8 +54,8 @@
 ### Task 1: 服务端——页面路由 ×2 + stream 响应加 `enabled`/`expiresAt`
 
 **Files:**
-- Modify: `impersonator.js:336`（路由条件）、`impersonator.js:614-623`（stream 响应）
-- Test: `test-admin-integration.js`（`sudoUrl` describe 加路由用例；`capUrl` describe〔:1073 起〕加 stream 字段用例）
+- Modify: `src/impersonator.js:336`（路由条件）、`src/impersonator.js:614-623`（stream 响应）
+- Test: `tests/integration/test-admin-integration.js`（`sudoUrl` describe 加路由用例；`capUrl` describe〔:1073 起〕加 stream 字段用例）
 
 **Interfaces:**
 - Produces: `GET /_admin/log`、`GET /_admin/capture` 返回与 `/_admin` 完全相同的 ADMIN_HTML（`text/html; charset=utf-8`，同响应头）；`GET /_admin/api/capture/stream` 响应体新增 `enabled: boolean`（`capture.isEnabled(capState)`）、`expiresAt: number`（`capState.expiresAt || 0`，毫秒；关闭态 0）。旧字段不动。
@@ -96,7 +98,7 @@ it('capture/stream 含 enabled/expiresAt: 关闭态 false/0, 开启后 true/未�
 ### Task 2: 前端页面分派骨架（config 模式 = 现状；log/capture 模式 = 共享头 + 登录卡 + 占位）
 
 **Files:**
-- Modify: `admin.html`（IIFE 顶部：`ADMIN_MODE`/`data-mode`/title；CSS 显隐规则；`loadConfig` 200 分支的 `ensureLogPoller`/`ensureCapPoller` 调用与 cap 区块 gate 暂不动——本任务只加分派骨架，不迁移区块）
+- Modify: `public/admin.html`（IIFE 顶部：`ADMIN_MODE`/`data-mode`/title；CSS 显隐规则；`loadConfig` 200 分支的 `ensureLogPoller`/`ensureCapPoller` 调用与 cap 区块 gate 暂不动——本任务只加分派骨架，不迁移区块）
 - Create: `tests/e2e/specs/admin-routing.spec.js`
 
 **Interfaces:**
@@ -136,7 +138,7 @@ test('登录后 log/capture 模式出占位、config 模式功能不变', async 
 ### Task 3: 模态基建（openModal/closeModal + a11y + confirmDialog）+ 6 处原生 confirm 清零 + 深浅色遮罩变量
 
 **Files:**
-- Modify: `admin.html`（CSS：`--overlay-bg` 亮 `rgba(0,0,0,0.45)`/暗 `rgba(0,0,0,0.65)`、`.edit-overlay`/`.bulk-bar` 阴影改用变量；JS：命名总表的 `openModal/closeModal/confirmDialog/formSnapshot`；`#confirm-modal` DOM 追加到 body 尾部；替换 `admin.html:1396,1412,1537,1837,1992,2149` 六处 `confirm()`；edit-overlay 的 show/hide 改走基建）
+- Modify: `public/admin.html`（CSS：`--overlay-bg` 亮 `rgba(0,0,0,0.45)`/暗 `rgba(0,0,0,0.65)`、`.edit-overlay`/`.bulk-bar` 阴影改用变量；JS：命名总表的 `openModal/closeModal/confirmDialog/formSnapshot`；`#confirm-modal` DOM 追加到 body 尾部；替换 `admin.html:1396,1412,1537,1837,1992,2149` 六处 `confirm()`；edit-overlay 的 show/hide 改走基建）
 - Test: `tests/e2e/specs/admin-console.spec.js`（serial 末尾追加用例）
 
 **Interfaces:**
@@ -186,7 +188,7 @@ test('深色模式遮罩对比度', async ({ page }) => {
 ### Task 4: 编辑安全网——模态脏快照 + Esc/遮罩确认 + beforeunload 双条件
 
 **Files:**
-- Modify: `admin.html`（三个编辑器 open 函数与 openBackendPeakEditor：openModal 的 `isDirty` 回调 = `formSnapshot(editForm) !== snapshotAtOpen`；`editorModalDirty` 标志随 open/close 置位清除；`refreshUnloadGuard()` 在 `rerender()`（脏判定变化点）与模态开/关处调用）
+- Modify: `public/admin.html`（三个编辑器 open 函数与 openBackendPeakEditor：openModal 的 `isDirty` 回调 = `formSnapshot(editForm) !== snapshotAtOpen`；`editorModalDirty` 标志随 open/close 置位清除；`refreshUnloadGuard()` 在 `rerender()`（脏判定变化点）与模态开/关处调用）
 - Test: `tests/e2e/specs/admin-console.spec.js`（追加 + 启用 Task 3 的 fixme）
 
 **Interfaces:**
@@ -233,7 +235,7 @@ test('beforeunload 双条件:模态有输入拦、干净态不拦', async ({ pag
 ### Task 5: 文案诚实（「应用」+ 落盘注记）+ 保存成功反馈行
 
 **Files:**
-- Modify: `admin.html`（`buildEditActions` okLabel 三值统一为 `应用`；`.edit-card` 底部追加 `<p class="ctrl-note">应用仅写入工作副本，需点工具栏「保存」才写入磁盘</p>`；`#ep-toolbar` 内追加 `#save-ok`（`class="ctrl-note"` ok 色，hidden）；`doSave` 200 分支成功后 `setText(#save-ok, '已保存 ' + new Date().toLocaleTimeString())` 并显示，`rerender()` 检测 `isDirty()` 翻真或 `resetEditState()` 时清除）
+- Modify: `public/admin.html`（`buildEditActions` okLabel 三值统一为 `应用`；`.edit-card` 底部追加 `<p class="ctrl-note">应用仅写入工作副本，需点工具栏「保存」才写入磁盘</p>`；`#ep-toolbar` 内追加 `#save-ok`（`class="ctrl-note"` ok 色，hidden）；`doSave` 200 分支成功后 `setText(#save-ok, '已保存 ' + new Date().toLocaleTimeString())` 并显示，`rerender()` 检测 `isDirty()` 翻真或 `resetEditState()` 时清除）
 - Test: `tests/e2e/specs/admin-console.spec.js`（追加用例；`UI 新增端点并保存` 用例补一条成功反馈断言）
 
 - [ ] **Step 1: 写失败 e2e**
@@ -264,7 +266,7 @@ test('模态按钮叫「应用」且注记未落盘;保存后出成功反馈', a
 ### Task 6: 徽标三态 + 首载不闪 + 登录 429 接线 + e2e helper 提取
 
 **Files:**
-- Modify: `admin.html`（`renderBadge` 判定序：`!sudoEnabled || !endpointsFileAvailable` → 只读/badge-accent；`sudoEnabled && endpointsFileAvailable && !sudoLive()` → `可编辑·未提权`/badge-warn；`sudoLive()` → `已提权·剩余 mm:ss`/badge-ok。HTML 中 `#sudo-badge` 初始文本 `…`；loginForm submit 加 429 分支 `setError(loginError, '尝试过多，' + (res.data && res.data.retryAfter ? res.data.retryAfter : '?') + 's 后重试')`——服务端 `verifyPasswordGate`（impersonator.js:282）确有 429+retryAfter）
+- Modify: `public/admin.html`（`renderBadge` 判定序：`!sudoEnabled || !endpointsFileAvailable` → 只读/badge-accent；`sudoEnabled && endpointsFileAvailable && !sudoLive()` → `可编辑·未提权`/badge-warn；`sudoLive()` → `已提权·剩余 mm:ss`/badge-ok。HTML 中 `#sudo-badge` 初始文本 `…`；loginForm submit 加 429 分支 `setError(loginError, '尝试过多，' + (res.data && res.data.retryAfter ? res.data.retryAfter : '?') + 's 后重试')`——服务端 `verifyPasswordGate`（impersonator.js:282）确有 429+retryAfter）
 - Create: `tests/e2e/helpers/ui.js`
 - Modify: `tests/e2e/specs/admin-console.spec.js`、`tests/e2e/specs/peak-gating.spec.js`（两文件本地 `loginAndSudo` 删除，改 require helper；首个「徽标三态」用例改用新文案并补 route 改写只读态）
 
@@ -296,7 +298,7 @@ test('徽标只读态(route 改写 sudoEnabled=false)', async ({ page }) => {
 ### Task 7: 顶栏 + Playground 模态化
 
 **Files:**
-- Modify: `admin.html`（header 追加 `#btn-playground` 按钮；`#playground-modal` overlay（`.edit-overlay` 结构）内盛现 Playground 区块内容整体（`#pg-*` ID 原样搬入）；原 `<h2>Playground</h2>` 区块删除；`doResolve/renderResolve/fillEndpointSelect` 逻辑不动，`openPlayground()`：`fillEndpointSelect(serverEndpoints)`（服务端已保存态，spec §5.2——消解发现⑥）→ `openModal(#playground-modal, {initialFocus: pgEndpoint})`；模态内 `pg-error`/`pg-result` 随每次 open 重置）
+- Modify: `public/admin.html`（header 追加 `#btn-playground` 按钮；`#playground-modal` overlay（`.edit-overlay` 结构）内盛现 Playground 区块内容整体（`#pg-*` ID 原样搬入）；原 `<h2>Playground</h2>` 区块删除；`doResolve/renderResolve/fillEndpointSelect` 逻辑不动，`openPlayground()`：`fillEndpointSelect(serverEndpoints)`（服务端已保存态，spec §5.2——消解发现⑥）→ `openModal(#playground-modal, {initialFocus: pgEndpoint})`；模态内 `pg-error`/`pg-result` 随每次 open 重置）
 - Test: `tests/e2e/specs/admin-console.spec.js`（追加）
 
 - [ ] **Step 1: 写失败 e2e**
@@ -322,7 +324,7 @@ test('Playground 模态:打开现拉端点、解析映射生效', async ({ page 
 ### Task 8: 提权/抓包控制模态化 + 顶栏观测链接 + 抓包运行徽标
 
 **Files:**
-- Modify: `admin.html`（`#sudo-card` 整体删除；header 追加 `#btn-sudo`（`state.sudoEnabled` 才显示）、`#btn-capture`（`state.captureAvailable` 才显示）、`#capture-badge`、`#link-log`/`#link-capture`（`<a href="/_admin/log" target="_blank">` 等）；`#sudo-modal`（`#sudo-form/#sudo-password/#sudo-error` 搬入，`#sudo-submit` submit）/`#capture-modal`（`#capture-minutes/#capture-start/#capture-stop/#capture-status/#capture-note/#capture-error` 搬入 + 标题「抓包」）两个 overlay；`showSudoForm()` 改名 `openSudoModal()`（fetchJSON 403-sudo 挂钩、detail 403 调用点同步）；`renderCapture` 的状态行写 `#capture-status`（模态内）与 `#capture-badge`（顶栏，运行中显示「抓包中·剩余 mm:ss」，停止即 hidden）；`renderBadge` 后的 `renderSudo` 改为按钮显隐逻辑）
+- Modify: `public/admin.html`（`#sudo-card` 整体删除；header 追加 `#btn-sudo`（`state.sudoEnabled` 才显示）、`#btn-capture`（`state.captureAvailable` 才显示）、`#capture-badge`、`#link-log`/`#link-capture`（`<a href="/_admin/log" target="_blank">` 等）；`#sudo-modal`（`#sudo-form/#sudo-password/#sudo-error` 搬入，`#sudo-submit` submit）/`#capture-modal`（`#capture-minutes/#capture-start/#capture-stop/#capture-status/#capture-note/#capture-error` 搬入 + 标题「抓包」）两个 overlay；`showSudoForm()` 改名 `openSudoModal()`（fetchJSON 403-sudo 挂钩、detail 403 调用点同步）；`renderCapture` 的状态行写 `#capture-status`（模态内）与 `#capture-badge`（顶栏，运行中显示「抓包中·剩余 mm:ss」，停止即 hidden）；`renderBadge` 后的 `renderSudo` 改为按钮显隐逻辑）
 - Modify: `tests/e2e/helpers/ui.js`（`loginAndSudo` 函数体改：`#btn-sudo` click → 模态内 `#sudo-password` fill → `#sudo-modal button[type=submit]` click）
 - Modify: `tests/e2e/specs/admin-console.spec.js`（抓包开窗用例改为：`#btn-capture` → 模态 → fill minutes → start）
 
@@ -338,7 +340,7 @@ test('Playground 模态:打开现拉端点、解析映射生效', async ({ page 
 ### Task 9: 日志页迁移与增强（`/_admin/log`）
 
 **Files:**
-- Modify: `admin.html`（`#log-block` 移出 `#page-content` 至 body 直下（mode CSS 已 gating）；`initLogPage()`：共享 boot（header/登录卡 wiring；**log 模式下 `#sudo-badge` 隐藏**——该页无 sudo 门禁功能，spec §5.3）+ 现日志区块全部逻辑（logEntries/轮询/筛选/暂停/清屏）迁入——config 模式的 `ensureLogPoller` 调用点删除、日志相关 DOM 事件接线移入 initLogPage；增强：布局 `#log-block { display:flex; flex-direction:column; height:100vh; }`、`.log-stream { flex:1; max-height:none; }`；筛选行重组：级别组尾 `#log-lvl-all`、类型组尾 `#log-type-all`（btn-sm，点击 = 全组勾/全不消切换）；`#log-search` 文本框并入 `passesFilter`（msg 子串）；`logTimeText` 输出 `MM-DD HH:MM:SS`；localStorage `impersonator.log.filters`（JSON：levels/types/search/autoScroll；读写均 try/catch 静默降级）；401 统一：`pollLogs` 401 → 停表 + 显示共享登录卡，登录成功回调重启 `ensureLogPoller` 并 `pollLogs()`）
+- Modify: `public/admin.html`（`#log-block` 移出 `#page-content` 至 body 直下（mode CSS 已 gating）；`initLogPage()`：共享 boot（header/登录卡 wiring；**log 模式下 `#sudo-badge` 隐藏**——该页无 sudo 门禁功能，spec §5.3）+ 现日志区块全部逻辑（logEntries/轮询/筛选/暂停/清屏）迁入——config 模式的 `ensureLogPoller` 调用点删除、日志相关 DOM 事件接线移入 initLogPage；增强：布局 `#log-block { display:flex; flex-direction:column; height:100vh; }`、`.log-stream { flex:1; max-height:none; }`；筛选行重组：级别组尾 `#log-lvl-all`、类型组尾 `#log-type-all`（btn-sm，点击 = 全组勾/全不消切换）；`#log-search` 文本框并入 `passesFilter`（msg 子串）；`logTimeText` 输出 `MM-DD HH:MM:SS`；localStorage `impersonator.log.filters`（JSON：levels/types/search/autoScroll；读写均 try/catch 静默降级）；401 统一：`pollLogs` 401 → 停表 + 显示共享登录卡，登录成功回调重启 `ensureLogPoller` 并 `pollLogs()`）
 - Create: `tests/e2e/specs/admin-log.spec.js`
 - Modify: `tests/e2e/specs/admin-console.spec.js`（「日志条目流渲染映射日志」用例删除——迁移至新 spec）
 
@@ -397,7 +399,7 @@ test('401 中断 → 登录卡 → 原地恢复轮询不双起', async ({ page }
 ### Task 10: 请求流页迁移（`/_admin/capture`）+ startConfigPoller + 空态两支
 
 **Files:**
-- Modify: `admin.html`（`#cap-block` 移出 `#page-content`；`initCapturePage()`：`startConfigPoller(5000, onUpdate)`（boot 一次 + 5s 慢轮询；`onUpdate` 刷新 `#sudo-badge` 与空态分支）+ 现请求流逻辑迁入（capEntries/stream 轮询/detail/虚拟滚动）；`pollCapture` 消费 `res.data.enabled/expiresAt`：enabled → `#cap-status`「运行中·剩余 mm:ss」(本地推算)与顶栏 `#capture-badge`；disabled → 停流渲染、空态文案分支：`state.captureAvailable === false` → 「服务端未配置 CAPTURE_DIR，无法开启抓包」（无链接）；否则 → 「抓包未开启——到配置页顶栏『抓包』开启」+ `#link-config`（`<a href="/_admin" target="_blank">`，本页新增）；`btn.disabled = !sudoLive()` 处补 `title='需提权后查看完整报文'`；config 模式 `ensureCapPoller/renderCaptureStreamGate` 调用与 `#cap-block` 原位删除；提权成功后 `refreshNow()`（复用 Task 8 的 openSudoModal 成功回调）
+- Modify: `public/admin.html`（`#cap-block` 移出 `#page-content`；`initCapturePage()`：`startConfigPoller(5000, onUpdate)`（boot 一次 + 5s 慢轮询；`onUpdate` 刷新 `#sudo-badge` 与空态分支）+ 现请求流逻辑迁入（capEntries/stream 轮询/detail/虚拟滚动）；`pollCapture` 消费 `res.data.enabled/expiresAt`：enabled → `#cap-status`「运行中·剩余 mm:ss」(本地推算)与顶栏 `#capture-badge`；disabled → 停流渲染、空态文案分支：`state.captureAvailable === false` → 「服务端未配置 CAPTURE_DIR，无法开启抓包」（无链接）；否则 → 「抓包未开启——到配置页顶栏『抓包』开启」+ `#link-config`（`<a href="/_admin" target="_blank">`，本页新增）；`btn.disabled = !sudoLive()` 处补 `title='需提权后查看完整报文'`；config 模式 `ensureCapPoller/renderCaptureStreamGate` 调用与 `#cap-block` 原位删除；提权成功后 `refreshNow()`（复用 Task 8 的 openSudoModal 成功回调）
 - Create: `tests/e2e/specs/admin-capture.spec.js`
 - Modify: `tests/e2e/specs/admin-console.spec.js`（「抓包开窗 → 页 B…」大用例整体迁移至新 spec——开启走 capture 模态，断言段 `page.goto('/_admin/capture')` 后原样保留）
 
@@ -450,7 +452,7 @@ test('详情展开需提权:禁用态有解释 title', async ({ page }) => {
 ### Task 11: 端点区交互——筛选含 path + 全选语义 + 箭头 a11y/触控 + 表格换行 + bulk-bar 自适应
 
 **Files:**
-- Modify: `admin.html`（`rowMatches` 拆 `cardMatches(ep, ft)`（path/pattern/target_model 任一含）与 `rowMatches`（行级，原样）；`renderEndpointsEdit`：`ft && !cardMatches` 才隐藏卡，行高亮仍 `rowMatches`；计数文案 `'命中 N 卡 / M 行'`；placeholder → `筛选 path / pattern / target_model…`；「全选匹配项」保持按 `rowMatches` 逐行选中（语义不变，spec §5.5：path 命中只影响可见性）；`actionBtn` 增可选 ariaLabel 参数，↑/↓ 按钮传「上移该端点」等；`.btn-sm { min-height: 28px; }`；映射表 `td` 分列：pattern/target_model 列加 class `cell-wrap`（`white-space:normal; word-break:break-all`），表头不变；bulk-bar 自适应：`renderBulkBar` 显示时 `container.style.paddingBottom = (bulkBar.offsetHeight + 24) + 'px'`，隐藏时恢复 110px（`ResizeObserver` 监听 bulk-bar 尺寸变化重算））
+- Modify: `public/admin.html`（`rowMatches` 拆 `cardMatches(ep, ft)`（path/pattern/target_model 任一含）与 `rowMatches`（行级，原样）；`renderEndpointsEdit`：`ft && !cardMatches` 才隐藏卡，行高亮仍 `rowMatches`；计数文案 `'命中 N 卡 / M 行'`；placeholder → `筛选 path / pattern / target_model…`；「全选匹配项」保持按 `rowMatches` 逐行选中（语义不变，spec §5.5：path 命中只影响可见性）；`actionBtn` 增可选 ariaLabel 参数，↑/↓ 按钮传「上移该端点」等；`.btn-sm { min-height: 28px; }`；映射表 `td` 分列：pattern/target_model 列加 class `cell-wrap`（`white-space:normal; word-break:break-all`），表头不变；bulk-bar 自适应：`renderBulkBar` 显示时 `container.style.paddingBottom = (bulkBar.offsetHeight + 24) + 'px'`，隐藏时恢复 110px（`ResizeObserver` 监听 bulk-bar 尺寸变化重算））
 - Test: `tests/e2e/specs/admin-console.spec.js`（追加）
 
 - [ ] **Step 1: 写失败 e2e**
@@ -488,7 +490,7 @@ test('箭头按钮 a11y 与 bulk-bar 动态避让', async ({ page, browser }) =>
 ### Task 12: 杂项收尾（h2 层级 + jv-lit 配色 + README）+ 全量回归
 
 **Files:**
-- Modify: `admin.html`（`h2 { font-size: 16px; color: var(--fg); letter-spacing: normal; }`（仅 `#page-content` 内的区块标题，auth-card h2 已覆写不受影响）；`.jv-lit { color: var(--muted); }`；`<title>Impersonator 控制台</title>` 静态基准（Task 2 已按模式覆写 `document.title`））
+- Modify: `public/admin.html`（`h2 { font-size: 16px; color: var(--fg); letter-spacing: normal; }`（仅 `#page-content` 内的区块标题，auth-card h2 已覆写不受影响）；`.jv-lit { color: var(--muted); }`；`<title>Impersonator 控制台</title>` 静态基准（Task 2 已按模式覆写 `document.title`））
 - Modify: `README.md` / `README.en.md`（管理页章节补两行：`/_admin/log` 日志页、`/_admin/capture` 请求流页 URL 与职责）
 
 - [ ] **Step 1: 写失败 e2e**（admin-console.spec.js 追加一个轻用例：）

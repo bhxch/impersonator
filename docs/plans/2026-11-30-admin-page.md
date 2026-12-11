@@ -13,13 +13,15 @@
 - 每个 Task 结束单独 commit（Angular 规范）
 - 代理主逻辑（[A]~[F] 段）一律不动，管理分支必须在其之前 return
 
+> **路径订正（2026-12-06 目录重整）**：本文 `Files:` 段的路径已按 2026-12-06 目录重整核对并订正为当前真实路径（`src/` `tests/` `public/` `deploy/`）；重整前的原始路径见 git 历史。
+
 ---
 
 ### Task 1: admin.js — token 脱敏函数（TDD）
 
 **Files:**
-- Create: `admin.js`
-- Create: `test-admin.js`
+- Create: `src/admin.js`
+- Create: `tests/unit/test-admin.js`
 
 **Step 1: 写失败测试**
 
@@ -109,8 +111,8 @@ git commit -m "feat(admin): 新增 token 掩码展示函数（JWT 分段感知�
 ### Task 2: admin.js — JWT 会话签发/校验（TDD）
 
 **Files:**
-- Modify: `admin.js`
-- Modify: `test-admin.js`
+- Modify: `src/admin.js`
+- Modify: `tests/unit/test-admin.js`
 
 **Step 1: 写失败测试**
 
@@ -217,9 +219,9 @@ git commit -m "feat(admin): 新增 HS256 会话 JWT 签发与校验"
 ### Task 3: admin.js — 配置脱敏 + playground 解析（TDD）
 
 **Files:**
-- Modify: `admin.js`
-- Modify: `test-admin.js`
-- Modify: `impersonator.js`（仅将本地 `resolveMapping` 换为 require admin.js 导出，消灭重复实现）
+- Modify: `src/admin.js`
+- Modify: `tests/unit/test-admin.js`
+- Modify: `src/impersonator.js`（仅将本地 `resolveMapping` 换为 require admin.js 导出，消灭重复实现）
 
 **Step 1: 写失败测试**
 
@@ -409,7 +411,7 @@ git commit -m "feat(admin): 配置脱敏视图与 playground 映射解析，reso
 ### Task 4: impersonator.js — /_admin 路由集成
 
 **Files:**
-- Modify: `impersonator.js`
+- Modify: `src/impersonator.js`
 - Create: 无（复用 admin.js）
 
 **实现要点（无单测，集成测试在 Task 6）：**
@@ -524,7 +526,7 @@ git commit -m "feat(admin): 主服务内嵌 /_admin 只读管理路由与 JWT �
 ### Task 5: admin.html 管理页面
 
 **Files:**
-- Create: `admin.html`
+- Create: `public/admin.html`
 
 **页面契约（实现约束）：**
 
@@ -555,7 +557,7 @@ git commit -m "feat(admin): 新增只读配置管理页面与 playground 前端"
 ### Task 6: 集成测试脚本
 
 **Files:**
-- Create: `test-admin-integration.js`
+- Create: `tests/integration/test-admin-integration.js`
 
 **实现（node:test，spawn 子进程跑真实服务）：**
 
@@ -696,6 +698,9 @@ git commit -m "docs: 补充管理页面与 ADMIN_PASSWORD 使用说明"
 ```bash
 node --test test-admin.js && node --test test-admin-integration.js && node --test test-converter.js
 ```
+
+> 路径订正（2026-12-06 目录重整）：上述命令的当前真实路径为
+> `node --test tests/unit/test-admin.js && node --test tests/integration/test-admin-integration.js && node --test tests/unit/test-converter.js`。
 
 - [ ] 三套测试全绿
 - [ ] `curl` 复核：config 响应不含任何完整 token

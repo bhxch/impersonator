@@ -10,6 +10,8 @@
 
 > 记录来源：19 个任务各自的任务级审查 + 一轮整支终审（opus）。终审把 99 条过程遗留项做了分流；本文只保留**仍然可操作**的那些，其余（约 68 条为措辞/测试夹具/极窄形态/已被 spec 覆盖的取舍）不再逐条列出——它们散在 git 历史里，每个任务对应一个提交。
 
+> **路径订正（2026-12-06 目录重整）**：本文引用的文件路径已按 2026-12-06 目录重整核对为当前真实路径（`src/` `tests/` `public/` `deploy/`）。本文写于目录重整之后，路径本就与重整后一致，无需改动；重整前的原始路径见 git 历史。
+
 **状态列**：`待办` = 仍成立；`已修` = 已在本轮补上（附提交号）。本文随修复进度更新——修完的条目保留在表里并标注，不静默删除，避免"清单被清空"看起来像"问题不存在"。
 
 ---
@@ -89,7 +91,7 @@
 
 - **A12**：已由 `2431434`（`fix(capture): 体积预估计入客户端侧 body`）修掉——`estSize` 现含 `cliBytes`（`src/capture.js:413`）。该修复的提交时间早于本文档首次提交 18 分钟，本文原记于修复之前。
 - **B7**：全文检索已无「语义勿改」「Task 15 现状」措辞；`admin.html:4113` 现注释为「非 JSON 或超限按原文。全链路 try/catch」，与代码一致。
-- **B8**：逐提交回查 `admin-capture-archive.spec.js` 的全部历史（`b802fd4` 起），用到 `flushed` 的用例**每一条都自播种**（`seedArchiveFile()` / `seedOneRecord()`）；各 spec 之间无 `require` 互引，不存在跨 spec 播种依赖。
+- **B8**：逐提交回查 `tests/e2e/specs/admin-capture-archive.spec.js` 的全部历史（`b802fd4` 起），用到 `flushed` 的用例**每一条都自播种**（`seedArchiveFile()` / `seedOneRecord()`）；各 spec 之间无 `require` 互引，不存在跨 spec 播种依赖。
 - **B9**：`buildBodySection(label, text, rec, side, truncated, from)` 已在 `38d504b` 改名；families.js / json-scan.js 剩余单字母形参（`c`/`i`/`s`/`v`/`ev`）语义与用途一致。
 
 另订正一处位置记错：**A13 原记 `src/capture.js`，实为 `public/admin.html`** 的 `buildJsonBodyPanel` ① 档分支。

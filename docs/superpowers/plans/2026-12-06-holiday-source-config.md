@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-06-holiday-source-config-design.md`(执行者须同读)
 
+> **路径订正(2026-12-06 目录重整)**:本文 `Files:` 段的路径已按 2026-12-06 目录重整核对并订正为当前真实路径(`src/` `tests/` `public/` `deploy/`);重整前的原始路径见 git 历史。
+
 ## Global Constraints
 
 - 零新增 npm 依赖;holidays.js 允许新增 `require('fs')`/`require('path')`(stdlib)。
@@ -32,8 +34,8 @@
 ### Task 1: holidays.js 多源工厂 + pending 语义
 
 **Files:**
-- Modify: `holidays.js`(工厂整体重构;`parseYearPayload`/`isOffDay`/`ensureYears`/`refreshYears` 不动)
-- Test: `test-holidays.js`(改写 createHolidayCalendar 块)
+- Modify: `src/holidays.js`(工厂整体重构;`parseYearPayload`/`isOffDay`/`ensureYears`/`refreshYears` 不动)
+- Test: `tests/unit/test-holidays.js`(改写 createHolidayCalendar 块)
 
 **Interfaces:**
 - Consumes: 无(本任务自足;`parseYearPayload` 现有导出不变)
@@ -87,8 +89,8 @@ git commit -m "feat(holidays): 数据源多源按序回退 + 次年未公布 pen
 ### Task 2: config.js 解析 HOLIDAY_CN_SOURCE
 
 **Files:**
-- Modify: `config.js`(顶部 require `HOLIDAY_CN_URL`;新增解析函数;`buildConfig` 快照)
-- Test: `test-reload.js`(新增 describe 块)
+- Modify: `src/config.js`(顶部 require `HOLIDAY_CN_URL`;新增解析函数;`buildConfig` 快照)
+- Test: `tests/unit/test-reload.js`(新增 describe 块)
 
 **Interfaces:**
 - Consumes: Task 1 的 `HOLIDAY_CN_URL`(`require('./holidays')`,无循环引用)
@@ -139,8 +141,8 @@ git commit -m "feat(config): 新增 HOLIDAY_CN_SOURCE 多源解析校验
 ### Task 3: impersonator.js 接线(持有者 + reload 重建 + 日志分级)
 
 **Files:**
-- Modify: `impersonator.js`(:110 配置构建后、:135 reloadConfig、:424/:534/:584/:881 调用点、:1236-1254 tick)
-- Test: `test-reload-integration.js`(新增用例)
+- Modify: `src/impersonator.js`(:110 配置构建后、:135 reloadConfig、:424/:534/:584/:881 调用点、:1236-1254 tick)
+- Test: `tests/integration/test-reload-integration.js`(新增用例)
 
 **Interfaces:**
 - Consumes: Task 1 `createHolidayCalendar(sources)`;Task 2 `config.holidaySource.{sources,raw}`
@@ -191,7 +193,7 @@ reload 比对 holidaySource.raw,变更重建空实例并立即异步拉取
 ### Task 4: admin.html 数据源/pending/lastError 展示
 
 **Files:**
-- Modify: `admin.html`(峰值面板 HTML `:429-446`、`loadConfig` `:2609-2610` 附近、区块 13 `:4050` 附近新增渲染函数)
+- Modify: `public/admin.html`(峰值面板 HTML `:429-446`、`loadConfig` `:2609-2610` 附近、区块 13 `:4050` 附近新增渲染函数)
 - Test: `tests/e2e/specs/admin-console.spec.js`(新增断言)
 
 **Interfaces:**

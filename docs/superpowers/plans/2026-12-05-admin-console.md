@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-05-admin-console-design.md`（20 节完整版，含 11–20 节拍板记录——本计划的语义来源，冲突时以 spec 为准）
 
+> **路径订正（2026-12-06 目录重整）**：本文 `Files:` 段的路径已按 2026-12-06 目录重整核对并订正为当前真实路径（`src/` `tests/` `public/` `deploy/`）；重整前的原始路径见 git 历史。
+
 ## Global Constraints
 
 - 零 npm 依赖、纯 CommonJS、无构建链；服务经 Bun 运行（`impersonator.service`）。
@@ -37,8 +39,8 @@
 ### Task 1: config.js 扩展——SENSITIVE_KEYS 与 buildConfig 新字段
 
 **Files:**
-- Modify: `config.js`（SENSITIVE_KEYS 行 7、buildConfig 97-174）
-- Test: `test-reload.js`（现有 buildConfig describe 内追加）
+- Modify: `src/config.js`（SENSITIVE_KEYS 行 7、buildConfig 97-174）
+- Test: `tests/unit/test-reload.js`（现有 buildConfig describe 内追加）
 
 **Interfaces:**
 - Produces: `SENSITIVE_KEYS` 含 `'ENDPOINTS_FILE','SUDO_PASSWORD','CAPTURE_DIR'`；`buildConfig(env)` 返回新增 `admin.sudoPassword`（string，缺省 `''`）、`log.bufferSize`（number）、`capture = { dir, maxBody, maxFileSize, keepDays }`。后续所有任务从 `cfg.capture`、`cfg.log.bufferSize`、`cfg.admin.sudoPassword` 读配置。
@@ -74,8 +76,8 @@ it('敏感键扩充: ENDPOINTS_FILE/SUDO_PASSWORD/CAPTURE_DIR 第二文件即拒
 ### Task 2: admin.js sudo 会话
 
 **Files:**
-- Modify: `admin.js`（sessionKey 附近新增，module.exports 追加）
-- Test: `test-admin.js`
+- Modify: `src/admin.js`（sessionKey 附近新增，module.exports 追加）
+- Test: `tests/unit/test-admin.js`
 
 **Interfaces:**
 - Produces: `sudoKey(password)`（sha256 of `impersonator-sudo:<password>`）、`issueSudo(password, ttlSec=900)` → JWT（payload `{iat, exp, sudo:true}`）、`verifySudo(token, password)` → boolean（验签 + exp + `sudo===true`）。Task 9/10 路由消费。
@@ -105,8 +107,8 @@ describe('sudo 会话', () => {
 ### Task 3: logbuf.js 环形日志缓冲
 
 **Files:**
-- Create: `logbuf.js`
-- Test: `test-logbuf.js`（新）
+- Create: `src/logbuf.js`
+- Test: `tests/unit/test-logbuf.js`（新）
 
 **Interfaces:**
 - Produces: `logbuf.install(bufferSize)`（monkey-patch `console.log/warn/error`：先 `util.format` 组串 push `{seq, t(ISO), level, msg}` 再调原函数；返回句柄）与 `logbuf.entries(since)` → `{entries: [seq>since 条目], lastSeq}`、`logbuf.reset(bufferSize)`（reload 后调容量变更）。Task 9 路由、Task 11 reload 接线消费。
@@ -128,8 +130,8 @@ it('reset 换容量', () => { /* install(5)→reset(2)→打 3 条→entries(0) 
 ### Task 4: capture.js 纯函数——目录探测 / header 掩码 / 文件名日期
 
 **Files:**
-- Create: `capture.js`（本任务只含纯函数区）
-- Test: `test-capture.js`（新）
+- Create: `src/capture.js`（本任务只含纯函数区）
+- Test: `tests/unit/test-capture.js`（新）
 
 **Interfaces:**
 - Produces: `resolveCaptureDir(dirEnv)` → `{dir}`（mkdirSync recursive 0700 成功）或 `{error}`（尾段探测：basename 恰为 `impersonator` → 用之；否则 `<dirEnv>/impersonator`；**不落盘不调用时零副作用**——此函数仅在 enable/首次落盘时调用）；`maskHeaders(flatArr)` → 新扁平数组（小写匹配 authorization/x-api-key/proxy-authorization/cookie/set-cookie 的**值**走 `admin.maskToken(v,'...')`，其余原样，保序）；`fileDateOf(name)` → `'YYYYMMDD'|null`（解析 `capture-YYYYMMDD-NNN.*` 第 9–16 位）；`makeName(day, seq)` → `capture-${day}-${String(seq).padStart(3,'0')}.zst`。Task 5/6/12 消费。
@@ -170,8 +172,8 @@ it('fileDateOf/makeName', () => {
 ### Task 5: capture.js 状态机——定时窗口 / 惰性内存缓冲 / 在途计数
 
 **Files:**
-- Modify: `capture.js`（追加状态区）
-- Test: `test-capture.js`
+- Modify: `src/capture.js`（追加状态区）
+- Test: `tests/unit/test-capture.js`
 
 **Interfaces:**
 - Consumes: Task 4 纯函数。
@@ -184,8 +186,8 @@ it('fileDateOf/makeName', () => {
 ### Task 6: capture.js 写盘链——压缩流 / 有界队列 / 滚动 / 清理
 
 **Files:**
-- Modify: `capture.js`
-- Test: `test-capture.js` + 集成留 Task 12
+- Modify: `src/capture.js`
+- Test: `tests/unit/test-capture.js` + 集成留 Task 12
 
 **Interfaces:**
 - Consumes: Task 4/5 全部。
@@ -209,8 +211,8 @@ it('KEEP_DAYS 清理: 预置过期日期文件被删, 今日不动', async () =>
 ### Task 7: endpoints-store.js——合并 / 白名单 / 原子写 / 串行链
 
 **Files:**
-- Create: `endpoints-store.js`
-- Test: `test-endpoints-store.js`（新）
+- Create: `src/endpoints-store.js`
+- Test: `tests/unit/test-endpoints-store.js`（新）
 
 **Interfaces:**
 - Consumes: `config.buildConfig`（校验）、`admin.maskToken` 形态判定。
@@ -245,8 +247,8 @@ it('atomicWrite0600: 内容落位且权限 0600', () => { /* 写后 statSync.mod
 ### Task 8: impersonator.js——ENDPOINTS_FILE 分层 + rev + reload 集成
 
 **Files:**
-- Modify: `impersonator.js`（readEnvFiles 旁新增 `readEndpointsFile`、启动块、reloadConfig、`MAX_BODY_SIZE` 10MB→100MB、模块级 rev）
-- Test: `test-reload-integration.js`（扩展）
+- Modify: `src/impersonator.js`（readEnvFiles 旁新增 `readEndpointsFile`、启动块、reloadConfig、`MAX_BODY_SIZE` 10MB→100MB、模块级 rev）
+- Test: `tests/integration/test-reload-integration.js`（扩展）
 
 **Interfaces:**
 - Consumes: Task 1 的 SENSITIVE_KEYS。
@@ -271,8 +273,8 @@ it('MAX_BODY_SIZE=100MB: 11MB 请求体不再 413', async () => { /* POST 11MB J
 ### Task 9: 管理路由第一批——GET config 扩展 + POST sudo + GET logs
 
 **Files:**
-- Modify: `impersonator.js`（handleAdminRequest 内、reloadConfig 接 logbuf、启动接 `logbuf.install`）
-- Test: `test-admin-integration.js`（扩展）
+- Modify: `src/impersonator.js`（handleAdminRequest 内、reloadConfig 接 logbuf、启动接 `logbuf.install`）
+- Test: `tests/integration/test-admin-integration.js`（扩展）
 
 **Interfaces:**
 - Consumes: Task 1/2/3/8。
@@ -294,8 +296,8 @@ it('logs: 无会话 401, 有会话返回 entries/lastSeq 且 seq 单调', async 
 ### Task 10: PUT /_admin/api/endpoints——保存全链
 
 **Files:**
-- Modify: `impersonator.js`（路由 + 模块级保存串行链）
-- Test: `test-admin-integration.js`（扩展）
+- Modify: `src/impersonator.js`（路由 + 模块级保存串行链）
+- Test: `tests/integration/test-admin-integration.js`（扩展）
 
 **Interfaces:**
 - Consumes: Task 7 全部 + Task 8 rev + Task 9 sudo。
@@ -319,8 +321,8 @@ it('PUT: 现有 ep.json 预置坏 JSON 后保存仍自愈成功', async () => { 
 ### Task 11: 抓包路由与热路径接线——POST capture / stream / detail / tee
 
 **Files:**
-- Modify: `impersonator.js`（createServer 内挂 capture 钩子 + 三个 GET/POST 路由；`capture.js` 如需补 ingest 的 req/res 侧组装入参在此对齐）
-- Test: `test-admin-integration.js` + `test-reload-integration.js`（SSE 场景复用 echo 上游 `/sse`）
+- Modify: `src/impersonator.js`（createServer 内挂 capture 钩子 + 三个 GET/POST 路由；`src/capture.js` 如需补 ingest 的 req/res 侧组装入参在此对齐）
+- Test: `tests/integration/test-admin-integration.js` + `tests/integration/test-reload-integration.js`（SSE 场景复用 echo 上游 `/sse`）
 
 **Interfaces:**
 - Consumes: Task 5/6 状态机与写盘链。
@@ -346,7 +348,7 @@ it('/_admin 请求不入抓包', async () => { /* 开着抓包调管理 API → 
 ### Task 12: 前端——sudo 提权 / 徽标 / 抓包开关（admin.html）
 
 **Files:**
-- Modify: `admin.html`（内联 JS/CSS 追加；reload 后整页重读故无状态迁移问题）
+- Modify: `public/admin.html`（内联 JS/CSS 追加；reload 后整页重读故无状态迁移问题）
 
 **Interfaces:**
 - Consumes: Task 9/11 全部 API。
@@ -359,7 +361,7 @@ it('/_admin 请求不入抓包', async () => { /* 开着抓包调管理 API → 
 ### Task 13: 前端——端点/映射编辑 + 批量操作 + 保存
 
 **Files:**
-- Modify: `admin.html`
+- Modify: `public/admin.html`
 
 **Interfaces:**
 - Consumes: Task 10 PUT 语义（matchPath/三态凭据/rev）。
@@ -372,7 +374,7 @@ it('/_admin 请求不入抓包', async () => { /* 开着抓包调管理 API → 
 ### Task 14: 前端——日志双页之条目流
 
 **Files:**
-- Modify: `admin.html`
+- Modify: `public/admin.html`
 
 **Interfaces:**
 - Consumes: Task 9 logs API。
@@ -383,7 +385,7 @@ it('/_admin 请求不入抓包', async () => { /* 开着抓包调管理 API → 
 ### Task 15: 前端——请求流视图 + 懒加载详情
 
 **Files:**
-- Modify: `admin.html`
+- Modify: `public/admin.html`
 
 **Interfaces:**
 - Consumes: Task 11 stream/detail。
@@ -394,7 +396,7 @@ it('/_admin 请求不入抓包', async () => { /* 开着抓包调管理 API → 
 ### Task 16: 前端——JSON 查看器（虚拟滚动 + 高亮）
 
 **Files:**
-- Modify: `admin.html`
+- Modify: `public/admin.html`
 
 **Interfaces:**
 - Consumes: Task 15 详情 body。
@@ -405,7 +407,7 @@ it('/_admin 请求不入抓包', async () => { /* 开着抓包调管理 API → 
 ### Task 17: 文档更新与全量回归
 
 **Files:**
-- Modify: `impersonator.env.example`（五新键 + ENDPOINTS_FILE 覆盖警示 + CAPTURE_DIR 建议 /var/tmp/impersonator + 抓包目录隐私警告）、`README.md`/`README.en.md`（sudo 模式/日志双页/抓包章节）、`impersonator.service`（注释示例 `Environment=ENDPOINTS_FILE=...`）
+- Modify: `impersonator.env.example`（五新键 + ENDPOINTS_FILE 覆盖警示 + CAPTURE_DIR 建议 /var/tmp/impersonator + 抓包目录隐私警告）、`README.md`/`README.en.md`（sudo 模式/日志双页/抓包章节）、`deploy/impersonator.service`（注释示例 `Environment=ENDPOINTS_FILE=...`）
 
 - [ ] **Step 1: 更新三处文档**
 - [ ] **Step 2: 全量回归**：`node --test` 全绿（含全部集成）
