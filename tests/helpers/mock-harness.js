@@ -79,46 +79,70 @@ async function startMockUpstream(rules = []) {
  */
 async function startService(opts = {}) {
     const mock = opts.mock;
-    const port = await findFreePort(opts.portBase || 26099);
-    const baseUrl = `http://127.0.0.1:${port}`;
+    const portBase = opts.portBase || 26099;
 
     const backends = opts.backends || (mock ? {
         mock: { target: mock.baseUrl, protocol: 'openai' },
     } : undefined);
 
-    const env = Object.assign({}, process.env, {
+    const envBase = Object.assign({}, process.env, {
         LISTEN_HOST: '127.0.0.1',
-        LISTEN_PORT: String(port),
     }, opts.env || {});
-    if (backends) env.BACKENDS = JSON.stringify(backends);
-    if (opts.endpoints) env.ENDPOINTS = JSON.stringify(opts.endpoints);
+    if (backends) envBase.BACKENDS = JSON.stringify(backends);
+    if (opts.endpoints) envBase.ENDPOINTS = JSON.stringify(opts.endpoints);
 
-    const child = spawn('bun', [APP_ENTRY], { env, cwd: APP_CWD, stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = '';
-    let stderr = '';
-    child.stdout.on('data', d => { stdout += d.toString(); });
-    child.stderr.on('data', d => { stderr += d.toString(); });
+    // 端口探测与真正绑定之间存在竞态窗口:node --test 并行跑同目录文件时,
+    // 两个文件可能同时探测到同一端口,其中一个服务 bind 失败(EADDRINUSE)起不来。
+    // 做法:绑定失败(child 早退)就换一个端口重试,而不是把锅甩给调用方。
+    const maxAttempts = opts.portAttempts || 20;
+    let lastErr = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const port = await findFreePort(portBase + attempt);
+        const baseUrl = `http://127.0.0.1:${port}`;
+        const env = Object.assign({}, envBase, { LISTEN_PORT: String(port) });
 
-    await waitFor(async () => {
-        const r = await fetch(`${baseUrl}/_admin`);
-        if (r.status !== 200) throw new Error(`status ${r.status}`);
-    }, 15000, 'impersonator 服务启动');
+        const child = spawn('bun', [APP_ENTRY], { env, cwd: APP_CWD, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', d => { stdout += d.toString(); });
+        child.stderr.on('data', d => { stderr += d.toString(); });
 
-    return {
-        baseUrl,
-        port,
-        child,
-        stdout: () => stdout,
-        stderr: () => stderr,
-        stop: async () => {
-            child.kill('SIGTERM');
-            await new Promise(resolve => {
-                if (child.exitCode !== null) return resolve();
-                child.once('exit', resolve);
-                setTimeout(() => { try { child.kill('SIGKILL'); } catch {} resolve(); }, 2000);
-            });
-        },
-    };
+        // 服务进程早退 = 端口被占(或其他启动失败):换端口重试
+        let exited = false;
+        let exitInfo = null;
+        child.on('exit', (code, signal) => { exited = true; exitInfo = { code, signal }; });
+
+        try {
+            await waitFor(async () => {
+                if (exited) throw new Error(`服务进程早退(code=${exitInfo.code} signal=${exitInfo.signal}): ${stderr.slice(-400)}`);
+                const r = await fetch(`${baseUrl}/_admin`);
+                if (r.status !== 200) throw new Error(`status ${r.status}`);
+            }, 15000, 'impersonator 服务启动');
+        } catch (e) {
+            lastErr = e;
+            try { child.kill('SIGKILL'); } catch {}
+            await new Promise(resolve => child.exitCode !== null ? resolve() : child.once('exit', resolve));
+            if (/EADDRINUSE|address already in use/i.test(stderr)) continue; // 撞端口 → 换端口重试
+            throw e;
+        }
+
+        return {
+            baseUrl,
+            port,
+            child,
+            stdout: () => stdout,
+            stderr: () => stderr,
+            stop: async () => {
+                child.kill('SIGTERM');
+                await new Promise(resolve => {
+                    if (child.exitCode !== null) return resolve();
+                    child.once('exit', resolve);
+                    setTimeout(() => { try { child.kill('SIGKILL'); } catch {} resolve(); }, 2000);
+                });
+            },
+        };
+    }
+    throw new Error(`连续 ${maxAttempts} 次起服务失败(端口自 ${portBase} 起): ${lastErr && lastErr.message}`);
 }
 
 /**
