@@ -5505,10 +5505,11 @@ try {
             if (idx.degraded) {
                 noteBox.appendChild(el('p', 'fam-notice', '内容过大，已切换为顺序加载（滚到哪里扫到哪里）'));
             }
-            // 页面顶部进度（大 body 独立页）：完成时回 null 让调用方收起提示
+            // 页面顶部进度（大 body 独立页）：降级 / 完成 / 进行中三态
             if (typeof onProgress === 'function') {
-                try { onProgress(idx.complete ? null : progressPct()); }
-                catch (e) { /* 进度回调异常不得影响渲染 */ }
+                try {
+                    onProgress({ pct: progressPct(), done: !!idx.complete, degraded: !!idx.degraded });
+                } catch (e) { /* 进度回调异常不得影响渲染 */ }
             }
         }
 
@@ -5848,16 +5849,24 @@ try {
     }
 
     // 页面顶部的扫描进度（spec §7.8「页面顶部显示"扫描中(已扫 N%)"进度」）：
-    // pct 为数字表示扫描中（已扫百分比），null 表示扫完。扫完不收起提示，而是改成
-    // 「扫描完成（已扫 100%）」——"扫完了"本身是结果信息，直接抹掉等于什么都没说。
+    // st = { pct, done, degraded }：
+    //   扫描中 → 「扫描中（已扫 N%）」；扫完 → 「扫描完成（已扫 100%）」；
+    //   降级（内容过大转顺序加载，扫描不再推进）→ 明说降级，不留一个永不结束的"扫描中"。
+    // 扫完不收起提示而是给完成态——"扫完了"本身是结果信息，直接抹掉等于什么都没说。
     // 进度由 renderBodyTabs → mountJsonTextView → mountJsonIndexView 回调上来。
-    function bodySetProgress(pct) {
-        if (pct === null || pct === undefined) {
-            bodyProgress.textContent = '扫描完成（已扫 100%）';
-            show(bodyProgress);
+    function bodySetProgress(st) {
+        if (!st) {
+            bodyProgress.textContent = '';
+            hide(bodyProgress);
             return;
         }
-        bodyProgress.textContent = '扫描中（已扫 ' + pct + '%）';
+        if (st.degraded) {
+            bodyProgress.textContent = '内容过大，已切换为顺序加载（滚到哪里扫到哪里）';
+        } else if (st.done) {
+            bodyProgress.textContent = '扫描完成（已扫 100%）';
+        } else {
+            bodyProgress.textContent = '扫描中（已扫 ' + st.pct + '%）';
+        }
         show(bodyProgress);
     }
 
@@ -5925,7 +5934,7 @@ try {
         var side = params.get('side') || 'response';
         bodyTabsHost.textContent = '';
         bodyClearError();
-        bodySetProgress(null);
+        bodySetProgress(null);   // 换记录时清掉上一条的进度
         hide(bodyEmpty);
         hide(bodyTrunc);
         bodySource.textContent = '';
