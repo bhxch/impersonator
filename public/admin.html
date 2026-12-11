@@ -163,6 +163,7 @@ th, td { text-align: left; padding: 7px 12px; border-bottom: 1px solid var(--bor
 th { color: var(--muted); font-weight: 500; font-size: 12px; }
 tbody tr:last-child td { border-bottom: none; }
 .empty-note { color: var(--muted); font-size: 13px; margin: 8px 2px; }
+.scan-progress { color: var(--muted); font-size: 12px; margin: 6px 2px; }
 /* 口令卡片 */
 .auth-card { max-width: 380px; margin: 14vh auto 0; padding: 24px; }
 .auth-card h2 { margin: 0 0 6px; font-size: 16px; color: var(--fg); letter-spacing: normal; }
@@ -723,6 +724,7 @@ try {
                 <span class="flex-spacer"></span>
                 <a id="body-back" class="body-back" href="/_admin/capture">← 返回</a>
             </div>
+            <p id="body-progress" class="scan-progress hidden"></p>
             <p id="body-error" class="error-line hidden"></p>
             <p id="body-empty" class="empty-note hidden"></p>
             <div id="body-tabs"></div>
@@ -5409,11 +5411,13 @@ try {
         };
     }
 
-    // 扫到至少 target 行；返回是否有进展
-    function jsonIndexScan(idx, target) {
+    // 扫到至少 target 行；返回是否有进展。
+    // wantOverride：本批的行数上限（缺省按翻倍策略：limit×2，首批 1000）。
+    // toLogicalLines 无增量游标，每次都从原文头扫起 → 批上限翻倍时总代价 O(n)。
+    function jsonIndexScan(idx, target, wantOverride) {
         var S = window.ViewerJsonScan;
         if (!S || typeof S.toLogicalLines !== 'function') return false;
-        var want = Math.max(target + 1, idx.limit * 2 || 1000);
+        var want = wantOverride || Math.max(target + 1, idx.limit * 2 || 1000);
         var res = S.toLogicalLines(idx.text, { maxLines: want });
         var lines = res.lines || [];
         var texts = new Array(lines.length);
@@ -5451,13 +5455,22 @@ try {
         return Math.max(idx.count, est);
     }
 
-    // JSON 档（增量扫描 + 虚拟滚动）：行数随扫描推进增长；未扫区域按估算占位
-    function mountJsonIndexView(container, text) {
+    // 异步分片扫描的两个刻度（spec §7.8「首屏只扫到第一屏所需的位置即可出内容」）：
+    //   JSON_SCAN_FIRST —— 首批扫多少行（先出内容 + 出进度，别一口吞太多；之后每批翻倍）
+    var JSON_SCAN_FIRST = 200;
+
+    // JSON 档（**后台异步分片扫描** + 虚拟滚动）：行数随扫描推进增长；未扫区域按估算占位。
+    // 分片不是为了更快，而是为了让进度**看得见**——spec §7.8 要求「页面顶部显示
+    // "扫描中(已扫 N%)"」：一次同步扫完的话浏览器来不及重绘，进度永远显示不出来，
+    // 且大 body 扫描期间主线程被占死（滚动/点按全冻）。
+    // 扫描策略沿用 spec 的懒扫模型：首屏只扫到第一屏所需（200 行）即出内容，
+    // 滚动到未扫区域再继续扫（onNeedMore）——不做后台全量扫。
+    function mountJsonIndexView(container, text, onProgress) {
         var idx = createJsonIndex(text);
-        jsonIndexScan(idx, 200); // 首屏：先扫出可见窗附近
         var view = null;
+        var scanning = false;      // 扫描调度闩：避免重复起扫描循环
         var opts = {
-            lineCount: jsonIndexEstimate(idx),
+            lineCount: 0,
             getLine: function (i) {
                 var k = i - idx.from;
                 if (k < 0 || k >= idx.texts.length) return null;
@@ -5465,32 +5478,72 @@ try {
             },
             highlight: tokenizeJsonLine,
             onNeedMore: function (start, count) {
+                // 缺口补扫：后台扫描本身会持续推进到全文，这里只在降级模式
+                // （文本只留窗口内、扫不出更多）时才需要额外驱动。
                 if (idx.complete && !idx.degraded) return;
-                jsonIndexScan(idx, start + count);
-                opts.lineCount = jsonIndexEstimate(idx);
-                renderNotes(); // 降级可能在滚动途中才触发 → 提示要跟着重画
-                if (view) view.render();
+                scheduleScan();
             }
         };
         // 提示区独立于虚拟滚动容器：扫描推进后重画（不重画会漏掉途中才出现的降级提示）
         var noteBox = el('div', 'fam-notices');
+
+        // 已扫字节占比（估算进度）：minified 单行 JSON 一次扫完全文 → 直接到 100%
+        function progressPct() {
+            if (idx.complete) return 100;
+            if (!idx.text.length) return 0;
+            return Math.min(99, Math.floor(idx.consumed / idx.text.length * 100));
+        }
+
         function renderNotes() {
             noteBox.textContent = '';
+            if (!idx.complete) {
+                noteBox.appendChild(el('p', 'fam-notice', '扫描中（已扫 ' + progressPct() + '%）'));
+            }
             if (idx.truncated) {
                 noteBox.appendChild(el('p', 'fam-notice', '正文不是完整 JSON（可能已被截断），以上按可解析部分显示'));
             }
             if (idx.degraded) {
                 noteBox.appendChild(el('p', 'fam-notice', '内容过大，已切换为顺序加载（滚到哪里扫到哪里）'));
             }
+            // 页面顶部进度（大 body 独立页）：完成时回 null 让调用方收起提示
+            if (typeof onProgress === 'function') {
+                try { onProgress(idx.complete ? null : progressPct()); }
+                catch (e) { /* 进度回调异常不得影响渲染 */ }
+            }
         }
+
+        // 扫描调度：批间让出主线程（setTimeout 0）→ 进度可重绘、页面不卡。
+        // 批上限每轮翻倍（总代价 O(n)：每次从头扫、扫到 want 行即止）。
+        // 一直扫到全文扫完（或降级）——spec §7.8 的「后台异步分片扫描建索引」：
+        // 进度百分比要有意义就必须扫完全文（懒扫下百分比几乎不动、且永不结束）。
+        function scanStep() {
+            var want = idx.limit === 0 ? JSON_SCAN_FIRST : idx.limit * 2;
+            jsonIndexScan(idx, 0, want);
+            opts.lineCount = jsonIndexEstimate(idx);
+            renderNotes();
+            if (view) view.render();
+            if (idx.complete || idx.degraded) {
+                scanning = false;
+                return;
+            }
+            setTimeout(scanStep, 0);
+        }
+
+        function scheduleScan() {
+            if (scanning) return;
+            scanning = true;
+            setTimeout(scanStep, 0);
+        }
+
         view = mountVirtualText(container, opts);
-        renderNotes();
         container.appendChild(noteBox);
+        renderNotes();
+        scheduleScan();                    // 后台分片扫描：首屏内容先出，随后持续推进到全文
         return view;
     }
 
     // JSON 档的通用渲染：小体量直接 pretty + 行内高亮；大体量走增量扫描 + 虚拟滚动
-    function mountJsonTextView(container, text) {
+    function mountJsonTextView(container, text, onProgress) {
         var s = String(text == null ? '' : text);
         if (s.length <= BODY_JSON_INLINE_MAX) {
             var lines = tryPrettyLines(s, CAP_JSON_PRETTY_MAX);
@@ -5502,7 +5555,7 @@ try {
                 return null;
             }
         }
-        return mountJsonIndexView(container, s);
+        return mountJsonIndexView(container, s, onProgress);
     }
 
     // ---- 三档 tab 框架 ----
@@ -5660,12 +5713,12 @@ try {
                 // 顶部警示条（spec §7.6）——先挂警示再挂组装结果（视图挂载会清空自己的容器）
                 renderSseWarnings(p, a);
                 var jsonHost = el('div');
-                mountJsonTextView(jsonHost, bodySafeJson(a.result)); // 组装结果（非流式形态，与响应体同构）
+                mountJsonTextView(jsonHost, bodySafeJson(a.result), o.onProgress); // 组装结果（非流式形态，与响应体同构）
                 p.appendChild(jsonHost);
                 return;
             }
             if (typeof o.jsonPanel === 'function') { o.jsonPanel(p); return; }
-            mountJsonTextView(p, text);
+            mountJsonTextView(p, text, o.onProgress);
         }
 
         function buildRaw(p) {
@@ -5765,6 +5818,7 @@ try {
     var bodyBack = document.getElementById('body-back');
     var bodyError = document.getElementById('body-error');
     var bodyEmpty = document.getElementById('body-empty');
+    var bodyProgress = document.getElementById('body-progress');
     var bodyTabsHost = document.getElementById('body-tabs');
     var bodyConfigPoller = null;
     var bodyEpoch = 0;
@@ -5791,6 +5845,20 @@ try {
         bodyEmpty.textContent = msg;
         show(bodyEmpty);
         hide(bodyError);
+    }
+
+    // 页面顶部的扫描进度（spec §7.8「页面顶部显示"扫描中(已扫 N%)"进度」）：
+    // pct 为数字表示扫描中（已扫百分比），null 表示扫完。扫完不收起提示，而是改成
+    // 「扫描完成（已扫 100%）」——"扫完了"本身是结果信息，直接抹掉等于什么都没说。
+    // 进度由 renderBodyTabs → mountJsonTextView → mountJsonIndexView 回调上来。
+    function bodySetProgress(pct) {
+        if (pct === null || pct === undefined) {
+            bodyProgress.textContent = '扫描完成（已扫 100%）';
+            show(bodyProgress);
+            return;
+        }
+        bodyProgress.textContent = '扫描中（已扫 ' + pct + '%）';
+        show(bodyProgress);
     }
 
     // 已知错误码 → 补充说明（"接下来怎么办"）：服务端的中文原因在前，本说明在后
@@ -5857,6 +5925,7 @@ try {
         var side = params.get('side') || 'response';
         bodyTabsHost.textContent = '';
         bodyClearError();
+        bodySetProgress(null);
         hide(bodyEmpty);
         hide(bodyTrunc);
         bodySource.textContent = '';
@@ -5927,7 +5996,8 @@ try {
             familyKey: 'body:' + id + ':' + side,
             endpointProtocol: endpointProtocol,
             backendProtocol: backendProtocol,
-            familyUrl: true // 手动选族写回 ?family=（刷新/分享不丢）
+            familyUrl: true, // 手动选族写回 ?family=（刷新/分享不丢）
+            onProgress: bodySetProgress  // 页面顶部的「扫描中(已扫 N%)」进度
         });
     }
 

@@ -374,6 +374,39 @@ test('中等体量 body：JSON 档落虚拟滚动（行数护栏生效，不建�
     expect(spacerH, '占位高度应体现总行数（远超可视窗）').toBeGreaterThan(2000 * 20);
 });
 
+// 大 body 独立页顶部的扫描进度（spec §7.8「页面顶部显示"扫描中(已扫 N%)"进度」）：
+// JSON 档的增量扫描是后台分片推进的 → 进度可见（不是一次同步扫完、进度来不及显示）。
+// 进度只闪一瞬，必须靠 MutationObserver 抓中间态；扫描完成后提示收起。
+test('大 body 独立页：顶部显示扫描中(已扫 N%)，扫完收起', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const mid = '{"model":"claude-scanprog-e2e","items":['
+        + Array.from({ length: 25000 }, (_, i) => i).join(',') + ']}';
+    const flushed = await seedOneRecord(page, '/mock/v1/chat', mid);
+    const entries = await archiveEntriesOf(page, flushed.name);
+    expect(entries.length).toBe(1);
+
+    await page.goto(`/_admin/capture/body?id=${entries[0].id}&file=${encodeURIComponent(flushed.name)}&side=request`);
+    // 进度文本变化快：在**页面内**记录每次变化（跨进程回调会丢中间态）
+    await page.evaluate(() => {
+        window.__prog = [];
+        const el = document.getElementById('body-progress');
+        new MutationObserver(() => { window.__prog.push(el.textContent); })
+            .observe(el, { childList: true, characterData: true, subtree: true });
+    });
+
+    await page.locator('.body-tab', { hasText: 'JSON' }).click();
+    // 页面顶部出现扫描进度（spec §7.8：页面顶部显示"扫描中(已扫 N%)"）
+    await expect(page.locator('#body-progress')).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator('#body-progress')).toHaveText(/已扫 \d+%/);
+    // 扫完全文后收尾为「扫描完成（已扫 100%）」（不是直接消失——"扫完了"本身是结果信息）
+    await expect(page.locator('#body-progress')).toHaveText(/扫描完成（已扫 100%）/);
+    // 扫完后 JSON 档内不再残留「扫描中」提示
+    await expect(page.locator('.body-tab-panel[data-tab="json"]')).not.toContainText('扫描中');
+    // 期间出现过的进度文案都应是「已扫 N%」形态（扫得慢时能抓到多档百分比）
+    const seen = await page.evaluate(() => window.__prog || []);
+    for (const t of seen) expect(t).toMatch(/^$|已扫 \d+%/);
+});
+
 // 族选择器（主路径）：大多数真实 body 认不出族（无 system/tools 等强特征）→ 落到
 // 「无法自动识别协议族，请手动选择」+ 族选择器。选定后按该族解析器重渲染，
 // 并把选中的族写回 URL（刷新/分享不丢）。
