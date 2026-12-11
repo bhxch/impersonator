@@ -939,12 +939,13 @@ function flushCurrent(state) {
   - 路径穿越:`file` 参数含 `/`、`..`、非法字符 → 拒绝。
   - `fileDateOf` 放宽后:`capture-20261206-1000.zst` 可解析日期段(顺带修掉既有清理泄漏)。
   - 只读目录解析:目录不存在时返回空列表且**不创建目录**(断言目录未被创建)。
-- 新增 `tests/unit/test-capture-sse.js`:**SSE 组装的纯逻辑要有单测**,不能只靠 e2e。
-  - 问题:组装逻辑若只内联在 admin.html 里,node --test 无法覆盖。**解法**:把组装与事件解析实现为**无 DOM 依赖的纯函数**,放进 `src/capture-sse.js`(CommonJS 导出,供 node --test),admin.html 内**保持一份等价实现**(页面不能外链脚本,CSP 不含 'self')。
-    - 等价性风险:两份实现可能漂 → **单测里对同一组夹具断言两边的输出结构一致**(node 侧跑 `src/capture-sse.js`,e2e 侧 `page.evaluate` 跑页面内实现,断言关键字段一致)。
-    - 备选(若评审认为两份实现不可接受):改为把 CSP 放宽到 `script-src 'unsafe-inline' 'self'` 并让 admin.html 外链 `/\_admin/js/capture-sse.js`(服务端新增一条静态路由)。**本设计默认取前者**(不放宽 CSP),把取舍写进实施计划由实现者确认。
+- 新增 `tests/unit/test-viewer-sse.js`:**SSE 组装的纯逻辑要有单测**,不能只靠 e2e。
+  - 问题:组装逻辑若只内联在 admin.html 里,node --test 无法覆盖。**解法**:把组装与事件解析实现为**无 DOM 依赖的纯函数**,做成 **node 与浏览器共用的共享模块**。
+    - > 口径订正(2026-12-11):本文原写"admin.html 内**保持一份等价实现**"(页面不能外链脚本,CSP 不含 'self'),并以"两份实现 + 单测断言两侧一致"为默认方案。实现最终取的是 §7.17 定的**备选方案**:**放宽 CSP 到 `script-src 'unsafe-inline' 'self'`**,让 admin.html 外链服务端提供的 `/_admin/viewer/<name>.js` 静态路由,模块本体是**同一份 UMD 实现**(`src/viewer/sse-assemble.js` / `src/viewer/families.js`)。
+    - 这样"两份实现可能漂"的风险**从根上消失**(不存在第二份实现),也就不需要"同一夹具断言两侧输出一致"的对照测试;代价是 CSP 放宽一档(只放行本服务自己提供的同源模块,页面仍不引用任何外部 CDN)。
+    - (已采纳的)备选方案:把 CSP 放宽到 `script-src 'unsafe-inline' 'self'` 并让 admin.html 外链 `/\_admin/js/capture-sse.js`(服务端新增一条静态路由)。**本设计默认取前者**(不放宽 CSP),把取舍写进实施计划由实现者确认。
   - 覆盖:Anthropic 族(message_start/content_block_delta/message_delta)、OpenAI chat 族(choices[].delta + usage)、OpenAI responses 族(response.* 事件)、unknown 族降级为事件列表、坏 data 行的容错、截断标志透传。
-- 新增 `tests/unit/test-capture-families.js`:**族专用查看器的解析器单测**(纯函数,JSON 字符串 → TimelineIR):
+- 新增 `tests/unit/test-viewer-families.js`:**族专用查看器的解析器单测**(纯函数,JSON 字符串 → TimelineIR):
   - 每族 ≥2 个夹具:典型(单轮)+ 变体(多轮 / 带工具调用 / 带思考块 / usage 缺失 / 空 content)。
   - 断言 **IR 的 blocks / segments / 摘要卡字段**(不断言 DOM 结构):角色顺序、段类型映射、usage 别名映射、工具调用与工具返回的对应。
   - **识别判据单测**:Anthropic 与 OpenAI chat 都含 `messages` → 用带 `tool_use` 块的请求体必须判成 Anthropic;带 `tools[].function.parameters` 的判成 Chat;带 `input`/`instructions` 的判成 Responses;都不匹配判成 unknown(不猜)。
