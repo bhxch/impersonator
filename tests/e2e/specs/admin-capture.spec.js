@@ -130,13 +130,17 @@ test('抓包开窗 → 代理请求 → 页 B 卡片/懒加载详情/JSON 查看
     const hugeCard = cards.nth(2);
     await expect(hugeCard).toContainText('*');
 
-    // 归档深链(spec §7.7):元数据带 captureFile(已落盘)→ 卡片行给「归档」入口,
-    // 指向归档浏览页的同一文件。未落盘的记录不给入口。
-    const archLink = cards.first().locator('.cap-row a.btn-sm');
-    await expect(archLink).toHaveCount(1);
-    await expect(archLink).toHaveText('归档');
-    await expect(archLink).toHaveAttribute('href', /^\/_admin\/archive\?file=capture-\d{8}-\d{3}\.zst$/);
-    await expect(archLink).toHaveAttribute('target', '_blank');
+    // 归档深链(spec §7.7):元数据带 captureFile → 卡片行给「归档」入口。
+    // 但**活动文件不给**:活动文件尚未收尾(压缩帧未落盘,盘上 0 字节),归档页把它标成
+    // 「写入中」且不列任何记录 → 点进去是一片空。此刻抓包窗口开着,记录就在活动文件里 →
+    // 按**活动文件名**定位卡片断言没有入口(收尾后的入口见「立即落盘」用例)。
+    // （按文件名定位而非"第一张卡"——服务端内存缓冲跨用例共享，卡片顺序不保证）
+    const st0 = await (await page.request.get('/_admin/api/capture/stream?since=0')).json();
+    expect(st0.activeFile, '此刻应有正在写的活动文件').toBeTruthy();
+    const activeCards = page.locator(`#cap-list .cap-item[data-capture-file="${st0.activeFile}"]`);
+    await expect(activeCards.first()).toBeVisible({ timeout: 15_000 });
+    await expect(activeCards.locator('.cap-row a.btn-sm')).toHaveCount(0);
+
 
     // 未提权展开钮解释 title(发现⑮):route 改写 sudoActive=false → config 5s 轮询观测 +
     // stream sudo 翻转检测重绘,重建卡片 disabled 且带 title
@@ -477,11 +481,26 @@ test('抓包页「立即落盘」:收尾当前文件 + 回显文件名 + 归档�
     });
     await expect(btn).toBeEnabled({ timeout: 15_000 });
 
+    // 卡片本身要渲染出来（惰性填充窗口：页面有 stream 轮询时记录才入内存缓冲）
+    await expect(page.locator('#cap-list .cap-item').first()).toBeVisible({ timeout: 15_000 });
+    // 收尾前:记录在活动文件里(尚未收尾 → 归档页读不出)→ 该文件的卡片行**不给**归档深链
+    const stBefore = await (await page.request.get('/_admin/api/capture/stream?since=0')).json();
+    expect(stBefore.activeFile, '此刻应有正在写的活动文件').toBeTruthy();
+    await expect(page.locator(`#cap-list .cap-item[data-capture-file="${stBefore.activeFile}"] .cap-row a.btn-sm`)).toHaveCount(0);
+
     // 点一下 → 收尾当前文件 → 明确回显 + 归档页深链
     await btn.click();
     await expect(page.locator('#cap-flush-msg')).toContainText('已落盘 capture-');
     const href = await page.locator('#cap-flush-msg a').getAttribute('href');
     expect(href, '应给归档页深链').toMatch(/^\/_admin\/archive\?file=capture-\d{8}-\d+\.zst$/);
+
+    // 收尾后:该文件已可读 → 该文件卡片的「归档」入口出现(活动文件名变化 → 列表重绘)
+    const flushedName = decodeURIComponent((href.match(/file=([^&]+)/) || [])[1] || '');
+    const cardLink = page.locator(`#cap-list .cap-item[data-capture-file="${flushedName}"] .cap-row a.btn-sm`);
+    await expect(cardLink).toHaveCount(1, { timeout: 15_000 });
+    await expect(cardLink).toHaveText('归档');
+    await expect(cardLink).toHaveAttribute('href', /^\/_admin\/archive\?file=capture-\d{8}-\d{3}\.zst$/);
+    await expect(cardLink).toHaveAttribute('target', '_blank');
 
     // 深链落到归档页并选中那个刚落盘的文件
     await page.goto(href);

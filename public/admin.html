@@ -3936,6 +3936,7 @@ try {
     var capFlushBtn = document.getElementById('cap-flush');   // 「立即落盘」(spec §7.18)
     var capFlushMsg = document.getElementById('cap-flush-msg'); // 落盘结果/失败文案（不得静默）
     var capActiveFile = '';   // 当前正在写的落盘文件名（stream 响应带 activeFile；无则空串）
+    var capActiveKnown = false; // 是否已收到过 stream 响应：没收到时 activeFile 无意义（不能据此判断"不是活动文件"）
 
     function fmtBytes(n) {
         if (typeof n !== 'number' || !isFinite(n) || n < 0) return '?';
@@ -4066,6 +4067,11 @@ try {
             '/_admin/archive?file=' + encodeURIComponent(r.name));
         // 刚收尾的文件不再是活动文件（下一个记录才会开新文件）→ 钮先禁着，等下次轮询刷新
         capActiveFile = '';
+        // 该文件已收尾 → 归档页读得出记录了 → 卡片行的「归档」入口要出现。
+        // 这里直接改了 capActiveFile（不等轮询），所以得自己触发一次重绘：否则下一轮
+        // 轮询时 prev 已等于新值（都为空），"活动文件名变化"那条重绘路径就不会触发，
+        // 入口永远不出现。
+        if (capEntries.length) rerenderCapList();
         renderCapFlushGate();
     }
 
@@ -4144,8 +4150,13 @@ try {
             setText(capStatus, '');
             hide(captureBadge);
         }
-        // 活动文件名（stream 响应带 activeFile）：「立即落盘」钮的门禁依据之一
+        // 活动文件名（stream 响应带 activeFile）：「立即落盘」钮的门禁依据之一，
+        // 也是归档深链"给不给"的判据（活动文件尚未收尾，归档页读不出记录）
+        var prevActiveFile = capActiveFile;
         capActiveFile = typeof activeFile === 'string' ? activeFile : '';
+        capActiveKnown = true;   // 收到过响应后，activeFile 才有"当前无正在写的文件"的含义
+        // 活动文件名变了（收尾/滚动/停窗）→ 卡片行的归档入口状态随之变化 → 重绘列表
+        if (prevActiveFile !== capActiveFile && capEntries.length) rerenderCapList();
         if (running !== capStreamRunning) {
             capStreamRunning = running;
             if (running) {
@@ -4942,10 +4953,19 @@ try {
             row.appendChild(rs);
         }
         var expanded = capExpanded.has(e.id);
-        // 归档深链（spec §7.7）：元数据带 captureFile（=该记录已落盘）时给一个入口，
-        // 直达归档浏览页的同一文件。未落盘的记录没有 captureFile → 不给入口
-        //（归档页按 (file, id) 定位，给了也是死链）。
-        if (typeof e.captureFile === 'string' && e.captureFile) {
+        // 卡片标出所属落盘文件名：便于定位"这条记录在哪个文件里"（e2e 按文件名定位卡片，
+        // 不依赖卡片顺序——服务端内存缓冲跨用例共享，卡片顺序不保证）
+        if (typeof e.captureFile === 'string' && e.captureFile) card.setAttribute('data-capture-file', e.captureFile);
+        // 归档深链（spec §7.7）：元数据带 captureFile 时给一个入口，直达归档浏览页的同一文件。
+        // 两处不给：
+        //   ① 没有 captureFile —— 该记录没进落盘链，归档页按 (file, id) 定位不到，是死链；
+        //   ② captureFile === 当前活动文件 —— 活动文件**尚未收尾**（压缩帧未落盘，盘上 0 字节），
+        //      归档页把它标成"写入中"且**不列任何记录** → 点进去是一片空。收尾（停窗/落盘/滚动）
+        //      之后该文件可读，入口才成立（活动文件名变化时列表会重绘，入口随之出现）。
+        // ③ 尚未收到过 stream 响应 → 不知道该文件是不是活动文件 → 保守不给入口
+        //    （宁可少给一个入口，也不要给一个点进去是空页的链接）
+        if (typeof e.captureFile === 'string' && e.captureFile
+            && capActiveKnown && e.captureFile !== capActiveFile) {
             var archLink = el('a', 'btn-sm', '归档');
             archLink.href = '/_admin/archive?file=' + encodeURIComponent(e.captureFile);
             archLink.target = '_blank';
