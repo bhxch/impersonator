@@ -128,6 +128,10 @@ README 与当前代码逐条核对）。本轮发现的项**全部已修**，列
 | E2-f | `docs/superpowers/plans/2026-12-06-capture-viewer.md` + followups | **悬空的 "ledger Ruling N" 引用**：被引用的 ledger 文档从未入库（`git log --all -S` 确认全部历史版本均无），证据链断一节 | **已订正**（`5b10ba2`：把 Ruling 5 / Ruling 8 的判定就地展开） |
 | E2-g | `README.md` / `README.en.md`（目录结构表）、`docs/plans/2026-11-30-admin-page.md`（验收清单） | 目录表漏列 `tests/integration/test-reload-endpoints-integration.js`；验收清单 4 项未勾（实则都已有等价自动化覆盖） | **已订正**（`0738d85` / `1dc37e3` + `1a34549`：勾选并注明等价用例的 文件:行 与用例名；用例总数不写死——钉死数字就是造一个新的漂移） |
 | E2-h | `docs/plans/2026-11-30-admin-page.md`（各任务的 `Run:` 行） | **`Run: node --test test-admin.js` 是目录重整前的写法**，照抄直接报文件不存在（测试在 `tests/unit/` 与 `tests/integration/` 下）；7 处 Run 行 + 验收清单代码块 | **已订正**（`ef5ba86` / `a91a086`：逐处补目录前缀） |
+| E2-i | 6 份 spec 的「留给实现者的决策 / 部分 / 点」段落 | **这些段落全是"待决"条目**，但实现早已全部落地并定了具体做法——留着会让人误读成"还没定"。涉及：peak-429 的 `days` 字段（原文写"留待后续"，实际已实现）、admin-ux 的 `<mark>` 高亮（列为"可选项"，实际未做）与 h2 折叠、capture-viewer 的最大取舍点（SSE 组装与族解析器取"放宽 CSP 外链脚本"，非"两份实现"）、各模块的数值取值（分片粒度 / 环形缓冲 / LRU / 搜索片段）与 tmp 命名、日志轮询退避策略 | **已订正**（`60ac445` / `e016d43` / `b53d5e1` / `482f58b` / `f77e266` / `458e55d`：逐条回填为已定稿取值并写明依据） |
+| E2-j | `2026-12-05-peak-hours-429-design.md`、`2026-12-05-admin-console.md`、`2026-12-05-peak-hours-429.md` | 写盘链描述与 "Produces" 契约里仍用 **`atomicWrite0600`** / `0o600`（权限口径已统一为 0660）——照着实现契约写代码会调错函数名 | **已订正**（`70c0dfa`：函数名与权限字面一并统一为 0660） |
+| E2-k | `2026-12-06-repo-layout-design.md`（"遗留与后续"段） | 该 spec 声明"历史文档中的旧路径记述保持原样"，但本轮已按"订正 + 就地注明"处理了 plan 的 `Files:` 路径与 `Run:` 命令——两条口径互相矛盾 | **已订正**（`e45f1d6`：注明该条已被部分推翻，订正的只是路径与可执行命令，任务描述等历史记述仍保持原样） |
+| E2-l | `docs/plans/2026-11-30-admin-page-design.md` | 写"页面与 `converter.js` 同级"——那是目录重整之前的布局，实际在 `public/admin.html` | **已订正**（`3a3f63e`） |
 
 ---
 
