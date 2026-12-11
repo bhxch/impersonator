@@ -702,9 +702,8 @@ node --test tests/unit/test-admin.js && node --test tests/integration/test-admin
 > 路径订正（2026-12-06 目录重整）：上述命令的路径已按目录重整订正；重整前的原始命令见 git 历史。
 
 - [x] 三套测试全绿
-      —— 等价自动化：`npm test`（`node --test tests/unit tests/integration`），2026-12-11 实跑 700 用例全绿；
-      本清单原列的三套亦单独实跑通过：`tests/unit/test-admin.js`（41 例）、`tests/integration/test-admin-integration.js`（52 例）、
-      `tests/unit/test-converter.js`（85 例）。
+      —— 等价自动化：`npm test`（`node --test tests/unit tests/integration`），2026-12-11 实跑全绿（fail 0；用例总数随其他工作的合入变动，验的是"全绿"这一事实而非某个固定数字）；
+      本清单原列的三套亦单独实跑通过：`tests/unit/test-admin.js`、`tests/integration/test-admin-integration.js`、`tests/unit/test-converter.js`。
 - [x] `curl` 复核：config 响应不含任何完整 token
       —— 等价自动化：`tests/unit/test-admin.js:138` `describe('buildSanitizedConfig')`，其中
       `tests/unit/test-admin.js:150` `it('三类 token 全部掩码，完整值不出现')`、
