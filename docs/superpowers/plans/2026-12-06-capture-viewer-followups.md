@@ -100,6 +100,36 @@
 
 ---
 
+## E. 第二轮复核与修复（2026-12-11）
+
+在 A、B 两表全部收口后，又做了一轮跨文档/跨实现的横向复核（对照 6 份 spec、6 份 plan、
+README 与当前代码逐条核对）。本轮发现的项**全部已修**，列在这里是为了让清单反映当前全貌——
+"清单被清空"看起来像"问题不存在"。
+
+### E1. 功能性缺口（已实现）
+
+| # | 位置 | 缺口 | 状态 |
+|---|---|---|---|
+| E1-a | `src/capture.js`（`META_FIELDS`）+ `public/admin.html`（`buildCapCard`） | **抓包列表页没有归档深链**：spec §7.1/§7.7 要求 `META_FIELDS` 带 `captureFile`、卡片行给一个跳 `/_admin/archive?file=…` 的入口，实现里 `META_FIELDS` 无该字段、前端的字段投影（白名单式逐字段校验）也没投影它 → 链路断在两处 | **已修**（`448d357`：服务端加字段 + 前端加投影 + 卡片给「归档」入口；单测钉住投影，e2e 断言 href 形态） |
+| E1-b | `src/capture.js`（`enable`/`extend`） | **`durationMin` 服务端无缺省**：spec 定"字段缺席按 15 分钟"，实现把"缺席"和"显式非法值"混为一谈——裸 API 不传该字段直接 400 | **已修**（`93b8b3c`：只把 `undefined` 当缺省，`null`/0/负数/非整数仍 400；单测 + 集成测试各钉一处） |
+| E1-c | `src/peak.js`（`pickGateHit`）+ `src/impersonator.js`（拒答日志） | **拒答日志缺窗口摘要**：spec 要求含命中级别/目标/**窗口摘要**/Retry-After，实现只有级别/目标/Retry-After——同一端点配多个窗次时看不出撞的是哪一个 | **已修**（`563acdd`：`pickGateHit` 带出 `windowSummary`（原始 HH:MM + spill 标注 + 中文星期），日志补「窗口=…」） |
+| E1-d | `public/admin.html`（`mountJsonIndexView`） | **大 body 独立页没有扫描进度**：spec §7.8 要求页面顶部显示"扫描中(已扫 N%)"，且 JSON 档走"后台异步分片扫描"——实现是一次同步扫描（进度来不及显示、扫描期间主线程被占死） | **已修**（`014fecb`：改后台分片推进（批上限翻倍、批间让出主线程），页面顶部给进度，扫完收尾为「扫描完成（已扫 100%）」） |
+| E1-e | `src/capture.js`（`enable`） | **运行时无 zstd 时报错不明**：spec 的压缩段写了 fallback 链（gzip → systemd timer），但实现只做 `.zst` 且在写盘时才可能抛 `TypeError` | **已修**（`837b98f`：开启抓包时检测 zstd 能力，给明确中文错误；spec 的 fallback 链按 spike 结论收敛为"只做 .zst 一路"并写清依据） |
+
+### E2. 契约/文档不一致（已订正）
+
+| # | 位置 | 问题 | 状态 |
+|---|---|---|---|
+| E2-a | `2026-12-06-capture-viewer-design.md` §7.5 | **② 档阈值口径对不上**：spec 的 `CAP_SCROLL_MAX`(8MB)/`CAP_INLINE_BYTES` 在实现里不存在（实现是 `CAP_FULL_HARD`(2MB)/`CAP_PREVIEW`(64KB)），另有实现有、spec 无的 `CAP_JSON_PRETTY_MAX`(10MB) | **已订正**（`e5ec65b`：spec 补 §7.5.1「阈值口径订正」，写清 8MB→2MB 的理由——minified 单行文本在虚拟滚动里仍是整行进 DOM，2MB 是主线程的最后一道闸） |
+| E2-b | `2026-12-05-admin-console-design.md`（权限三处） | **端点文件权限 0600 vs 0660**：实现早已改 0660（组共享目录），spec 三处仍写 0600 + "不得放宽"；`impersonator.env.example` 同文件内 :89 与 :92 自相矛盾；测试用例名写"权限 0600"而断言是 `0o660` | **已订正**（`927034a`：定口径 0660（属主+属组，非全员可读），spec/env 示例/用例名一并对齐） |
+| E2-c | `2026-12-06-capture-viewer-design.md`（五处） | **五处口径漂移**："结构化视图可并排对比"（实现是纵向排列）、"未识别出族则该 tab 不出现"（与 §7.12.4 自相矛盾，实现跟的是后者）、`side` 枚举漏 `clientResponse`（§7.16 已定四侧）、记录 `id` 示例是字符串（实现是自增整数）、章节号 7.13→7.16 跳号 | **已订正**（`a2ea713`：逐处加订正注 + 补 §7.14 号段空缺说明） |
+| E2-d | `2026-12-05-admin-console-design.md`（日志缓冲） | **缓冲清空口径**：spec 写"随进程重启清空"，实现是每次配置重载都清（README 已挑明） | **已订正**（`709743e`） |
+| E2-e | `docs/superpowers/plans/*.md` | **plan 的 `Files:` 路径停留在目录重整之前**（`config.js` vs `src/config.js`…），按图索骥找不到文件 | **已订正**（`8ff1946`：逐份核实真实路径后改写并注明订正依据） |
+| E2-f | `docs/superpowers/plans/2026-12-06-capture-viewer.md` + followups | **悬空的 "ledger Ruling N" 引用**：被引用的 ledger 文档从未入库（`git log --all -S` 确认全部历史版本均无），证据链断一节 | **已订正**（`5b10ba2`：把 Ruling 5 / Ruling 8 的判定就地展开） |
+| E2-g | `README.md` / `README.en.md`（目录结构表）、`docs/plans/2026-11-30-admin-page.md`（验收清单） | 目录表漏列 `tests/integration/test-reload-endpoints-integration.js`；验收清单 4 项未勾（实则都已有等价自动化覆盖） | **已订正**（`0738d85` / `1dc37e3` + `1a34549`：勾选并注明等价用例的 文件:行 与用例名；用例总数不写死——钉死数字就是造一个新的漂移） |
+
+---
+
 ## 附：本轮做过的关键取舍（详见设计文档与 git 历史）
 
 - **归档读取**：顺序扫描 + 内存环形缓冲（不做会话级明文临时文件——明文落盘是设计明文排除项）
