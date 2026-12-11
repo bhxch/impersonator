@@ -127,6 +127,7 @@ README 与当前代码逐条核对）。本轮发现的项**全部已修**，列
 | E2-e | `docs/superpowers/plans/*.md` | **plan 的 `Files:` 路径停留在目录重整之前**（`config.js` vs `src/config.js`…），按图索骥找不到文件 | **已订正**（`8ff1946`：逐份核实真实路径后改写并注明订正依据） |
 | E2-f | `docs/superpowers/plans/2026-12-06-capture-viewer.md` + followups | **悬空的 "ledger Ruling N" 引用**：被引用的 ledger 文档从未入库（`git log --all -S` 确认全部历史版本均无），证据链断一节 | **已订正**（`5b10ba2`：把 Ruling 5 / Ruling 8 的判定就地展开） |
 | E2-g | `README.md` / `README.en.md`（目录结构表）、`docs/plans/2026-11-30-admin-page.md`（验收清单） | 目录表漏列 `tests/integration/test-reload-endpoints-integration.js`；验收清单 4 项未勾（实则都已有等价自动化覆盖） | **已订正**（`0738d85` / `1dc37e3` + `1a34549`：勾选并注明等价用例的 文件:行 与用例名；用例总数不写死——钉死数字就是造一个新的漂移） |
+| E2-h | `docs/plans/2026-11-30-admin-page.md`（各任务的 `Run:` 行） | **`Run: node --test test-admin.js` 是目录重整前的写法**，照抄直接报文件不存在（测试在 `tests/unit/` 与 `tests/integration/` 下）；7 处 Run 行 + 验收清单代码块 | **已订正**（`ef5ba86` / `a91a086`：逐处补目录前缀） |
 
 ---
 
