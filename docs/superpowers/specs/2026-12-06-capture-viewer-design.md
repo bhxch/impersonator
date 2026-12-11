@@ -273,14 +273,15 @@ opts = {
 
 | 档 | 条件 | 方式 |
 |---|---|---|
-| ① 内联直渲 | 字节 ≤ `CAP_INLINE_BYTES`(定 64KB)**且** 行数 ≤ `CAP_INLINE_LINES`(定 2000)**且** 着色片段数 ≤ `CAP_HIGHLIGHT_FRAGS`(定 20000) | pretty(若合法 JSON)+ **高亮** `<pre>` |
-| ② 预览 + 就地虚拟滚动 | 超出 ① 且字节 ≤ `CAP_SCROLL_MAX`(定 8MB) | 64KB 预览 + "查看全文"按钮 → 点击后**虚拟滚动查看器**(泛化版)+ 高亮 |
+| ① 内联直渲 | 字节 ≤ `CAP_PREVIEW`(定 64KB)**且** 行数 ≤ `CAP_INLINE_LINES`(定 2000)**且** 着色片段数 ≤ `CAP_HIGHLIGHT_FRAGS`(定 20000) | pretty(若合法 JSON)+ **高亮** `<pre>` |
+| ② 预览 + 就地虚拟滚动 | 超出 ① 且字节 ≤ `CAP_FULL_HARD`(定 2MB) | 64KB 预览 + "查看全文"按钮 → 点击后**虚拟滚动查看器**(泛化版)+ 高亮 |
 | — 预览着色门槛 | 预览切片行数 ≤ `CAP_PREVIEW_COLOR_LINES`(定 20)**且** 着色片段数 ≤ `CAP_PREVIEW_COLOR_FRAGS`(定 4000) | 预览逐 token 着色;**任一门槛超限则纯文本单节点** |
 | ③ 新页面(**额外按钮,与 ①/② 并存**) | body **被截断**(说明它本来就超了 `CAPTURE_MAX_BODY`,是需求说的"超大被截断的包")**或** 字节 > `CAP_NEW_PAGE`(定 2MB) | "在新页面查看"按钮 → `/_admin/capture/body` |
 | ④ 下载(**始终并存**) | — | 拿原件;当 ③ 不可用时(旧格式记录无 `captureFile`)它是唯一出口 |
+| — JSON parse 主线程保护 | 字节 > `CAP_JSON_PRETTY_MAX`(定 10MB) | ② 档的 JSON 分支不再 `JSON.parse`+pretty(主线程会被一行超长文本占死),直接给 ④ 下载 |
 
 - ② 与 ③ 不互斥:一个被截断的 1MB body **既有**就地虚拟滚动**也有**新页面两个出口。
-- 字节 > `CAP_SCROLL_MAX`(8MB)时不给 ②(就地渲染代价过高),只留 ③ + ④。
+- 字节 > `CAP_FULL_HARD`(2MB)时不给 ②,只留 ③ + ④(口径订正见下方「阈值口径订正」)。
 - **① 的行数护栏是硬门槛**:渲染后行数 > `CAP_INLINE_LINES`(2000)→ 一律走 ② 档(**即使字节 ≤64KB**)。
   实测(2026-12-07):紧凑 JSON body **16KB 起就超过 2000 行**,逐行建 span 到万级节点、展开秒级——
   正是需求要消除的卡顿。字节门槛单独不够。
@@ -299,7 +300,7 @@ opts = {
   - `tokenizeJsonLine` 已在 admin.html:3550 附近实现,对**非 JSON 行**会退化成纯文本片段(逐字符扫,遇到引号/数字/字面量/标点才切段)——即"尽力而为"的宽松着色,不会抛错。
 - **行数护栏**:`CAP_INLINE_LINES`(2000)——2MB pretty JSON ≈ 2 万行,逐行建 span ≈ 20 万 DOM 节点 → 必卡。行数比字节数更能预测 DOM 量。
 - 现有 `bodyDisplayText`(admin.html:3705)的 pretty 逻辑(`JSON.parse` + `JSON.stringify(…, null, 2)` + 二次上限复检)不变;`allowPretty=false` 用于预览切片。
-- **阈值口径**:三级阈值(`CAP_INLINE_BYTES` / `CAP_SCROLL_MAX` / `CAP_NEW_PAGE`)都是**渲染阈值**,与 `CAPTURE_MAX_BODY`(采集阈值)正交;后者只决定"内容是否被截断"和"截断标记",不决定呈现档位。默认配置(1MB)下:超过 1MB 的 body 必然被截断 → 同时拿到 ②(就地虚拟滚动)与 ③(新页面)两个出口。
+- **阈值口径**:三级阈值(`CAP_PREVIEW` / `CAP_FULL_HARD` / `CAP_NEW_PAGE`)都是**渲染阈值**,与 `CAPTURE_MAX_BODY`(采集阈值)正交;后者只决定"内容是否被截断"和"截断标记",不决定呈现档位。默认配置(1MB)下:超过 1MB 的 body 必然被截断 → 同时拿到 ②(就地虚拟滚动)与 ③(新页面)两个出口。
 
 ### 7.5.1 "在新页面查看"的触发与文案(需求原话对齐)
 
@@ -311,6 +312,21 @@ opts = {
   - 两者都成立时以"已截断"为准。
 - 按钮**与下载并存**(不替换):下载拿原件,新页面就地细看。
 - 链接参数:`/_admin/capture/body?id=<id>&file=<captureFile>&side=<side>`;缺 `captureFile`(旧格式记录)时只带 `id`。
+
+#### 7.5.1 阈值口径订正(2026-12-11)
+
+本文原写 ② 档上限为 `CAP_SCROLL_MAX`(8MB)、① 档字节门槛名为 `CAP_INLINE_BYTES`。实现落地时改成了
+`CAP_FULL_HARD`(2MB) 与 `CAP_PREVIEW`(64KB,值与原文一致),另加一道 `CAP_JSON_PRETTY_MAX`(10MB)
+的 JSON parse 保护。订正理由:
+
+- **② 档的 8MB → 2MB**:② 档的「查看全文」对非 JSON 正文走原文虚拟滚动(只渲染可视窗),多行大文本
+  本来是安全的;但 **minified 单行**文本在虚拟滚动里仍是「一行」= 整行进 DOM(一个几 MB 的文本节点),
+  主线程会被占死。2MB 是「整份正文不进主线程」的最后一道闸,超出只给 ④ 下载(下载走流式,不进 DOM)。
+  默认 `CAPTURE_MAX_BODY=1MB` 时该闸门不显现;调到 2MB 以上才会遇到。
+- **JSON parse 保护(10MB)**:② 档的 JSON 分支要 `JSON.parse` 出 pretty 行,10MB 以上的主线程 parse
+  与后续建节点都可能卡死 → 直接给 ④ 下载。
+- 三个阈值在实现里的落点:`public/admin.html` 的 `CAP_PREVIEW` / `CAP_FULL_HARD` /
+  `CAP_JSON_PRETTY_MAX` / `CAP_NEW_PAGE`。
 
 ### 7.6 前端:SSE 组装与三档视图
 
@@ -702,7 +718,7 @@ JSON.parse(全文) → JSON.stringify(parsed, null, 2)(全文缩进) → split('
 
 | 路径 | 适用 | 处理方式 | 代价 |
 |---|---|---|---|
-| P1 现状 | 字节 ≤ `CAP_INLINE_BYTES`(64KB)且行数 ≤ 2000 | `JSON.parse` + `JSON.stringify` 缩进 + 逐行 tokenize | 几 ms,保持现状不动 |
+| P1 现状 | 字节 ≤ `CAP_PREVIEW`(64KB)且行数 ≤ 2000 | `JSON.parse` + `JSON.stringify` 缩进 + 逐行 tokenize | 几 ms,保持现状不动 |
 | P2 **增量扫描** | 大 JSON(超过 P1) | **增量 JSON 词法扫描器**(§7.13.3),只处理需要的部分 | 与可见窗口量级相关,与全文大小基本无关 |
 | P3 纯文本 | 非 JSON body | 逐行惰性着色(无 JSON 处理) | 与窗口量级相关 |
 
