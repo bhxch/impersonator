@@ -178,6 +178,7 @@ Note: with `User=` set in the unit, the service user needs read access to **ever
 | `tests/integration/test-peak-integration.js` | Peak gate & exemption route integration tests (spawns the real service) |
 | `tests/integration/test-admin-integration.js` | Admin page integration tests (spawns the real service) |
 | `tests/integration/test-reload-integration.js` | Config hot-reload integration tests (spawns the real service + SIGHUP) |
+| `tests/integration/test-reload-endpoints-integration.js` | Endpoint config reload API integration tests (`POST /_admin/api/endpoints/reload`, spawns the real service + ENDPOINTS_FILE deployment shape) |
 | `tests/integration/test-capture-archive-integration.js` | Capture archive API integration tests (spawns the real service) |
 | `tests/integration/test-viewer-modules-integration.js` | Browser shared-module static route and CSP integration tests (spawns the real service) |
 | `tests/e2e/` | Playwright end-to-end tests (own package.json, see its README) |

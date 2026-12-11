@@ -194,6 +194,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 | `tests/integration/test-peak-integration.js` | 高峰闸门与赦免路由集成测试（spawn 真实服务） |
 | `tests/integration/test-admin-integration.js` | 管理页面集成测试（spawn 真实服务） |
 | `tests/integration/test-reload-integration.js` | 配置热重载集成测试（spawn 真实服务 + SIGHUP） |
+| `tests/integration/test-reload-endpoints-integration.js` | 端点配置重载 API 集成测试（`POST /_admin/api/endpoints/reload`，spawn 真实服务 + ENDPOINTS_FILE 部署形态） |
 | `tests/integration/test-capture-archive-integration.js` | 抓包归档 API 集成测试（spawn 真实服务） |
 | `tests/integration/test-viewer-modules-integration.js` | 浏览器共享模块静态路由与 CSP 集成测试（spawn 真实服务） |
 | `tests/e2e/` | Playwright 端到端测试（自带 package.json，详见其 README） |
