@@ -34,6 +34,30 @@ function findFreePort(start, limit = 50) {
     });
 }
 
+// 端口段登记表:记录**在跑**的服务的 portBase 段,并发占用同一段直接报错。
+//
+// 为什么需要:两个服务若并发共用同一端口段会互相抢端口——表现是「一个服务的
+// mock 上游指向了另一个服务的 mock」,断言时看到的是莫名其妙的 undefined,
+// 而根因(端口段重复)离现场很远。在起服务那一刻把冲突喊出来,比在断言里
+// 看到 undefined 强得多。
+//
+// 顺序复用同一段是合法的(node --test 的 describe 顺序执行,前一个服务已停),
+// 故登记随服务 stop 释放,只挡并发重叠。
+const usedPortBases = new Map();
+
+function claimPortBase(portBase, label) {
+    if (usedPortBases.has(portBase)) {
+        throw new Error(
+            `端口段 ${portBase} 已被在跑的 ${usedPortBases.get(portBase)} 占用,又分配给 ${label}。`
+            + `两个在跑的服务共用端口段会互相抢端口,请给并发的 describe 分配不同的段。`);
+    }
+    usedPortBases.set(portBase, label);
+}
+
+function releasePortBase(portBase) {
+    usedPortBases.delete(portBase);
+}
+
 async function waitFor(fn, timeoutMs, label) {
     const deadline = Date.now() + timeoutMs;
     let lastErr = null;
@@ -80,6 +104,10 @@ async function startMockUpstream(rules = []) {
 async function startService(opts = {}) {
     const mock = opts.mock;
     const portBase = opts.portBase || 26099;
+    const label = opts.label || 'startService';
+
+    // 并发占用同一端口段直接报错(顺序复用合法,随 stop 释放)
+    claimPortBase(portBase, label);
 
     const backends = opts.backends || (mock ? {
         mock: { target: mock.baseUrl, protocol: 'openai' },
@@ -123,6 +151,7 @@ async function startService(opts = {}) {
             try { child.kill('SIGKILL'); } catch {}
             await new Promise(resolve => child.exitCode !== null ? resolve() : child.once('exit', resolve));
             if (/EADDRINUSE|address already in use/i.test(stderr)) continue; // 撞端口 → 换端口重试
+            releasePortBase(portBase);
             throw e;
         }
 
@@ -133,6 +162,7 @@ async function startService(opts = {}) {
             stdout: () => stdout,
             stderr: () => stderr,
             stop: async () => {
+                releasePortBase(portBase);
                 child.kill('SIGTERM');
                 await new Promise(resolve => {
                     if (child.exitCode !== null) return resolve();
@@ -142,6 +172,7 @@ async function startService(opts = {}) {
             },
         };
     }
+    releasePortBase(portBase);
     throw new Error(`连续 ${maxAttempts} 次起服务失败(端口自 ${portBase} 起): ${lastErr && lastErr.message}`);
 }
 
