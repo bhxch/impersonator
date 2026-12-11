@@ -1410,7 +1410,8 @@ const server = http.createServer(async (req, res) => {
         if (hit) {
             if (cfg.log.rateLimit) {
                 const label = hit.level === 'mapping' ? `${endpoint.path} :: ${mapping.pattern}` : (hit.level === 'endpoint' ? endpoint.path : targetBackendId);
-                console.warn(`${logPrefix} 高峰拒答: 级别=${hit.level} 目标=${label}, Retry-After: ${hit.retryAfterSec}s`);
+                // 窗口摘要定位"撞的是哪个窗"（spec peak-429：日志含级别/人 key/窗口摘要/Retry-After）
+                console.warn(`${logPrefix} 高峰拒答: 级别=${hit.level} 目标=${label}${hit.windowSummary ? ' 窗口=' + hit.windowSummary : ''}, Retry-After: ${hit.retryAfterSec}s`);
             }
             res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': String(hit.retryAfterSec) });
             res.end(JSON.stringify({ error: 'Rate limited: peak hours' }));

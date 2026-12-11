@@ -156,6 +156,25 @@ describe('窗口数学', () => {
         assert.equal(peak.pickGateHit(cand, now, k => (k === 'm:/a::p' ? now - 1e6 : 0)).level, 'mapping'); // 过期豁免失效
         assert.equal(peak.pickGateHit(cand, now, () => now + 1e6), null);
     });
+
+    it('windowSummary: 原始 HH:MM + spill 标注 + 中文星期（拒答日志的窗口摘要）', () => {
+        const parsed = peak.parsePeakConfig({
+            tz: 'UTC', spillMin: 15,
+            windows: [{ start: '09:00', end: '18:00', days: [1, 3, 5] }, { start: '20:00', end: '22:00' }],
+        }, 'test');
+        assert.equal(peak.windowSummary(parsed, 0), '09:00–18:00±15m(周一/周三/周五)');
+        assert.equal(peak.windowSummary(parsed, 1), '20:00–22:00±15m');
+        // spill=0 → 不带延伸标注
+        const p2 = peak.parsePeakConfig({ tz: 'UTC', spillMin: 0, windows: [{ start: '01:00', end: '04:00' }] }, 'test');
+        assert.equal(peak.windowSummary(p2, 0), '01:00–04:00');
+        // pickGateHit 带上摘要：撞哪一窗就报哪一窗（此处 2026-06-15 是周一，命中带 days 的首窗）
+        const now = Date.UTC(2026, 5, 15, 10, 0);
+        const hit = peak.pickGateHit([{ level: 'endpoint', key: 'e:/a', peak: parsed }], now, () => 0);
+        assert.equal(hit.windowSummary, '09:00–18:00±15m(周一/周三/周五)');
+        // 手写 peak（无 windowsRaw）→ 摘要为空串，不抛错（老调用方兼容）
+        const bare = { tz: 'UTC', windows: [{ startMin: 0, endMin: 1439 }] };
+        assert.equal(peak.pickGateHit([{ level: 'endpoint', key: 'e:/a', peak: bare }], now, () => 0).windowSummary, '');
+    });
 });
 
 // S4: DST fall-back / spring-forward 结束时刻歧义。

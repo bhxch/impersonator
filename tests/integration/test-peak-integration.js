@@ -212,6 +212,7 @@ describe('高峰闸门（实例 A）', () => {
 
     let child = null;
     let base = '';
+    const logs = [];   // 服务端 stdout 累积（拒答日志断言用）
 
     before(async () => {
         // echoUrl 须在 hook 运行期取值（文件加载时 echoPort 尚为 0）
@@ -246,8 +247,11 @@ describe('高峰闸门（实例 A）', () => {
             },
             cwd: APP_CWD, stdio: ['ignore', 'pipe', 'pipe'],
         });
-        child.stdout.resume();
-        child.stderr.resume();
+        // stdout/stderr 累积（不丢弃）：拒答日志走 console.warn → stderr，要断言窗口摘要。
+        // 只留尾部 200 条，避免长跑内存膨胀
+        const collect = (d) => { logs.push(d.toString()); if (logs.length > 200) logs.shift(); };
+        child.stdout.on('data', collect);
+        child.stderr.on('data', collect);
         await waitFor(async () => {
             const r = await fetch(`${base}/_admin`);
             if (r.status !== 200) throw new Error(`status ${r.status}`);
@@ -274,6 +278,12 @@ describe('高峰闸门（实例 A）', () => {
         assert.ok(Number.isInteger(ra) && ra >= 1 && ra <= 3600, 'Retry-After 应为秒级整数');
         await new Promise(res => setTimeout(res, 300));
         assert.equal(upstreamRecords.length, before, '不得转发上游');
+        // 拒答日志含窗口摘要（spec peak-429：日志含级别/目标/窗口摘要/Retry-After）：
+        // 摘要取配置的原始 HH:MM + spill 标注（spill 缺省 1）
+        await waitFor(() => assert.ok(
+            logs.join('').includes(`高峰拒答: 级别=endpoint 目标=/pk 窗口=${start}–${end}±1m`),
+            '拒答日志应含窗口摘要',
+        ), 5000, '拒答日志窗口摘要');
     });
 
     it('GET /pk/v1/models 放行（上游收到请求）', async () => {

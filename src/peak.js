@@ -16,6 +16,7 @@
 
 const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/; // 严格两位 HH:MM(拒 '8:30'、'24:00')
 const MAX_WINDOWS = 16; // 窗口数上限(下限 1):封顶配置复杂度
+const DAY_CN = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日']; // 窗口 days 的中文名(1=周一..7=周日)
 
 /**
  * 校验 peak 配置,非法抛 Error(消息以 label 开头);p 为 null/undefined 直接返回(未配置合法)。
@@ -362,21 +363,45 @@ function bindingKey(level, a, b) {
 }
 
 /**
+ * 窗口摘要（人可读）：命中的窗次形如 `09:00–18:00±15m(周一/三/五)`。
+ *   - 起止取**原始** 'HH:MM'（用户配的形态）——解析后的 startMin/endMin 已含 spill 延伸，
+ *     直接印出来会看到 08:45–18:15 这样的"非用户配置值"，反而对不上配置；
+ *   - spill>0 时标 `±Nm`（延伸量，读者据此知道实际拦截窗比配置窗宽）；
+ *   - days 存在时标中文星期（1=周一..7=周日）。
+ * 摘要用于拒答日志与排障：只报级别/目标时无法定位"撞的是哪个窗"。
+ * idx 为解析后 windows 的下标（windowsRaw 与 windows 按下标一一对应）。
+ */
+function windowSummary(parsedPeak, idx) {
+    const raw = parsedPeak && parsedPeak.windowsRaw && parsedPeak.windowsRaw[idx];
+    if (!raw) return '';
+    let s = `${raw.start}–${raw.end}`;
+    if (parsedPeak.spill > 0) s += `±${parsedPeak.spill}m`;
+    if (Array.isArray(raw.days) && raw.days.length) {
+        s += `(${raw.days.map(d => DAY_CN[d] || `周${d}`).join('/')})`;
+    }
+    return s;
+}
+
+/**
  * 闸门命中:candidates 为细到粗有序的 [{level,key,peak}],返回首个「在窗(时刻+发生日星期+
- * 休息日过滤)且豁免已过期(exemptLookup(key) ≤ now)」的 {level,key,peak,retryAfterSec};
- * 全被豁免/全不在窗 → null。holidayLookup 见 windowHolidayMatch(impersonator 接线 holidays
- * 模块的 isOffDay;缺失即按普通日照拦)。
+ * 休息日过滤)且豁免已过期(exemptLookup(key) ≤ now)」的 {level,key,peak,retryAfterSec,
+ * windowSummary};全被赦免/全不在窗 → null。holidayLookup 见 windowHolidayMatch(impersonator
+ * 接线 holidays 模块的 isOffDay;缺失即按普通日照拦)。
  */
 function pickGateHit(candidates, nowMs, exemptLookup, holidayLookup) {
     for (const c of candidates) {
         if (exemptLookup(c.key) > nowMs) continue; // 赦免未过期(含未来时点):该层放行,不再下探
         const m = minuteOfDayInTz(c.peak.tz, nowMs);
         const wd = isoWeekdayInTz(c.peak.tz, nowMs);
-        const win = c.peak.windows.find(
+        const idx = c.peak.windows.findIndex(
             w => inWindow(m, w) && windowDayMatch(w, m, wd) && windowHolidayMatch(w, m, c.peak, nowMs, holidayLookup),
         );
-        if (!win) continue; // 不在窗(时刻/发生日/休息日任一不匹配):该层放行,下探更粗层
-        return { level: c.level, key: c.key, peak: c.peak, retryAfterSec: retryAfterSec(c.peak, nowMs, holidayLookup) };
+        if (idx < 0) continue; // 不在窗(时刻/发生日/休息日任一不匹配):该层放行,下探更粗层
+        return {
+            level: c.level, key: c.key, peak: c.peak,
+            retryAfterSec: retryAfterSec(c.peak, nowMs, holidayLookup),
+            windowSummary: windowSummary(c.peak, idx),
+        };
     }
     return null;
 }
@@ -394,4 +419,5 @@ module.exports = {
     retryAfterSec,
     bindingKey,
     pickGateHit,
+    windowSummary,
 };
