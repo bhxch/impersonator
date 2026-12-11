@@ -127,6 +127,11 @@ function createState() {
 // durationMin 校验：正整数分钟，不设上限（sudo 使用，后果自负，有立即停止与重启兜底）
 const checkDuration = (durationMin) => Number.isInteger(durationMin) && durationMin >= 1;
 
+// zstd 能力检测：项目声明的运行时恒有它——package.json 的 engines.node 要求 >= 22.15
+// （zlib.createZstdCompress 自 22.15 引入），生产运行时是 Bun（同样提供）。
+// 万一跑在更老的运行时上，抓包要给出**明确中文错误**，而不是在写盘时抛 TypeError。
+const zstdSupported = () => typeof zlib.createZstdCompress === 'function';
+
 // 缺省窗口：字段**缺席**（undefined）时用 15 分钟（spec：开启/续期窗口默认 15）。
 // 只把"缺席"当缺省——显式传了 null / 0 / 负数 / 非整数 / 字符串一律照旧 400，
 // 不能被当成"没传"而静默放行一个非法值。
@@ -156,6 +161,7 @@ function armTimer(state) {
 function enable(state, durationMin) {
     const mins = resolveDuration(durationMin);
     if (!checkDuration(mins)) return { error: 'durationMin 需为正整数分钟' };
+    if (!zstdSupported()) return { error: '当前运行时不支持 zstd 压缩（需 Node ≥ 22.15 或 Bun），抓包不可用' };
     closeCurrent(state);
     state.enabled = true;
     state.expiresAt = Date.now() + mins * 60000;
@@ -479,7 +485,7 @@ module.exports = {
     resolveCaptureDir, resolveCaptureDirPath, maskHeaders, fileDateOf, makeName,
     // 状态机区（checkExpiry/armTimer 供测试假计时与缩短窗口重挂）
     createState, enable, disable, extend, checkExpiry, armTimer, isEnabled,
-    DEFAULT_DURATION_MIN,
+    DEFAULT_DURATION_MIN, zstdSupported,
     noteStreamPoll, pushMem, memMetaSince, getDetail, reqInc, reqDec,
     // 写流水线区（dayStr 供测试对齐文件名日期段）
     ingest, closeCurrent, flushCurrent, cleanupOld, dayStr,

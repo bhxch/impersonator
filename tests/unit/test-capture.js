@@ -119,6 +119,28 @@ describe('抓包状态机', () => {
         }
     });
 
+    it('enable: 运行时无 zstd 支持 → 明确中文错误（不抛 TypeError）', () => {
+        // 项目声明的运行时（Node ≥ 22.15 / Bun）恒有 zstd；但万一跑在更老的运行时上，
+        // 开启抓包必须给明确错误，而不是等到写盘时抛 TypeError。
+        const zlib = require('zlib');
+        const orig = zlib.createZstdCompress;
+        delete zlib.createZstdCompress;
+        try {
+            const s = capture.createState();
+            const r = capture.enable(s, 5);
+            assert.ok(r.error, '无 zstd 支持时 enable 应给错误');
+            assert.match(r.error, /zstd/);
+            assert.equal(s.enabled, false, '不得进入已开启态');
+            assert.equal(s.expiresAt, 0);
+        } finally {
+            zlib.createZstdCompress = orig;
+        }
+        // 恢复后仍可正常开启
+        const s2 = capture.createState();
+        assert.ok(!capture.enable(s2, 5).error);
+        capture.disable(s2);
+    });
+
     it('enable/extend: durationMin 缺席 → 缺省 15 分钟（显式非法值仍 400）', () => {
         const s = capture.createState();
         const before = Date.now();

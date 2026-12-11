@@ -322,10 +322,16 @@
   队列异步消费(压缩 + 追加写);任何写盘失败只 console.warn,绝不影响代理。队列
   有界:上限 64 条,超限丢弃新到的记录并 console.warn 一次——磁盘变慢时宁可丢抓包,
   绝不无限堆积内存(旁路自身有界,见反目标旁路纪律)。
-- 压缩(**前置 spike**):实现第一步先验证 Bun 的 `node:zlib` zstd 流可用性
-  (createZstdCompress):可用 → `.zst` 流式写入;不可用 → fallback 顺序:gzip 流
-  (`<ext>=gz`,生态确定,JSON 亦有 5-10×)→ 跨天 systemd timer 调系统 zstd 命令
-  (当日留明文)。压缩只发生在队列消费端,热路径零压缩 CPU。崩溃降级:重启/滚动
+- 压缩(**前置 spike 结论,2026-12-11 订正**):spike 的结论是「zstd 恒可用,无需 fallback」。
+  依据:项目声明的运行时必然提供 `zlib.createZstdCompress` —— `package.json` 的
+  `engines.node` 要求 `>= 22.15`(该 API 自 22.15 引入),生产运行时是 Bun(Bun 的
+  `node:zlib` 同样提供)。故**只实现 `.zst` 一路流式写入**;本文原写的 fallback 链
+  (gzip 流 `.gz` → 跨天 systemd timer 调系统 zstd 命令)**不实现**——它服务的正是被
+  `engines` 明确排除的运行时,却要付出双压缩路径的维护负担与双份分支测试
+  (归档侧要同时支持 `.zst`/`.gz` 的文件名匹配、解压与快路径)。
+  不支持的运行时上,开启抓包会得到**明确中文错误**(「当前运行时不支持 zstd 压缩
+  (需 Node ≥ 22.15 或 Bun),抓包不可用」),而不是等到写盘时抛 TypeError。
+  压缩只发生在队列消费端,热路径零压缩 CPU。崩溃降级:重启/滚动
   一律新开序号文件,尾部损坏的历史文件原样保留并 warn 一次(zstdcat 读到哪算哪),
   不尝试修复。
 - 隐私：**记录全部 header**（见上记录格式——凭据类值掩码，BACKENDS apiKey 明文
@@ -503,6 +509,8 @@ SENSITIVE_KEYS 扩充：`SUDO_PASSWORD`、`ENDPOINTS_FILE`、`CAPTURE_DIR`
    门禁定为 admin 会话 + sudo(与开启抓包同一把钥匙)。
 2. 抓包落盘压缩:前置 spike 验证 Bun zstd 流可用性,fallback 顺序 gzip → 跨天
    systemd timer 跑系统 zstd;压缩仅在写盘队列消费端,崩溃降级为新开序号文件。
+   (2026-12-11 订正:fallback 链经 spike 判定**不实现**——项目声明的运行时恒有 zstd
+    (Node ≥ 22.15 / Bun),只做 `.zst` 一路;拍板原文保留备查,依据见「压缩」段)
 3. Go 旁路进程评估后否决:现有设计旁路开销已贴下限(内存缓冲 + 线程池写盘),收益
    噪音级;成本(进程间数据通道引入新反压面、双进程部署、构建链)显著。"附加功能
    不进主 js"以模块边界定案满足(第 10 节);将来若需 CPU 隔离,优先 worker_threads
