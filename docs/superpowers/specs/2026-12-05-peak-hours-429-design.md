@@ -185,7 +185,9 @@ env 中所有 `BACKENDS[id].peak` 一律不生效（文件数组旧形态 = back
 - `POST /_admin/api/peak/revoke`：同参，删除条目；sudo + 审计。
 - 状态展示不新增轮询流：GET `/_admin/api/config` 增加 `peak` 段——全部已知
   绑定 `{level, key, label, source: 'file'|'env', effective: bool, tz,
-  windows(原始 HH:MM), exemptUntil}`；`effective=false` 即「env peak 被
+  windowsRaw(原始 HH:MM), tzRaw, spillMin, exemptUntil}`（出参字段名是 **`windowsRaw`**，
+  承原始 `HH:MM` 供管理页回显；同文件 §5 已写明"windowsRaw 保留原值"——
+  此处原文误写成 `windows`，2026-12-11 订正）；`effective=false` 即「env peak 被
   ENDPOINTS_FILE 覆盖」的条目，面板照列但显式标注「未生效（被文件覆盖）」
   且禁用赦免/撤销按钮——防止运维者误以为该后端受保护。前端本地按分钟粒度
   计算在窗状态并渲染（抓包倒计时同款手法）。
