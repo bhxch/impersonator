@@ -121,7 +121,7 @@
 ### 5.5 端点区细节（P3）
 
 - **↑/↓（发现⑪）**：全部箭头按钮加 `aria-label`（「上移该端点」「下移该映射」等）；`.btn-sm` 触控目标最小高 ~32px（padding 调整）。
-- **筛选（发现⑫）**：filterText 匹配范围扩为 path + pattern + target_model。path 命中 → 整卡显示（行不高亮）；pattern/model 命中 → 卡显示 + 行底色（现行为）。命中计数文案含三种命中口径；placeholder 更新为「筛选 path / pattern / target_model…」。子串级 `<mark>` 高亮为可选项（builder 裁量；实现须 textContent 安全：可用文本节点 splitText + span 包装）。**「全选匹配项」语义（builder check 问题 3 落定）**：选中集恒等于「行级高亮命中集」（pattern/target_model 匹配），path 命中只影响卡片可见性、不扩大选中集——守住「所见选中即所高亮」的不变式，避免 path 筛选下整卡行被静默卷入批量替换；「全选某端点全部映射」走既有的表头全选框。
+- **筛选（发现⑫）**：filterText 匹配范围扩为 path + pattern + target_model。path 命中 → 整卡显示（行不高亮）；pattern/model 命中 → 卡显示 + 行底色（现行为）。命中计数文案含三种命中口径；placeholder 更新为「筛选 path / pattern / target_model…」。子串级 `<mark>` 高亮**未做**（2026-12-11 订正：本文原写"为可选项（builder 裁量）"，实现最终选择不做——筛选只影响卡片可见性与命中计数，命中行以底色标注；理由见第 8 节同条）。**「全选匹配项」语义（builder check 问题 3 落定）**：选中集恒等于「行级高亮命中集」（pattern/target_model 匹配），path 命中只影响卡片可见性、不扩大选中集——守住「所见选中即所高亮」的不变式，避免 path 筛选下整卡行被静默卷入批量替换；「全选某端点全部映射」走既有的表头全选框。
 - **bulk-bar 遮挡（发现⑩ 部分）**：容器底部 padding 改为随 bulk-bar 实际高度自适应（ResizeObserver 或等效），验收标准：375px 宽视口下滚动到底时最后一张卡片完整可见。
 - **表格 nowrap（发现⑩ 部分）**：pattern/target_model 列允许换行（`white-space:normal` + `word-break:break-all`），操作列与状态列保持 nowrap；表格在窄屏不再横向溢出（table-wrap 横滚保留为兜底）。
 
