@@ -9,7 +9,7 @@
 **Tech Stack:** Node/Bun CommonJS、内置 `crypto`（HS256 JWT）、`node:test` + `assert/strict`。
 
 **约定:**
-- 测试命令：`node --test test-admin.js`（单测）、`node --test test-admin-integration.js`（集成，需本机有 bun）
+- 测试命令：`node --test tests/unit/test-admin.js`（单测）、`node --test tests/integration/test-admin-integration.js`（集成，需本机有 bun）
 - 每个 Task 结束单独 commit（Angular 规范）
 - 代理主逻辑（[A]~[F] 段）一律不动，管理分支必须在其之前 return
 
@@ -696,11 +696,10 @@ git commit -m "docs: 补充管理页面与 ADMIN_PASSWORD 使用说明"
 ## 验收清单（全完成后执行）
 
 ```bash
-node --test test-admin.js && node --test test-admin-integration.js && node --test test-converter.js
+node --test tests/unit/test-admin.js && node --test tests/integration/test-admin-integration.js && node --test tests/unit/test-converter.js
 ```
 
-> 路径订正（2026-12-06 目录重整）：上述命令的当前真实路径为
-> `node --test tests/unit/test-admin.js && node --test tests/integration/test-admin-integration.js && node --test tests/unit/test-converter.js`。
+> 路径订正（2026-12-06 目录重整）：上述命令的路径已按目录重整订正；重整前的原始命令见 git 历史。
 
 - [x] 三套测试全绿
       —— 等价自动化：`npm test`（`node --test tests/unit tests/integration`），2026-12-11 实跑 700 用例全绿；
