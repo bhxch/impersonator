@@ -16,7 +16,8 @@ Impersonator 是常驻代理网关，配置（BACKENDS/ENDPOINTS）全部来自�
 ## 架构决策
 
 - **主服务内嵌管理路由**：`impersonator.js` 请求入口最前端拦截 `/_admin` 前缀，进入独立管理分支后直接 return，不触碰代理匹配逻辑（端点匹配、body 解析、转发均不受影响）。
-- **页面独立文件 `admin.html`**：与 `converter.js` 同级，启动时按 `__dirname` 读取。部署为目录级（systemd ExecStart 指向 /opt/impersonator），多一个文件不改变部署习惯。页面为原生 HTML/JS/CSS，零依赖。
+- **页面独立文件 `admin.html`**：部署在 `public/admin.html`（与 `src/` 同级），服务端按 `__dirname/../public/admin.html` 读取。
+  > 口径订正(2026-12-11):本文原写"与 `converter.js` 同级"——那是 2026-12-06 目录重整**之前**的布局（`converter.js` 现已搬到 `src/`）。部署为目录级（systemd ExecStart 指向 /opt/impersonator）不变，多一个目录不改变部署习惯。页面为原生 HTML/JS/CSS，零依赖。
 - 新增环境变量 `ADMIN_PASSWORD`（可选）：未配置则页面完全开放（内网可信模式）；配置后所有 `/api` 请求需有效会话。
 
 ## API 设计
