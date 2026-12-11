@@ -276,10 +276,13 @@
   停止/续期/到期自动停均打审计日志。
 - 落盘:`<CAPTURE_DIR>/capture-YYYYMMDD-NNN.<ext>`,按天 + 当日内序号(3 位)滚动
   (size 阈值见 `CAPTURE_MAX_FILE_SIZE`);一行一个 JSON 对象,请求与响应天然成对
-  (<ext> 由压缩决策定,见写盘段):
+  (<ext> 由压缩决策定,见写盘段)。
+  > 口径订正(2026-12-11):示例里的 `"id":"a1b2c3"` 改为 `"id":1`——实现的 `id` 是
+  > **进程内自增整数**(抓包页列表、详情接口 `/capture/detail?id=` 与归档定位都按整数 id
+  > 走),不是随机串。
 
   ```json
-  {"v":1,"t":"2026-12-05T12:34:56.789Z","id":"a1b2c3","method":"POST",
+  {"v":1,"t":"2026-12-05T12:34:56.789Z","id":1,"method":"POST",
    "path":"/glm/v1/messages","endpoint":"/glm","backend":"newapi",
    "modelRequested":"claude-opus-4-1","modelFinal":"glm-5.3-flash",
    "status":200,"protocolConverted":true,"stream":true,"durationMs":1234,
