@@ -64,7 +64,7 @@ describe('maskTokenForDisplay', () => {
 
 **Step 2: 跑测试确认失败**
 
-Run: `node --test test-admin.js`
+Run: `node --test tests/unit/test-admin.js`
 Expected: FAIL（Cannot find module './admin'）
 
 **Step 3: 最小实现**
@@ -96,7 +96,7 @@ module.exports = { maskTokenForDisplay };
 
 **Step 4: 跑测试确认通过**
 
-Run: `node --test test-admin.js`
+Run: `node --test tests/unit/test-admin.js`
 Expected: 全部 PASS
 
 **Step 5: Commit**
@@ -154,7 +154,7 @@ describe('JWT session', () => {
 
 **Step 2: 跑测试确认失败**
 
-Run: `node --test test-admin.js`
+Run: `node --test tests/unit/test-admin.js`
 Expected: 新增用例 FAIL（issueSession is not a function）
 
 **Step 3: 实现（追加到 admin.js）**
@@ -204,7 +204,7 @@ function verifySession(token, password) {
 
 **Step 4: 跑测试确认通过**
 
-Run: `node --test test-admin.js`
+Run: `node --test tests/unit/test-admin.js`
 Expected: 全部 PASS
 
 **Step 5: Commit**
@@ -313,7 +313,7 @@ describe('resolvePlayground', () => {
 
 **Step 2: 跑测试确认失败**
 
-Run: `node --test test-admin.js`
+Run: `node --test tests/unit/test-admin.js`
 Expected: 新增用例 FAIL
 
 **Step 3: 实现（追加到 admin.js）**
@@ -396,7 +396,7 @@ const admin = require('./admin');
 
 **Step 4: 跑全部测试确认通过**
 
-Run: `node --test test-admin.js && node --test test-converter.js`
+Run: `node --test tests/unit/test-admin.js && node --test tests/unit/test-converter.js`
 Expected: 全部 PASS（converter 测试回归不受影响）
 
 **Step 5: Commit**
@@ -656,7 +656,7 @@ describe('/_admin 集成', () => {
 
 **Step: 跑集成测试**
 
-Run: `node --test test-admin-integration.js`
+Run: `node --test tests/integration/test-admin-integration.js`
 Expected: 全部 PASS
 
 **Step: Commit**
