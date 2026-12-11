@@ -50,7 +50,12 @@
   - **权限注意**:若日后给 unit 加 `User=`,该用户必须对 ENV_FILE 列表内**所有**文件有读权限,否则启动正常但重载永远失败(文档写明)。
   - **信任边界(文档写明)**:endpoints.env 写权限持有者可在非敏感 key 范围内改路由配置(如 ENDPOINTS 的端点/映射/入口鉴权,对外暴露时有配额盗用风险),但**不能**覆盖 root 已定义的 key、不能新增敏感 key、读不到后端凭据;ENV_FILE 列表第一个文件必须是 root 全信任文件;若维护方不完全可信,应收回写权限而非放宽限权。
   - `buildConfig` 成功 → 单次赋值替换全局 `config`,记日志(端点/后端数量;若 LISTEN_* 与启动值不同,提示需重启才能生效);失败 → 保留旧配置,记错误日志。
-  - handler 全程 try/catch(异常不能带崩进程,unit 有 `Restart=on-failure`);重载期间再来的 SIGHUP 合并为一次挂起重载。
+  - handler 全程 try/catch(异常不能带崩进程,unit 有 `Restart=on-failure`);重载期间再来的 SIGHUP **不自行合并**——
+    依赖 OS 对标准信号的合并语义(标准信号在阻塞期间多次到达只投递一次)。
+    > 口径订正(2026-12-11):本文原写"合并为一次挂起重载"。实施计划
+    > `docs/superpowers/plans/2026-12-04-hot-reload.md` 早已改成"多次 SIGHUP 的合并依赖 OS 对标准信号的
+    > 合并语义,不自行实现 debounce",实现(`src/impersonator.js` 的 `process.on('SIGHUP', reloadConfig)`)
+    > 与计划一致。
   - 已知语义:env 文件中**删除**某行不会回退到默认值(启动快照仍在),显式改值或重启才回退;文档写明。
 
 ### 3. systemd 单元
