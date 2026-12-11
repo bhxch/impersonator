@@ -129,8 +129,14 @@
   `mergedEnv.ENDPOINTS = 文件内容字符串` 再进 buildConfig。
 - 手工编辑 endpoints.json + `systemctl reload` 依然有效（reload 每次重读文件）；
   网页保存与手工编辑共用同一条读路径，不出现两套事实源。
-- endpoints.json 属主/权限：写盘显式 0600、root 属主（unit 现以 root 运行；不得依赖
-   umask，见 5.3 步骤 3）；内含端点入站凭据，不得放宽为全员可读。
+- endpoints.json 属主/权限：写盘显式 **0660**、root 属主（unit 现以 root 运行；不得依赖
+   umask，见 5.3 步骤 3）；内含端点入站凭据，不得放宽为**全员可读**（0660 = 属主+属组，
+   其他用户无任何权限；不涉及 0664/0644 那种"全员可读"）。
+   - 口径订正（2026-12-11）：本文原写 0600，实现 `e8a7e80` 已改为 0660 并显式
+     `chmodSync`（writeFileSync 的 mode 受 umask 掩蔽，systemd 默认 022 会抹掉组写位）。
+     改的理由是**部署形态**：ENDPOINTS_FILE 放在组共享目录（share-proxy-worker 组），
+     0600 会在每次网页保存后抹掉组访问权，组内其他进程读不到配置。README、
+     impersonator.env.example 与测试断言均已按 0660 同步。
 
 ### 5.2 sudo 会话
 
@@ -193,8 +199,8 @@
   3. 校验通过 → 写盘前按字段白名单重构对象（端点：path/protocol/stripPathPrefix/
      responseModel/maxRetryAfter/default_backend/inboundBearer/inboundApiKey/mappings；
      映射：pattern/target_backend/target_model），剥离 matchPath 等传输期字段，杜绝
-     客户端夹带杂字段沉淀进文件；同目录 tmp 文件显式 0600 + `fs.renameSync` 原子替换
-     endpoints.json（文件含明文入站凭据，不得依赖 umask）。
+     客户端夹带杂字段沉淀进文件；同目录 tmp 文件显式 0660（见上文权限口径订正）+ `fs.renameSync`
+     原子替换 endpoints.json（文件含明文入站凭据，不得依赖 umask）。
   4. 调用进程内 `reloadConfig()`（重读全部来源，含刚写好的文件；成功即生效并
      打出现有审计日志：端点变更/鉴权变更，impersonator.js:77-90），失败则旧配置
      仍在（理论上到不了：候选在步骤 2 已通过；若真发生，500 + 错误日志）。
@@ -565,8 +571,8 @@ zlib zstd 流可用（主线直接 .zst，两级 fallback 基本不触发）。�
    不进候选，原子覆盖写 + reload 读新文件必成功，无需回 SSH（5.3）。
 3. 闲时反目标验收语义精确化：未配置 CAPTURE_DIR = 零钩子零开销；已配置但开关关闭 =
    允许每请求一次 O(1) 布尔判断（即时生效的必要代价）（第 2 节反目标）。
-4. 写盘前按字段白名单重构端点/映射对象、剥离 matchPath 等传输期字段；tmp 显式 0600
-   不依赖 umask（5.1、5.3）。
+4. 写盘前按字段白名单重构端点/映射对象、剥离 matchPath 等传输期字段；tmp 显式 0660
+   不依赖 umask（5.1、5.3；权限口径见 5.1 的订正说明）。
 5. activeConnections 口径改在途请求数（request +1、响应 close -1），弃 TCP socket 数
    （keep-alive 空闲连接常驻非零，误导排障；Node http.Server 亦无 connectionClose
    事件）（5.6）。

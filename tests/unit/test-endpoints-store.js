@@ -56,7 +56,7 @@ describe('validateNoDupPath', () => {
 });
 
 describe('atomicWrite0660', () => {
-    it('atomicWrite0660: 内容落位且权限 0600', () => {
+    it('atomicWrite0660: 内容落位且权限 0660', () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'epstore-'));
         const fp = path.join(dir, 'endpoints.env');
         store.atomicWrite0660(fp, 'A=1\nB=2\n');
