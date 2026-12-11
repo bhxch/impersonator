@@ -1,0 +1,171 @@
+// mock-harness.js — 集成测试共享脚手架:把 mock 上游(tools/mock-backend.js)与被测服务
+// (src/impersonator.js)拉起一套可断言的端到端环境,供接口测试与功能测试复用。
+//
+// 存在的理由:此前每个集成测试文件各自手搓 echo 上游(6 份近乎重复的 findFreePort/waitFor/
+// spawn/after 模板),上游行为各不相同(有的回 JSON、有的回 SSE、有的故意挂起),断言口径也各写一套。
+// 统一到 mock 上游后:
+//   ① 上游行为由**规则**声明而非代码分支,新增场景只加规则不加分支;
+//   ② 上游收到的请求(method/path/headers/body)可经 /__requests 或 harness.requests 直接断言,
+//      不必再在测试里维护自己的 upstreamRecords 副本;
+//   ③ 预置响应与请求记录同源,「mock 返回 X 且确实收到 Y」这类双向断言不再需要两套夹具。
+//
+// 本文件是**共享库**,不是测试用例:node --test 只收集 test-*.js / *.test.js 等命名,
+// 放在 tests/helpers/ 下不会被当作用例收集(已实测 node --test 目录收集规则)。
+
+const { spawn } = require('child_process');
+const net = require('net');
+const path = require('path');
+const { createMockServer } = require('../../tools/mock-backend');
+
+const APP_ENTRY = path.join(__dirname, '..', '..', 'src', 'impersonator.js');
+const APP_CWD = path.join(__dirname, '..', '..');
+
+// 从 start 起探测空闲端口,占用则递增,避免与残留服务冲突
+function findFreePort(start, limit = 50) {
+    return new Promise((resolve, reject) => {
+        const tryPort = (p, left) => {
+            if (left <= 0) return reject(new Error(`${start} 起未找到空闲端口`));
+            const srv = net.createServer();
+            srv.once('error', () => tryPort(p + 1, left - 1));
+            srv.once('listening', () => srv.close(() => resolve(p)));
+            srv.listen(p, '127.0.0.1');
+        };
+        tryPort(start, limit);
+    });
+}
+
+async function waitFor(fn, timeoutMs, label) {
+    const deadline = Date.now() + timeoutMs;
+    let lastErr = null;
+    while (Date.now() < deadline) {
+        try { await fn(); return; } catch (e) { lastErr = e; }
+        await new Promise(r => setTimeout(r, 100));
+    }
+    throw new Error(`等待超时(${label})：${lastErr}`);
+}
+
+/**
+ * 拉起 mock 上游(同进程内联,不另起子进程)。
+ * @param {Array} rules 预置响应规则(见 tools/mock-backend.js 文件头)
+ * @returns {Promise<{port:number, baseUrl:string, requests:Function, reset:Function, close:Function}>}
+ */
+async function startMockUpstream(rules = []) {
+    const inst = createMockServer({ rules });
+    await new Promise((resolve, reject) => {
+        inst.server.once('error', reject);
+        inst.server.listen(0, '127.0.0.1', resolve);
+    });
+    const port = inst.server.address().port;
+    return {
+        port,
+        baseUrl: `http://127.0.0.1:${port}`,
+        // 上游收到的请求(等价 /__requests,但省一次 HTTP 往返)
+        requests: () => inst.requests.slice(),
+        reset: () => inst.reset(),
+        close: () => new Promise(resolve => {
+            if (typeof inst.server.closeIdleConnections === 'function') inst.server.closeIdleConnections();
+            inst.server.close(resolve);
+        }),
+    };
+}
+
+/**
+ * 拉起被测服务(bun 跑真实 src/impersonator.js),后台指向 mock 上游。
+ * @param {object} opts
+ * @param {object} opts.backends  BACKENDS 值(对象);缺省用 mock 上游自身
+ * @param {Array}  opts.endpoints ENDPOINTS 值(数组)
+ * @param {object} opts.env       额外进程 env
+ * @returns {Promise<object>} harness
+ */
+async function startService(opts = {}) {
+    const mock = opts.mock;
+    const port = await findFreePort(opts.portBase || 26099);
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const backends = opts.backends || (mock ? {
+        mock: { target: mock.baseUrl, protocol: 'openai' },
+    } : undefined);
+
+    const env = Object.assign({}, process.env, {
+        LISTEN_HOST: '127.0.0.1',
+        LISTEN_PORT: String(port),
+    }, opts.env || {});
+    if (backends) env.BACKENDS = JSON.stringify(backends);
+    if (opts.endpoints) env.ENDPOINTS = JSON.stringify(opts.endpoints);
+
+    const child = spawn('bun', [APP_ENTRY], { env, cwd: APP_CWD, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', d => { stdout += d.toString(); });
+    child.stderr.on('data', d => { stderr += d.toString(); });
+
+    await waitFor(async () => {
+        const r = await fetch(`${baseUrl}/_admin`);
+        if (r.status !== 200) throw new Error(`status ${r.status}`);
+    }, 15000, 'impersonator 服务启动');
+
+    return {
+        baseUrl,
+        port,
+        child,
+        stdout: () => stdout,
+        stderr: () => stderr,
+        stop: async () => {
+            child.kill('SIGTERM');
+            await new Promise(resolve => {
+                if (child.exitCode !== null) return resolve();
+                child.once('exit', resolve);
+                setTimeout(() => { try { child.kill('SIGKILL'); } catch {} resolve(); }, 2000);
+            });
+        },
+    };
+}
+
+/**
+ * 登录取会话 Cookie(取 Set-Cookie 的第一段)。
+ * @returns {Promise<string>} "admin_session=..."
+ */
+async function login(baseUrl, password) {
+    const r = await fetch(`${baseUrl}/_admin/api/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+    });
+    if (r.status !== 200) throw new Error(`login 失败: status ${r.status}`);
+    const sc = r.headers.get('set-cookie');
+    if (!sc) throw new Error('login 响应缺少 Set-Cookie');
+    return sc.split(';')[0];
+}
+
+/**
+ * 提权取 sudo Cookie(取 Set-Cookie 的第一段)。
+ * @returns {Promise<string>} "admin_sudo=..."
+ */
+async function sudo(baseUrl, password) {
+    const r = await fetch(`${baseUrl}/_admin/api/sudo`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+    });
+    if (r.status !== 200) throw new Error(`sudo 失败: status ${r.status}`);
+    const sc = r.headers.get('set-cookie');
+    if (!sc) throw new Error('sudo 响应缺少 Set-Cookie');
+    return sc.split(';')[0];
+}
+
+// 扁平 header 数组(与 mock 上游记录同格式)→ 对象;同名头取最后一个
+function headersToObject(flat) {
+    const out = {};
+    for (let i = 0; i < flat.length; i += 2) out[flat[i]] = flat[i + 1];
+    return out;
+}
+
+module.exports = {
+    findFreePort,
+    waitFor,
+    startMockUpstream,
+    startService,
+    login,
+    sudo,
+    headersToObject,
+};

@@ -42,33 +42,14 @@
 const http = require('http');
 const fs = require('fs');
 
-const port = Number(process.argv[2] || process.env.MOCK_PORT || 9090);
-const rulesFile = process.argv[3] || process.env.MOCK_RULES || '';
-
-let rules = [];
-if (rulesFile) {
-    rules = JSON.parse(fs.readFileSync(rulesFile, 'utf8'));
-    console.log(`[mock-backend] 已加载 ${rules.length} 条规则: ${rulesFile}`);
-}
-
-const requests = []; // 收到的请求记录(测试断言数据源)
-let reqSeq = 0;
-
-function record(method, path, headers, body) {
-    requests.push({
-        seq: ++reqSeq,
-        t: new Date().toISOString(),
-        method,
-        path,
-        headers: Object.keys(headers).flatMap(k => [k, headers[k]]),
-        body: body.length > 65536 ? body.slice(0, 65536) + '...[truncated]' : body,
-    });
-}
-
-function matchRule(method, path) {
-    return rules.find(r =>
-        (!r.method || r.method.toUpperCase() === method) &&
-        (r.path ? r.path === path : r.pathPrefix ? path.startsWith(r.pathPrefix) : true));
+// 规则形态校验:规则必须是数组。传对象(而非数组)会在首次匹配时炸在 rules.find,
+// 且日志把 rules.length 打成 undefined——加载期即拒,给出可读原因
+function normalizeRules(raw, label) {
+    if (raw == null) return [];
+    if (!Array.isArray(raw)) {
+        throw new Error(`mock-backend 规则须为数组(收到 ${typeof raw}): ${label}`);
+    }
+    return raw;
 }
 
 // 文本 → count 段(拼接后逐字节等于原文;不足 count 段时补空串)
@@ -184,7 +165,37 @@ function sendSse(res, rule) {
     res.on('close', () => clearInterval(timer)); // 客户端断连即停,防计时器悬挂
 }
 
-const server = http.createServer((req, res) => {
+/**
+ * 创建一个 mock 上游实例(不监听端口)。
+ * 供集成测试同进程内联使用(免起子进程、免跨进程断言),CLI 入口亦复用本工厂。
+ *
+ * @param {object}   opts
+ * @param {Array}    opts.rules  预置响应规则(须为数组;非数组抛错)
+ * @returns {{server: import('http').Server, requests: Array, reset: () => void}}
+ */
+function createMockServer(opts = {}) {
+    const rules = normalizeRules(opts.rules, opts.rulesLabel || 'opts.rules');
+    const requests = []; // 收到的请求记录(测试断言数据源)
+    let reqSeq = 0;
+
+    function record(method, path, headers, body) {
+        requests.push({
+            seq: ++reqSeq,
+            t: new Date().toISOString(),
+            method,
+            path,
+            headers: Object.keys(headers).flatMap(k => [k, headers[k]]),
+            body: body.length > 65536 ? body.slice(0, 65536) + '...[truncated]' : body,
+        });
+    }
+
+    function matchRule(method, path) {
+        return rules.find(r =>
+            (!r.method || r.method.toUpperCase() === method) &&
+            (r.path ? r.path === path : r.pathPrefix ? path.startsWith(r.pathPrefix) : true));
+    }
+
+    const server = http.createServer((req, res) => {
     const chunks = [];
     req.on('data', c => chunks.push(c));
     req.on('end', () => {
@@ -267,8 +278,30 @@ const server = http.createServer((req, res) => {
         rule && rule.delayMs ? setTimeout(fire, rule.delayMs) : fire();
     });
     req.on('error', () => {}); // 客户端中断不崩服务
-});
+    });
 
-server.listen(port, '127.0.0.1', () => {
-    console.log(`[mock-backend] 监听 http://127.0.0.1:${port} (规则 ${rules.length} 条${rulesFile ? ': ' + rulesFile : ', echo 模式'})`);
-});
+    return {
+        server,
+        requests,          // 实时引用:断言方可直接读
+        reset() { requests.length = 0; reqSeq = 0; },
+    };
+}
+
+module.exports = { createMockServer, normalizeRules };
+
+// --- CLI 入口:仅直接运行时生效(require 本文件当库用时不监听端口) ---
+if (require.main === module) {
+    const port = Number(process.argv[2] || process.env.MOCK_PORT || 9090);
+    const rulesFile = process.argv[3] || process.env.MOCK_RULES || '';
+
+    let rules = [];
+    if (rulesFile) {
+        rules = normalizeRules(JSON.parse(fs.readFileSync(rulesFile, 'utf8')), rulesFile);
+        console.log(`[mock-backend] 已加载 ${rules.length} 条规则: ${rulesFile}`);
+    }
+
+    const inst = createMockServer({ rules });
+    inst.server.listen(port, '127.0.0.1', () => {
+        console.log(`[mock-backend] 监听 http://127.0.0.1:${port} (规则 ${rules.length} 条${rulesFile ? ': ' + rulesFile : ', echo 模式'})`);
+    });
+}
