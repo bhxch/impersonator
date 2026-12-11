@@ -212,7 +212,8 @@ describe('高峰闸门（实例 A）', () => {
 
     let child = null;
     let base = '';
-    const logs = [];   // 服务端 stdout 累积（拒答日志断言用）
+    const logs = [];   // 服务端 stdout/stderr 累积（拒答日志断言用）
+    let peakRejectLog = '';   // 命中的拒答日志整行（独立于环形裁剪）
 
     before(async () => {
         // echoUrl 须在 hook 运行期取值（文件加载时 echoPort 尚为 0）
@@ -248,8 +249,14 @@ describe('高峰闸门（实例 A）', () => {
             cwd: APP_CWD, stdio: ['ignore', 'pipe', 'pipe'],
         });
         // stdout/stderr 累积（不丢弃）：拒答日志走 console.warn → stderr，要断言窗口摘要。
-        // 只留尾部 200 条，避免长跑内存膨胀
-        const collect = (d) => { logs.push(d.toString()); if (logs.length > 200) logs.shift(); };
+        // 只留尾部 200 条，避免长跑内存膨胀——但**命中的那行单独留一份**：
+        // 环形裁剪可能把待断言的行丢掉（长跑时实例累计输出超过 200 块），断言不能依赖它还在。
+        const collect = (d) => {
+            const t = d.toString();
+            logs.push(t);
+            if (t.includes('高峰拒答')) peakRejectLog = t;
+            if (logs.length > 200) logs.shift();
+        };
         child.stdout.on('data', collect);
         child.stderr.on('data', collect);
         await waitFor(async () => {
@@ -281,7 +288,7 @@ describe('高峰闸门（实例 A）', () => {
         // 拒答日志含窗口摘要（spec peak-429：日志含级别/目标/窗口摘要/Retry-After）：
         // 摘要取配置的原始 HH:MM + spill 标注（spill 缺省 1）
         await waitFor(() => assert.ok(
-            logs.join('').includes(`高峰拒答: 级别=endpoint 目标=/pk 窗口=${start}–${end}±1m`),
+            peakRejectLog.includes(`高峰拒答: 级别=endpoint 目标=/pk 窗口=${start}–${end}±1m`),
             '拒答日志应含窗口摘要',
         ), 5000, '拒答日志窗口摘要');
     });
