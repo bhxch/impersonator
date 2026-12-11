@@ -702,7 +702,27 @@ node --test test-admin.js && node --test test-admin-integration.js && node --tes
 > 路径订正（2026-12-06 目录重整）：上述命令的当前真实路径为
 > `node --test tests/unit/test-admin.js && node --test tests/integration/test-admin-integration.js && node --test tests/unit/test-converter.js`。
 
-- [ ] 三套测试全绿
-- [ ] `curl` 复核：config 响应不含任何完整 token
-- [ ] 浏览器打开 `/_admin`：口令流程、后端/端点渲染、playground 三种结果分支
-- [ ] 代理路径回归正常
+- [x] 三套测试全绿
+      —— 等价自动化：`npm test`（`node --test tests/unit tests/integration`），2026-12-11 实跑 700 用例全绿；
+      本清单原列的三套亦单独实跑通过：`tests/unit/test-admin.js`（41 例）、`tests/integration/test-admin-integration.js`（52 例）、
+      `tests/unit/test-converter.js`（85 例）。
+- [x] `curl` 复核：config 响应不含任何完整 token
+      —— 等价自动化：`tests/unit/test-admin.js:138` `describe('buildSanitizedConfig')`，其中
+      `tests/unit/test-admin.js:150` `it('三类 token 全部掩码，完整值不出现')`、
+      `tests/unit/test-admin.js:167` `it('backend.target 内嵌凭据被剥离，完整口令不出现在输出中')`；
+      端到端另有 `tests/integration/test-admin-integration.js:222` `it('带 cookie GET config → 脱敏且无完整 token 泄漏')`。
+- [x] 浏览器打开 `/_admin`：口令流程、后端/端点渲染、playground 三种结果分支
+      —— 等价自动化：`tests/unit/test-admin.js:191` `describe('resolvePlayground')`，三分支各有断言：
+      `tests/unit/test-admin.js:204` `it('端点不存在返回错误码')`（ENDPOINT_NOT_FOUND）、
+      `tests/unit/test-admin.js:208` `it('命中映射：返回 pattern、目标后端、映射后模型名')`、
+      `tests/unit/test-admin.js:218` `it('未命中映射：走 default_backend，模型名原样')`；
+      口令流程与端点渲染另有 `tests/integration/test-admin-integration.js:192` `describe('鉴权与会话')`、
+      `tests/e2e/specs/admin-console.spec.js:29` `test('登录 → 提权,徽标三态')`、
+      `tests/e2e/specs/admin-console.spec.js:65` `test('UI 新增端点并保存')`。
+- [x] 代理路径回归正常
+      —— 等价自动化：`tests/e2e/specs/admin-console.spec.js:97` `test('代理转发命中 mock 预置响应,凭据透传')`
+      （2026-12-11 实跑通过）；集成层另有 `tests/integration/test-admin-integration.js:417` `describe('代理路径回归')`
+      的 `it('POST /oai 映射在代理路径生效：上游收到 model=oai-real，状态非 401/404')`、
+      `it('POST /plain 无映射不改写：上游收到 model=keep-me')`、
+      `it('GET /_admin 与代理共存；GET /notexist → 404 Endpoint not found')`、
+      `it('/glm 全链路：Bearer 认证 + 映射 + 协议转换 + 剥离前缀')`。
