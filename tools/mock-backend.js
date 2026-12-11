@@ -178,13 +178,16 @@ function createMockServer(opts = {}) {
     const requests = []; // 收到的请求记录(测试断言数据源)
     let reqSeq = 0;
 
-    function record(method, path, headers, body) {
+    function record(method, path, headers, body, rawHeaders) {
         requests.push({
             seq: ++reqSeq,
             t: new Date().toISOString(),
             method,
             path,
             headers: Object.keys(headers).flatMap(k => [k, headers[k]]),
+            // 原始大小写的 header 扁平数组(与 headers 同形):req.headers 会被 Node 规范化成
+            // 小写,而「出站保留客户端原始大小写」这类语义只能从 rawHeaders 断言
+            rawHeaders: rawHeaders || [],
             body: body.length > 65536 ? body.slice(0, 65536) + '...[truncated]' : body,
         });
     }
@@ -256,7 +259,7 @@ function createMockServer(opts = {}) {
             return res.end(blocks.join(''));
         }
 
-        record(req.method, path, req.headers, body);
+        record(req.method, path, req.headers, body, req.rawHeaders);
 
         const rule = matchRule(req.method, path);
         const fire = () => {

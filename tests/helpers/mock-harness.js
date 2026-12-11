@@ -184,6 +184,18 @@ function headersToObject(flat) {
     return out;
 }
 
+// 扁平 header 数组 → 「原样大小写」的对象(同名头保留首次出现的写法)。
+// req.headers 被 Node 规范化成小写;「出站保留客户端原始大小写」这类语义
+// 只能从 rawHeaders 断言,故单列一个不破坏大小写的转换。
+function rawHeadersToObject(flat) {
+    const out = {};
+    for (let i = 0; i < flat.length; i += 2) {
+        const k = flat[i];
+        if (!Object.hasOwn(out, k)) out[k] = flat[i + 1];
+    }
+    return out;
+}
+
 module.exports = {
     findFreePort,
     waitFor,
@@ -192,4 +204,5 @@ module.exports = {
     login,
     sudo,
     headersToObject,
+    rawHeadersToObject,
 };
