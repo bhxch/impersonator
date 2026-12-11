@@ -187,17 +187,26 @@
 - `peak-gating.spec.js`：builder 核实其是否触达 Playground/日志区块，触达则随迁移更新。
 - 单测：stream 响应整形新增字段的白名单测试；`buildPeakBindings` 等不变。
 
-## 8. 留给实现者的决策
+## 8. 留给实现者的决策（**已于实现时定稿**，2026-12-11 逐条回填）
 
-- 模态 dirty 快照的具体实现（打开时序列化 vs 输入事件置脏标记）。
-- 确认模态与编辑模态叠加时的 z-index 与焦点层次。
-- h2 折叠是否做（主页面已短，倾向不做）→ **已决：不做**（2026-12-11 订正：实现里 `h2` 只做字号与层级处理，
-  没有折叠交互；依据 `public/admin.html` 的 h2 样式与渲染路径）。
-- 子串 `<mark>` 高亮是否做。
-- bulk-bar 自适应避让的具体技术选型（ResizeObserver / 交替 CSS 方案）。
-- 日志页筛选「全选/全不选」的交互形态（组尾小按钮 vs 双态切换）。
-- localStorage key 具体命名与容错（隐私模式禁用 localStorage 时静默降级）。
-- e2e 断言的具体改写与新增用例的边界。
+> 口径订正：本节原文是"留给实现者的决策"，实现已全部落地并定了具体做法。逐条回填如下，
+> 以免后续读者把"待决"误读成"还没定"。
+
+- 模态 dirty 快照的具体实现 → **打开时序列化**（`public/admin.html` 的 `formSnapshot`）。
+- 确认模态与编辑模态叠加时的 z-index 与焦点层次 → 确认模态 `z-index: 50`，与编辑模态同层堆叠，
+  焦点走统一的模态基建（`openModal`/`closeModal`/`confirmDialog`）。
+- h2 折叠是否做（主页面已短，倾向不做）→ **已决：不做**（实现里 `h2` 只做字号与层级处理，
+  没有折叠交互）。
+- 子串 `<mark>` 高亮是否做 → **已决：不做**。筛选只影响**卡片可见性与命中计数**
+  （`rowMatches`/`cardMatches`），命中行以底色标注，不做文本级 `<mark>` 高亮；
+  实现里全文无 `<mark>` 元素。理由：外部可控字符串要走 `textContent` 安全路径，
+  拆文本节点包 span 会引入一处需要额外防 XSS 的写法，而收益只是"更醒目"。
+- bulk-bar 自适应避让的具体技术选型 → **ResizeObserver**（单例，创建后复用，监听栏高变化实时重算）。
+- 日志页筛选「全选/全不选」的交互形态 → **组尾小按钮**（`#log-lvl-all` / `#log-type-all`，双态切换）。
+- localStorage key 具体命名与容错 → `impersonator.theme`；隐私模式禁用 localStorage 时静默降级
+  （try/catch 包住读写）。
+- e2e 断言的具体改写与新增用例的边界 → 见 `tests/e2e/specs/admin-console.spec.js` 与
+  `tests/e2e/specs/admin-reorder.spec.js`（实跑全量 `npx playwright test` 覆盖）。
 
 ## 9. 拍板记录（2026-12-06 对话定案）
 
