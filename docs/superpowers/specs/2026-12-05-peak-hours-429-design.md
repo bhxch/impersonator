@@ -35,7 +35,9 @@ mapping（入口内特定映射）。三层独立配置，任一层生效即拦�
 
 ### 非目标
 - 不做请求计数 / 配额 / 退避策略——纯时间闸。
-- 不做按星期几过滤（`days` 字段留待后续，数据结构不预设阻碍）。
+- 按星期几过滤**已实现**（`days` 字段，1=周一..7=周日，缺省=每天）。
+  > 口径订正(2026-12-11):本文原写"不做按星期几过滤（days 字段留待后续）"——实现已支持
+  > `windows[].days`（校验/解析/判定/归属日语义见 `src/peak.js` 的 `windowDayMatch`）。
 - 不做赦免的持久化（明确只内存）；不做赦免批量操作（逐绑定操作）。
 - BACKENDS 的 target/apiKey 仍不进网页写路径；peak 编辑不触碰凭据。
 - 不改变现有上游 429/529 透传与 `maxRetryAfter` 覆写行为。
@@ -272,13 +274,22 @@ env 中所有 `BACKENDS[id].peak` 一律不生效（文件数组旧形态 = back
   `ENDPOINTS` 示例补 endpoint/mapping peak 注释；ENDPOINTS_FILE 段补对象
   形态与 `BACKEND_PEAKS` 保留键说明。
 
-## 10. 留给实现者的决策
+## 10. 留给实现者的决策——**已于实现时定稿**,2026-12-11 逐条回填
 
-- tz offset 换算的具体实现与 DST 注释写法；`Intl` 老版本 Bun 的行为核对。
-- 日志/审计措辞；状态面板刷新粒度（建议本地分钟级重算，不新增请求）。
-- 豁免 Map 惰性清理的触发点（列绑定时顺手清即可）。
-- e2e 用例切分与 mock 规则文件组织。
-- 测试时钟注入接口的形态（纯函数注入 now 即可，不做全局 mock 时钟）。
+> 口径订正:原文是"留给实现者的决策",实现早已全部落地。逐条回填如下。
+
+- tz offset 换算的具体实现与 DST 注释写法 → **首估 + ±1h 三点采样 offset + 回读合法性校验**的
+  候选枚举(`src/peak.js` 的 `epochCandidatesForTzMinute`);DST 近似取舍与残余误差在模块头注释里写明。
+  `Intl` 老版本 Bun 的行为 → 依赖 `Intl.DateTimeFormat` 的标准行为,不做额外兼容分支。
+- 日志/审计措辞 → 拒答日志含**级别 / 目标 / 窗口摘要 / Retry-After**
+  (窗口摘要取配置的原始 `HH:MM` + spill 标注 + 中文星期,见 `src/peak.js` 的 `windowSummary`)。
+- 状态面板刷新粒度 → **本地分钟级重算,不新增请求**:挂在既有的 `renderAdminState` 每 tick 上,
+  按指纹(绑定数据 + canEdit + sudoLive)变化才重建 DOM。
+- 豁免 Map 惰性清理的触发点 → **列绑定时顺手清**(绑定消失即清,避免幽灵条目)。
+- e2e 用例切分与 mock 规则文件组织 → `tests/e2e/specs/peak-gating.spec.js` +
+  `tests/e2e/mock-rules.json`;集成层在 `tests/integration/test-peak-integration.js`(多实例)。
+- 测试时钟注入接口的形态 → **纯函数注入 now**,不做全局 mock 时钟
+  (`minuteOfDayInTz` / `pickGateHit` / `retryAfterSec` 等都接 `nowMs` 参数)。
 
 ## 11. builder check 落定记录（设计者拍板，2026-12-05）
 
