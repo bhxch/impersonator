@@ -162,7 +162,7 @@ Note: with `User=` set in the unit, the service user needs read access to **ever
 | `src/capture-archive.js` | Capture archive reading module (file enumeration / async chunked scanning into an index / record retrieval / body search) |
 | `src/viewer/` | Pure-logic modules shared by browser and node (incremental JSON scanner / SSE assembler / family parsers); **must be deployed alongside `src/`** — the admin page loads them via `/_admin/viewer/<name>.js` |
 | `public/admin.html` | Admin console page (config inspection / endpoint editing / logs / request stream / archive browser / large-body page; runtime-required, deployed to `public/` alongside `src/`) |
-| `tools/mock-backend.js` | Mock upstream server with programmable responses (for tests / troubleshooting) |
+| `tools/mock-backend.js` | Mock upstream server with programmable responses (for tests / troubleshooting); runnable as a CLI or reused in-process via `createMockServer()` |
 | `deploy/impersonator.service` | systemd service unit file |
 | `impersonator.env.example` | Configuration example (annotated) |
 | `tests/unit/test-converter.js` | Protocol conversion unit tests |
@@ -183,6 +183,13 @@ Note: with `User=` set in the unit, the service user needs read access to **ever
 | `tests/integration/test-reload-endpoints-integration.js` | Endpoint config reload API integration tests (`POST /_admin/api/endpoints/reload`, spawns the real service + ENDPOINTS_FILE deployment shape) |
 | `tests/integration/test-capture-archive-integration.js` | Capture archive API integration tests (spawns the real service) |
 | `tests/integration/test-viewer-modules-integration.js` | Browser shared-module static route and CSP integration tests (spawns the real service) |
+| `tests/integration/test-proxy-api-integration.js` | Proxy forwarding contract tests (via the mock upstream: error codes / outbound headers / path assembly / model detection / response rewriting) |
+| `tests/integration/test-proxy-function-integration.js` | Proxy forwarding functional tests (via the mock upstream: protocol conversion end-to-end / credential lifecycle / large-response round trip) |
+| `tests/integration/test-admin-api-integration.js` | Admin API contract tests (route-by-route × auth tier × parameter validation matrix) |
+| `tests/integration/test-capture-api-integration.js` | Capture & archive API contract tests (filtering / paging / path traversal / protocol signal headers) |
+| `tests/integration/test-peak-api-integration.js` | Peak-hour gating & exemption contract tests (three binding layers / exemption / revocation / bindings view) |
+| `tests/integration/test-capture-function-integration.js` | Capture observation full business-loop functional tests (open window → flush → archive → search → export) |
+| `tests/helpers/mock-harness.js` | Shared integration-test harness (inlined mock upstream + service under test + login/sudo + port-range registry) |
 | `tests/e2e/` | Playwright end-to-end tests (own package.json, see its README) |
 | `docs/` | Design documents and historical plans |
 

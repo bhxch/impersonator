@@ -178,7 +178,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 | `src/capture-archive.js` | 抓包归档读取模块（文件枚举 / 异步分片扫描建索引 / 记录取数 / 正文搜索） |
 | `src/viewer/` | 浏览器与 node 共用的纯逻辑模块（JSON 增量扫描器 / SSE 组装器 / 族解析器）；**须随 `src/` 一并部署**，管理台经 `/_admin/viewer/<name>.js` 加载 |
 | `public/admin.html` | 管理控制台页面（配置查看 / 端点编辑 / 日志 / 请求流 / 归档浏览 / 大 body 独立页；运行期必须，随 `src/` 部署于 `public/`） |
-| `tools/mock-backend.js` | 可预置响应的 mock 上游服务（测试 / 排障用） |
+| `tools/mock-backend.js` | 可预置响应的 mock 上游服务（测试 / 排障用）；既可当 CLI 起，也可 `createMockServer()` 内联复用 |
 | `deploy/impersonator.service` | systemd 服务单元文件 |
 | `impersonator.env.example` | 配置示例（含注释说明） |
 | `tests/unit/test-converter.js` | 协议转换单元测试 |
@@ -199,6 +199,13 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 | `tests/integration/test-reload-endpoints-integration.js` | 端点配置重载 API 集成测试（`POST /_admin/api/endpoints/reload`，spawn 真实服务 + ENDPOINTS_FILE 部署形态） |
 | `tests/integration/test-capture-archive-integration.js` | 抓包归档 API 集成测试（spawn 真实服务） |
 | `tests/integration/test-viewer-modules-integration.js` | 浏览器共享模块静态路由与 CSP 集成测试（spawn 真实服务） |
+| `tests/integration/test-proxy-api-integration.js` | 代理转发契约面集成测试（走 mock 上游：错误码 / 出站头 / 路径拼装 / 模型识别 / 响应改写） |
+| `tests/integration/test-proxy-function-integration.js` | 代理转发功能测试（走 mock 上游：协议转换端到端 / 凭据生命周期 / 大响应体往返） |
+| `tests/integration/test-admin-api-integration.js` | 管理 API 契约面集成测试（逐路由 × 鉴权分级 × 参数校验矩阵） |
+| `tests/integration/test-capture-api-integration.js` | 抓包与归档 API 契约面集成测试（筛选 / 分页 / 路径穿越 / 协议信号头） |
+| `tests/integration/test-peak-api-integration.js` | 高峰闸门与赦免契约面集成测试（三层绑定 / 赦免 / 撤销 / bindings 呈现） |
+| `tests/integration/test-capture-function-integration.js` | 抓包观测完整业务闭环功能测试（开窗 → 落盘 → 归档 → 检索 → 导出） |
+| `tests/helpers/mock-harness.js` | 集成测试共享脚手架（内联 mock 上游 + 被测服务 + 登录/提权 + 端口段登记） |
 | `tests/e2e/` | Playwright 端到端测试（自带 package.json，详见其 README） |
 | `docs/` | 设计文档与历史计划 |
 
