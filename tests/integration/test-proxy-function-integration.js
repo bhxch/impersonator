@@ -612,12 +612,18 @@ describe('代理转发主链路 · 上游响应语义(透传/钳制/剥离/错�
     };
     let mock, svc;
 
+    // 直连逐字节透传专用正文:刻意非标准格式(多余空格、非 ASCII 转义、换行),
+    // mock 对字符串 body 原样发出(不走 JSON.stringify),故这份字节就是上游原文。
+    // 代理若重新序列化(缩进/键序/空白规范化)字节必变 → 断言得以咬住。
+    const RAW_BODY = '{"z":1,  "a" : 2,\n"nested":{"k":"v"}}';
+
     before(async () => {
         mock = await h.startMockUpstream([
             { method: 'POST', path: '/v1/rl', status: 429, headers: Object.assign({ 'retry-after': '999', 'x-keep': 'keep-me' }, STRIP_HEADERS), body: { error: { message: 'rate limited', type: 'rate_limit_error' } } },
             { method: 'POST', path: '/v1/err', status: 500, body: { error: { message: 'boom', type: 'server_error' } } },
             { method: 'POST', path: '/v1/text', status: 200, headers: { 'Content-Type': 'text/plain' }, body: 'not json at all' },
             { method: 'POST', path: '/v1/ok', status: 200, body: { id: 'x', model: 'upstream-model', choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } } },
+            { method: 'POST', path: '/v1/raw', status: 200, body: RAW_BODY },
         ]);
         svc = await h.startService({
             portBase: PORT_D,
@@ -699,6 +705,17 @@ describe('代理转发主链路 · 上游响应语义(透传/钳制/剥离/错�
         const body = await res.text();
         assert.equal(JSON.parse(body).choices[0].message.content, 'hi', '上游 OpenAI 响应未被改写');
         assert.equal(JSON.parse(body).model, 'upstream-model');
+    });
+
+    // 字节级判定:只比字段的话,代理把正文重新序列化(缩进/键序/空白变化)照样通过。
+    // 上游给的是刻意非标准格式的正文,任何一次重新序列化都会改变字节。
+    it('直连场景上游正文逐字节一致(重新序列化会露馅)', async () => {
+        const res = await post('/plain/v1/raw');
+        assert.equal(res.status, 200);
+        const body = await res.text();
+        assert.equal(body, RAW_BODY, '客户端收到的正文须与上游原文逐字节一致');
+        // 反向确认:这份正文确实是「非标准格式」,即该断言有判别力
+        assert.notEqual(body, JSON.stringify(JSON.parse(body)), '夹具须是重新序列化会改变字节的形态');
     });
 });
 
