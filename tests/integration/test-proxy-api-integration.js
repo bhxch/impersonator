@@ -25,11 +25,12 @@
 //   - tools/mock-backend.js(mock 上游,用规则声明预置响应)
 //   - 本机需安装 bun(被测服务以 bun 运行 src/impersonator.js)
 //
-// 关于夹具的两点说明:
-//   ① mock 上游的记录形态是 {path(=URL 的 pathname,不含查询串), headers(Node 已把键名小写化)},
-//      无法表达「查询串透传」「出站头键名大小写保真」两项契约,故这两组用例另起一个本文件内的
-//      原始上游记录器(raw-recorder),记录 req.url 与 req.rawHeaders(保留头名原始大小写)。
-//   ② hop-by-hop 用例要发 Node HTTP 客户端不允许发的头(trailer/keep-alive 等),故用裸 socket 发原始报文。
+// 关于夹具的三点说明:
+//   ① 出站头的「键名大小写保真」用 mock 上游的 rawHeaders 记录 + harness 的 rawHeadersToObject
+//      断言(mock 的 headers 字段被 Node 规范化成小写,只有 rawHeaders 保留原始大小写)。
+//   ② mock 上游记录的 path 是 URL 的 pathname(不含查询串),故「query string 透传」那组用例
+//      另起一个本文件内的原始上游记录器(raw-recorder),记录完整的 req.url。
+//   ③ hop-by-hop 用例要发 Node HTTP 客户端不允许发的头(trailer/keep-alive 等),故用裸 socket 发原始报文。
 
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
@@ -43,8 +44,8 @@ const PORT_BASE = 27700;
 // ---------- 本文件内的两个小工具 ----------
 
 /**
- * 原始上游记录器:记录 req.url(含查询串)与 req.rawHeaders(保留头名原始大小写)。
- * mock 上游的记录形态表达不了这两项契约,故本文件自建。
+ * 原始上游记录器:记录 req.url(含查询串)。
+ * mock 上游记录的 path 是 pathname(不含查询串),表达不了「查询串透传」这项契约,故本文件自建。
  */
 function startRawRecorder() {
     const records = [];
@@ -139,7 +140,7 @@ function sendOversizeJson(baseUrl, pathname, totalBytes) {
     });
 }
 
-/** 扁平 header 数组 → 对象(取头名原样的小写形式),便于按名断言 */
+/** 扁平 header 数组 → 对象(键名统一小写,便于按名断言;大小写保真断言用 h.rawHeadersToObject) */
 function headerMap(rawHeaders) {
     const out = {};
     for (let i = 0; i < rawHeaders.length; i += 2) out[rawHeaders[i].toLowerCase()] = rawHeaders[i + 1];
@@ -211,7 +212,7 @@ describe('端点匹配与入站鉴权(404 / 401 / inboundApiKey / 双凭据 OR)'
         const r = await fetch(`${svc.baseUrl}/ky/v1/x`, { headers: { 'x-api-key': 'nope' } });
         assert.equal(r.status, 401);
         assert.deepEqual(await r.json(), { error: 'Unauthorized' });
-        assert.equal(mock.requests().length, before, '401 分支不得向上站发请求');
+        assert.equal(mock.requests().length, before, '401 分支不得向上游发请求');
     });
 
     it('端点同时配 inboundBearer 与 inboundApiKey:任一凭据满足即通过(OR 语义)', async () => {
@@ -284,21 +285,24 @@ describe('代理路径请求体解析(400 Invalid JSON body / 413 Payload too la
 // ---------- ③ 出站请求头构造 ----------
 
 describe('出站请求头构造(hop-by-hop 剥离 / Host / 凭据大小写保真 / Content-Length / Accept-Encoding)', () => {
-    let rec = null;
+    let mock = null;
     let svc = null;
     const BACKEND_KEY = 'sk-BACKEND-key-123';
 
+    // 取上游最近一次收到的请求记录(mock 的 rawHeaders 保留头名原始大小写)
+    const lastUp = () => mock.requests()[mock.requests().length - 1];
+
     before(async () => {
-        rec = startRawRecorder();
-        const recPort = await rec.listen();
+        mock = await h.startMockUpstream([]);
         svc = await h.startService({
+            mock,
             portBase: PORT_BASE + 20,
             backends: {
-                rec: { target: `http://127.0.0.1:${recPort}`, protocol: 'openai' },
-                keyed: { target: `http://127.0.0.1:${recPort}`, protocol: 'openai', apiKey: BACKEND_KEY },
+                mock: { target: mock.baseUrl, protocol: 'openai' },
+                keyed: { target: mock.baseUrl, protocol: 'openai', apiKey: BACKEND_KEY },
             },
             endpoints: [
-                { path: '/hd', default_backend: 'rec' },                                                      // 直连,后端无 apiKey
+                { path: '/hd', default_backend: 'mock' },                                                      // 直连,后端无 apiKey
                 { path: '/hk', default_backend: 'keyed' },                                                    // 直连,后端有 apiKey
                 { path: '/hc', protocol: 'anthropic-compat', default_backend: 'keyed', stripPathPrefix: true }, // 协议转换
             ],
@@ -307,7 +311,7 @@ describe('出站请求头构造(hop-by-hop 剥离 / Host / 凭据大小写保真
 
     after(async () => {
         if (svc) await svc.stop();
-        if (rec) await rec.close();
+        if (mock) await mock.close();
     });
 
     it('hop-by-hop 头(connection/te/trailer/proxy-authorization/keep-alive/upgrade)不入出站请求', async () => {
@@ -325,7 +329,7 @@ describe('出站请求头构造(hop-by-hop 剥离 / Host / 凭据大小写保真
         ].join('\r\n');
         const resp = await socketRequest(svc.port, raw);
         assert.match(resp, /^HTTP\/1\.1 200/, `带 hop-by-hop 头的请求应正常转发(实际响应头:${resp.split('\r\n')[0]})`);
-        const up = headerMap(rec.records[rec.records.length - 1].rawHeaders);
+        const up = headerMap(lastUp().rawHeaders);
         for (const h of ['te', 'trailer', 'proxy-authorization', 'keep-alive', 'upgrade']) {
             assert.equal(up[h], undefined, `hop-by-hop 头 ${h} 不得透传给上游`);
         }
@@ -335,13 +339,13 @@ describe('出站请求头构造(hop-by-hop 剥离 / Host / 凭据大小写保真
 
     it('出站 Host 头只含主机名、不含端口', async () => {
         await request(svc.baseUrl, '/hd/v1/x');
-        const up = headerMap(rec.records[rec.records.length - 1].rawHeaders);
+        const up = headerMap(lastUp().rawHeaders);
         assert.equal(up.host, '127.0.0.1', '出站 Host 应为后端主机名(不含端口)');
     });
 
     it('入站 authorization 键名与方案前缀大小写保真,值被换成后端 apiKey', async () => {
         await request(svc.baseUrl, '/hk/v1/x', { headers: { authorization: 'bearer client-tok' } });
-        const raw = rec.records[rec.records.length - 1].rawHeaders;
+        const raw = lastUp().rawHeaders;
         const idx = raw.findIndex(k => k.toLowerCase() === 'authorization');
         assert.notEqual(idx, -1, '出站应有 authorization 头');
         assert.equal(raw[idx], 'authorization', '出站头键名应保留客户端的原始大小写(小写)');
@@ -351,7 +355,7 @@ describe('出站请求头构造(hop-by-hop 剥离 / Host / 凭据大小写保真
 
     it('入站 x-api-key 的原始键名大小写保真,值被换成后端 apiKey', async () => {
         await request(svc.baseUrl, '/hk/v1/x', { headers: { 'X-API-KEY': 'client-key' } });
-        const raw = rec.records[rec.records.length - 1].rawHeaders;
+        const raw = lastUp().rawHeaders;
         const idx = raw.findIndex(k => k.toLowerCase() === 'x-api-key');
         assert.notEqual(idx, -1, '出站应有 x-api-key 头');
         assert.equal(raw[idx], 'X-API-KEY', '出站头键名应保留客户端的原始大小写(大写)');
@@ -360,7 +364,7 @@ describe('出站请求头构造(hop-by-hop 剥离 / Host / 凭据大小写保真
 
     it('后端配了 apiKey 但客户端未带任何凭据 → 出站不带任何凭据头(当前实际行为)', async () => {
         await request(svc.baseUrl, '/hk/v1/x');
-        const up = headerMap(rec.records[rec.records.length - 1].rawHeaders);
+        const up = headerMap(lastUp().rawHeaders);
         assert.equal(up.authorization, undefined, '客户端无凭据时不得凭空注入 Authorization');
         assert.equal(up['x-api-key'], undefined, '客户端无凭据时不得凭空注入 x-api-key');
     });
@@ -375,14 +379,14 @@ describe('出站请求头构造(hop-by-hop 剥离 / Host / 凭据大小写保真
             headers: { 'Content-Type': 'application/json' },
             body: orig,
         });
-        const rec0 = rec.records[rec.records.length - 1];
-        const up = headerMap(rec0.rawHeaders);
-        const sent = JSON.parse(rec0.body);
+        const up0 = lastUp();
+        const up = headerMap(up0.rawHeaders);
+        const sent = JSON.parse(up0.body);
         assert.deepEqual(sent.messages, [
             { role: 'system', content: 'You are helpful' },
             { role: 'user', content: 'hi' },
         ], '上游应收到转换后的 OpenAI 形态正文');
-        assert.equal(Number(up['content-length']), Buffer.byteLength(rec0.body), '出站 Content-Length 应等于转换后正文字节数');
+        assert.equal(Number(up['content-length']), Buffer.byteLength(up0.body), '出站 Content-Length 应等于转换后正文字节数');
         assert.notEqual(Number(up['content-length']), Buffer.byteLength(orig), '出站 Content-Length 不应沿用入站正文长度');
     });
 
@@ -392,7 +396,7 @@ describe('出站请求头构造(hop-by-hop 剥离 / Host / 凭据大小写保真
             headers: { 'Content-Type': 'application/json', 'x-api-key': 'client-key' },
             body: JSON.stringify({ model: 'claude-x', max_tokens: 10, messages: [] }),
         });
-        const raw = rec.records[rec.records.length - 1].rawHeaders;
+        const raw = lastUp().rawHeaders;
         const up = headerMap(raw);
         assert.equal(up.authorization, `Bearer ${BACKEND_KEY}`, '转换端点应把 x-api-key 转成 Authorization: Bearer <后端key>');
         assert.equal(up['x-api-key'], undefined, '转换端点出站不得再带 x-api-key');
@@ -402,11 +406,11 @@ describe('出站请求头构造(hop-by-hop 剥离 / Host / 凭据大小写保真
 
     it('Accept-Encoding:直连端点原样保留,协议转换端点删除', async () => {
         await request(svc.baseUrl, '/hd/v1/x', { headers: { 'accept-encoding': 'gzip, deflate' } });
-        const direct = headerMap(rec.records[rec.records.length - 1].rawHeaders);
+        const direct = headerMap(lastUp().rawHeaders);
         assert.equal(direct['accept-encoding'], 'gzip, deflate', '直连端点应原样保留 accept-encoding');
 
         await request(svc.baseUrl, '/hc/v1/x', { headers: { 'accept-encoding': 'gzip, deflate' } });
-        const conv = headerMap(rec.records[rec.records.length - 1].rawHeaders);
+        const conv = headerMap(lastUp().rawHeaders);
         assert.equal(conv['accept-encoding'], undefined, '协议转换端点应删除 accept-encoding(正文需重新序列化)');
     });
 });
