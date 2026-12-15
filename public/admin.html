@@ -128,6 +128,11 @@ h2 { font-size: 14px; margin: 30px 0 10px; color: var(--muted); font-weight: 600
 /* #page-content 内的区块标题（后端/高峰时段/端点）升为正文级（Task 12 §5.8）：
    16px 前景色、去字距；auth-card h2（登录卡）与 log/capture 页标题各有形态，不受本规则影响 */
 #page-content h2 { font-size: 16px; color: var(--fg); letter-spacing: normal; }
+/* 主页面区块标题行（.sec-head）：标题在左、动作钮在右。标题的块级外边距上移到本行
+   （h2 自身 margin 归零），使「标题 + 折叠钮」作为一行整体排版 */
+.sec-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 30px 0 10px; }
+.sec-head h2 { margin: 0; }
+.sec-head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
 .hidden { display: none !important; }
 /* 页面分派（body[data-mode]）显隐：只对「不属于本模式」的区块补 display:none，
    不强制显示、不碰现有 .hidden 门控。三区块终态各模式独占（均为 container 直下）：
@@ -541,8 +546,16 @@ try {
     </div>
 
     <div id="page-content" class="hidden">
-        <h2>后端</h2>
-        <div class="card table-card">
+        <!-- 区块标题行（.sec-head）：标题在左、动作钮在右。主页面三个区块各有折叠能力——
+             后端/高峰时段整块收起（钮在标题行），端点卡片一键折叠/展开（钮在标题行）。
+             折叠记忆见区块 15（sectionFoldBtn / foldAllEndpoints） -->
+        <div class="sec-head">
+            <h2>后端</h2>
+            <div class="sec-head-actions">
+                <button type="button" id="backends-fold" class="btn-sm btn-plain" aria-expanded="true" aria-controls="backends-body">收起 ▾</button>
+            </div>
+        </div>
+        <div id="backends-body" class="card table-card">
             <div class="table-wrap">
                 <table id="backends-table">
                     <thead>
@@ -556,8 +569,13 @@ try {
 
         <!-- 高峰时段面板：GET config 的 peak.bindings 驱动（渲染与赦免操作见区块 13） -->
         <div id="peak-section" class="hidden">
-            <h2>高峰时段</h2>
-            <div class="card table-card">
+            <div class="sec-head">
+                <h2>高峰时段</h2>
+                <div class="sec-head-actions">
+                    <button type="button" id="peak-fold" class="btn-sm btn-plain" aria-expanded="true" aria-controls="peak-body">收起 ▾</button>
+                </div>
+            </div>
+            <div id="peak-body" class="card table-card">
                 <div class="table-wrap">
                     <table id="peak-table">
                         <thead>
@@ -574,7 +592,15 @@ try {
             </div>
         </div>
 
-        <h2>端点</h2>
+        <div class="sec-head">
+            <h2>端点</h2>
+            <div class="sec-head-actions">
+                <!-- 端点卡片批量折叠：写 collapsedPaths（按 path 记忆）后重绘列表；
+                     筛选激活时禁用（筛选一律展开，折叠记忆不生效，见 foldAllEndpoints） -->
+                <button type="button" id="ep-fold-all" class="btn-sm btn-plain" title="折叠所有端点卡片">折叠全部</button>
+                <button type="button" id="ep-unfold-all" class="btn-sm btn-plain" title="展开所有端点卡片">展开全部</button>
+            </div>
+        </div>
         <p id="ep-edit-note" class="ctrl-note hidden"></p>
         <!-- 编辑工具栏：sudoEnabled && endpointsFileAvailable 才显示（驱动显隐见 renderEditGate） -->
         <div id="ep-toolbar" class="card ep-toolbar hidden">
@@ -1064,6 +1090,7 @@ try {
         } else {
             hide(endpointsEmpty);
         }
+        syncFoldAllBtns(list.length); // 批量折叠两钮可用态随端点数/筛选态同步
         if (canEdit()) renderEndpointsEdit(list);
         else renderEndpointsRead(list);
     }
@@ -2213,6 +2240,85 @@ try {
         sync();
         return btn;
     }
+
+    // --- 区块 15：主页面区块折叠（后端/高峰时段）+ 端点卡片批量折叠 ---
+    // 区块折叠：标题行折叠钮收起整块内容（只收内容，标题行与钮保留在原处），折叠态按区块键
+    // 记 localStorage（impersonator.sectionsCollapsed），与端点卡片的 epCollapsed 各存各的
+    var SECTION_COLLAPSE_KEY = 'impersonator.sectionsCollapsed';
+    var sectionCollapsed = (function () {
+        try {
+            var raw = localStorage.getItem(SECTION_COLLAPSE_KEY);
+            var obj = raw ? JSON.parse(raw) : null;
+            var s = new Set();
+            if (obj && typeof obj === 'object') {
+                Object.keys(obj).forEach(function (k) { if (obj[k]) s.add(k); });
+            }
+            return s;
+        } catch (e) { return new Set(); }
+    })();
+    function persistSectionCollapsed() {
+        try {
+            var obj = {};
+            sectionCollapsed.forEach(function (k) { obj[k] = true; });
+            localStorage.setItem(SECTION_COLLAPSE_KEY, JSON.stringify(obj));
+        } catch (e) { /* 存储不可用:仅本次会话生效 */ }
+    }
+    // 区块折叠钮：文案随状态翻转（收起 ▾ / 展开 ▸），aria-expanded 供读屏；
+    // 点击切换记忆并就地显隐内容容器，不走 rerender（渲染路径不碰区块折叠态）
+    function sectionFoldBtn(key, label, bodyEl, btn) {
+        var sync = function () {
+            var folded = sectionCollapsed.has(key);
+            btn.textContent = folded ? '展开 ▸' : '收起 ▾';
+            btn.setAttribute('aria-expanded', folded ? 'false' : 'true');
+            btn.setAttribute('aria-label', (folded ? '展开' : '收起') + label);
+            if (bodyEl) setHidden(bodyEl, folded);
+        };
+        btn.addEventListener('click', function () {
+            if (sectionCollapsed.has(key)) sectionCollapsed.delete(key); else sectionCollapsed.add(key);
+            persistSectionCollapsed();
+            sync();
+        });
+        sync();
+        return btn;
+    }
+    sectionFoldBtn('backends', '后端表格', document.getElementById('backends-body'),
+        document.getElementById('backends-fold'));
+    sectionFoldBtn('peak', '高峰时段面板', document.getElementById('peak-body'),
+        document.getElementById('peak-fold'));
+
+    // 端点卡片批量折叠：把当前全部端点 path 写进/移出 collapsedPaths 后重绘列表
+    // （重绘而非就地显隐：卡片的折叠态由 renderEndpoints 期间的 foldBtnFor 统一恢复，
+    // 与筛选/结构操作触发的重绘同一路径，不会出现记忆与画面分叉）
+    function foldAllEndpoints(fold) {
+        var list = Array.isArray(working) ? working : [];
+        list.forEach(function (ep) {
+            if (fold) collapsedPaths.add(ep.path); else collapsedPaths.delete(ep.path);
+        });
+        persistCollapsed();
+        renderEndpoints();
+    }
+    // 批量折叠两钮的可用态：无端点或筛选激活时禁用——筛选期间端点一律展开
+    // （折叠记忆不生效），此时点按只会写入记忆却不改变画面，故禁用并说明原因
+    function syncFoldAllBtns(count) {
+        var filtering = !!filterLower();
+        var disabled = count === 0 || filtering;
+        epFoldAllBtn.disabled = disabled;
+        epUnfoldAllBtn.disabled = disabled;
+        if (count === 0) {
+            epFoldAllBtn.title = '当前无端点';
+            epUnfoldAllBtn.title = '当前无端点';
+        } else if (filtering) {
+            epFoldAllBtn.title = '筛选激活时端点一律展开，折叠记忆不生效';
+            epUnfoldAllBtn.title = '筛选激活时端点一律展开，折叠记忆不生效';
+        } else {
+            epFoldAllBtn.title = '折叠所有端点卡片';
+            epUnfoldAllBtn.title = '展开所有端点卡片';
+        }
+    }
+    var epFoldAllBtn = document.getElementById('ep-fold-all');
+    var epUnfoldAllBtn = document.getElementById('ep-unfold-all');
+    epFoldAllBtn.addEventListener('click', function () { foldAllEndpoints(true); });
+    epUnfoldAllBtn.addEventListener('click', function () { foldAllEndpoints(false); });
 
     // --- 拖拽排序（端点卡 / 映射行共用;pointer events 统一鼠标与触屏） ---
     // 鼠标按下即拖;触屏/手写笔长按 DRAG_LONGPRESS_MS 激活(快速滑动视为滚动手势,让给
