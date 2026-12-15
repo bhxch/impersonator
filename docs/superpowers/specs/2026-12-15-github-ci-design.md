@@ -1,38 +1,86 @@
-# GitHub Actions CI 门禁设计
+# GitHub Actions CI 门禁设计（bun 运行时）
 
-日期：2026-12-15
+日期：2026-12-15（初版同日修订：Node 矩阵 → bun 单一运行时）
 状态：待批准
 
 ## 背景
 
-仓库此前没有任何 GitHub Actions 配置（`.github/` 目录不存在，git 历史中也没有过 workflow 文件）。本设计为从零建立的第一条流水线，定位是**合入门禁**：在 PR 与 push 到 `main` 时自动跑三层检查，全绿才算数。
+仓库此前没有任何 GitHub Actions 配置（`.github/` 目录不存在，git 历史中也没有过 workflow 文件）。本设计为从零建立的第一条流水线，定位是**合入门禁**：在 PR 与 push 到 `main` 时自动跑检查，全绿才算数。
 
 部署维持人工（rsync 到 `/opt/impersonator` + `systemctl restart`），不纳入 CI。
 
-## 实测基线（2026-12-15）
+## 运行时选型：bun（不是 Node）
+
+初版设计想用「Node 22/24 矩阵」跑测试。实测把这条路走死了：
+
+| 实测项 | 结论 |
+|---|---|
+| `node --test <目录>` | **只有 Node 26 支持**；Node 22/23/24 把目录当模块 require（`Cannot find module '.../tests/unit'`） |
+| Node 22 跑本仓测试 | **跑不过**：2 个 zstd 用例失败 + `test-capture.js` 挂死（zstd 压缩流不收尾） |
+| `engines.node: ">=22.15"` | **声明不成立**——测试实际只在 Node 26 上可跑 |
+| 生产运行时 | 是 bun（`deploy/impersonator.service` 的 `ExecStart=/usr/local/bin/bun`） |
+
+既然生产跑 bun，CI 就该跑 bun：**一个运行时、零版本矩阵**。bun 也实现了 `node:test` 的 describe/test/before/after 与 `node:assert`，本仓用例写法不用改。
+
+### bun 侧的实测结论
+
+| 实测项 | 结论 |
+|---|---|
+| `bun test` 跑本仓用例 | ✅ `describe`/`before`/`after`/`node:assert` 全部正常 |
+| 文件命名 | ❌ bun 的 runner **只收** `.test.`/`.spec.`/`_test.`/`_spec_` 命名的文件，本仓 25 个 `test-*.js` 收不到；bun **没有**配置命名模式的选项（只有 `--path-ignore-patterns`）→ 必须改名 |
+| 用例超时 | ⚠️ bun 的 runner **默认每个用例 5 秒超时**（node:test 无默认超时）→ 抓包那些等落盘的用例会被腰斩 |
+| e2e（Playwright） | ✅ `bunx playwright test` 可用，**108 passed** 全绿 |
+| 单元测试 | ⚠️ 552 pass / **2 fail**（zstd 截断检测，生产运行时上的真 bug，见下） |
+| 集成测试 | ⚠️ 337 pass / **22 fail**（三类，见下） |
+
+## 实测基线（2026-12-15，Node 26）
 
 | 检查 | 命令 | 结果 |
 |---|---|---|
 | 单元 + 集成 | `node --test tests/unit tests/integration` | **红**：917 用例 / 914 通过 / 0 失败 / 3 cancelled，退出码 1 |
 | e2e | `cd tests/e2e && npx playwright test` | 绿：108 passed（1.8m） |
 
-单元/集成变红的根因是 `tests/integration/test-peak-api-integration.js:796` 的 `holiday:"cn"` describe：`restSvc` 与 `workSvc` 两个服务共用同一个 `portBase: PORT_BASE + 80`，`tests/helpers/mock-harness.js` 的端口段登记表按设计直接抛错（防止两个在跑服务抢同一端口段），导致 `before` 钩子失败、其下 3 个子用例被取消。
+单元/集成变红的根因是 `tests/integration/test-peak-api-integration.js:796` 的 `holiday:"cn"` describe：`restSvc` 与 `workSvc` 两个服务共用同一个 `portBase: PORT_BASE + 80`，`tests/helpers/mock-harness.js` 的端口段登记表按设计直接抛错（防止两个在跑服务抢同一端口段），导致 `before` 钩子失败、其下 3 个子用例被取消。该冲突自 `734dd2f`（2026-12-11）起一直存在，是确定性失败而非偶发。
 
-该冲突自 `734dd2f`（2026-12-11，引入该用例）起一直存在，是确定性失败而非偶发。
+## bun 化要解决的三类问题
 
-**前置任务**：先把 `workSvc` 改到独立端口段（如 `PORT_BASE + 81`），单独立一个 commit（`fix(test): ...`）。CI 门禁必须建立在绿的基线上。
+### ① 真 bug：zstd 截断帧检测在 bun 下失效（生产运行时）
+
+`src/capture-archive.js` 的文件级状态判定是「解压产出为空 **或** 解压流报错 → unreadable」。截断的 zstd 帧在 **Node 26 会让解码器报错**（于是判 unreadable ✓），在 **bun 不报错**（解出部分内容，`produced > 0 && !hasError`）→ 被判成 **ok**，坏归档静默通过。
+
+现成的两个红测试正好是它的护栏（`tests/unit/test-capture-archive.js` 的「截断的 zstd 帧标记为 unreadable 并给出错误原因」与「搜索损坏的抓包文件抛错」）。
+
+**修法（运行时无关）**：写侧每条记录都以 `\n` 结尾（`src/capture.js:461` 的 `Buffer.from(line + '\n')`），所以读侧可以用「EOF 处有残余未换行内容」判定末条记录被截断 → unreadable + 错误原因。这不依赖解码器是否报错，node 与 bun 行为一致。
+
+### ② 既有 bug：peak-api 端口段冲突
+
+见上，与运行时无关，修法是给 `workSvc` 独立端口段（相距 20：单服务最多探测 20 个端口，两段可达范围不重叠）。
+
+### ③ 测试侧的 bun 差异（三类，不改产品代码）
+
+| 差异 | 现象 | 处理 |
+|---|---|---|
+| **bun 的 runner 默认 5 秒用例超时** | 抓包用例等落盘超过 5s → 超时中断 → 后续用例 ECONNREFUSED（服务已被 after 钩子停掉） | 脚本加 `--timeout 60000` |
+| **bun 的 fetch 客户端把出站 header 名规范化成 Title-Case** | 测试用 `fetch` 发的 `authorization` 到上游成了 `Authorization` → 「精确大小写」断言失败 | 断言大小写不敏感，或该处改用 `node:http` 客户端（bun 的 node:http **不**改写大小写，已实测） |
+| **抓包内存缓冲是懒的**（`pushMem` 只在最近 30 秒内有人轮询过 stream 时才收记录） | bun 下记录组装比测试的首次轮询更快 → 记录没进内存缓冲 → 「应看到 4 条记录」失败 | 测试先轮询一次 stream 再发请求（把「先轮询」从隐含前提变成显式前置） |
+
+补充实测（排除项，结论写进文档免得再查一遍）：
+
+- bun 的 **http 服务端**能原样保留客户端发来的 header 名（node 客户端 → bun 服务端，`x-FOO-bar` 原样收到）；是 bun 的 **fetch 客户端**改写了出站头名。代理的「保留原始大小写」逻辑本身没问题。
+- bun 的 zstd 压缩→解压往返与 node **完全一致**（同一输入产出 187 字节、精确还原）——不是 zstd 实现的锅。
+- bun 的 `IncomingMessage.pipe(PassThrough)` 会正常触发 tee 的 `end` 事件——旁路收集机制本身没问题。
 
 ## 目标 / 非目标
 
 **目标**
-- PR / push 到 `main` / 手动触发时，自动跑：语法校验、单元+集成测试、e2e 测试
-- 三层任一红 → 流水线红
-- 新提交自动取消同分支的旧运行（省额度，也避免看错结果）
+- PR / push 到 `main` / 手动触发时自动跑检查，全绿才算数
+- CI 只依赖 bun 一个运行时，与生产一致
+- 新提交自动取消同分支的旧运行
 
-**非目标**（本次明确不做，后续按需增量加）
+**非目标**（本次不做，后续按需增量加）
 - 自动部署、自托管 runner
 - 密钥扫描（gitleaks）、`public/admin.html` 体积护栏、夜间定时任务、tag 发布
-- ESLint 等真实 linter
+- ESLint 等真实 linter（用 `bun build` 做语法校验）
 
 ## 方案
 
@@ -57,75 +105,66 @@ concurrency:
 
 ### Job 1 — 语法校验（`syntax-check`）
 
-零依赖，不装任何东西：
+用 bun 自带的打包器当语法校验器（bun 没有 `--check`）：
 
 ```bash
-find src tools tests -name '*.js' -not -path '*/node_modules/*' -print0 \
-  | xargs -0 -n1 node --check
+bun build --target=bun --outdir="$RUNNER_TEMP/syntax" \
+  src/*.js src/viewer/*.js tools/*.js tests/unit/*.js tests/integration/*.js tests/helpers/*.js
 ```
 
-`node --check` 只做语法解析，83 个文件约 5 秒。覆盖 `src/`、`tools/`、`tests/`（含 `tests/e2e/specs/`）。
-
-`public/admin.html` 的内联 JS 不在这条校验范围内——它是一个 387KB 的单文件页面，抽取内联脚本超出本次范围。
+已实测：正常文件退出 0 且无输出；故意写 `const x = ;` 会报错并退出非 0。
 
 ### Job 2 — 单元 + 集成测试（`test`）
 
-```yaml
-strategy:
-  fail-fast: false
-  matrix:
-    node: [22, 24]
-```
-
-- `actions/setup-node@v4`（Node 22 / 24）——`package.json` 的 `engines.node` 是 `>=22.15`（归档检索用到 `zlib.createZstdDecompress()`，该 API 自 Node 22.15 才有）
-- `oven-sh/setup-bun@v2`——集成测试用 `spawn('bun', [APP_ENTRY])` 拉真实服务端跑（生产运行时也是 bun，见 `deploy/impersonator.service` 的 `ExecStart`）
-- 执行 `node --test tests/unit tests/integration`
-- `fail-fast: false`：两个 Node 版本都跑完，一眼看出是版本相关还是普遍失败
-- `timeout-minutes: 15`（本地实测约 14 秒，留足余量）
-
-根 `package.json` 无 dependencies、无 lock 文件 → 本 job 不需要任何 install 步骤。
-
-Node 版本矩阵与 bun 运行时是正交的两层：`node --test` runner 与被测的 node builtin 行为受 Node 版本影响；服务端运行时代码（`src/`）由 bun 执行。
+- `oven-sh/setup-bun@v2`（bun 1.4.5，与本仓开发/生产一致）
+- `bun test tests/unit tests/integration --timeout 60000`
+  - 改名后 `bun test <目录>` 能按目录过滤收集（bun 的过滤是路径正则）
+  - `--timeout 60000` 覆盖 bun 默认的 5 秒用例超时
+- 根 `package.json` 无依赖无 lock → 不需要 npm install
+- `timeout-minutes: 20`
 
 ### Job 3 — e2e（`e2e`）
 
-- `cd tests/e2e && npm ci`（有 `package-lock.json`，Playwright 是独立工具链，不进项目运行时依赖）
+- `cd tests/e2e && npm ci`（独立 Playwright 工具链，有自己的 lock）
 - `npx playwright install --with-deps chromium`
-- 同样需要 bun：`tests/e2e/playwright.config.js` 的 webServer 用 `bun ../../tools/mock-backend.js` 与 `bun start-impersonator.js` 起 mock 上游（9210）与被测服务（9211）
-- `npx playwright test`
-- 失败时**始终**上传 artifact：`tests/e2e/test-results/`（`trace: 'retain-on-failure'` 留下的 trace.zip 与失败截图）与 `tests/e2e/playwright-report/`
-  - 注意：默认 reporter 是 `[['list']]`，不产 HTML 报告；CI 里改用 `npx playwright test --reporter=list,html` 才有 `playwright-report/`
-- `timeout-minutes: 20`（本地实测 1.8m）
+- `bunx playwright test --reporter=list,html`（已实测 bun 下 108 全绿）
+- 失败时**始终**上传 `tests/e2e/test-results/`（含 trace）与 `tests/e2e/playwright-report/`
+  - HTML 报告需显式 `--reporter=list,html` 才有，默认的 `list` 不产出
+- `timeout-minutes: 25`
 
 ### 权限与缓存
 
 - 顶层 `permissions: contents: read`——三条流水线都只读代码，不写
-- `actions/setup-node` 开启 `cache: npm`，`cache-dependency-path: tests/e2e/package-lock.json`（e2e 是唯一有依赖的地方；bun 无依赖不缓存）
-- action 一律用主版本 tag（`@v4` / `@v2`），不 pin SHA：私有仓库、个人维护项目，可读性优先；若日后在意供应链再统一 pin
+- `actions/setup-node` 仅为 `npm ci` 提供 node（runner 自带；e2e 的 Playwright 工具链是 node 生态），开 `cache: npm` + `cache-dependency-path: tests/e2e/package-lock.json`
+- action 用主版本 tag（`@v4`/`@v2`），不 pin SHA：私有仓库、个人维护项目，可读性优先
 
 ### 仓库侧配套（不在仓库文件内）
 
-GitHub 仓库设置里把 `syntax-check` / `test` / `e2e` 配成 `main` 的必需状态检查（branch protection）。这一步在网页上点，代码里管不了。
+GitHub 仓库设置里把三个 job 配成 `main` 的必需状态检查（branch protection）——这一步在网页上点，代码里管不了。
 
 ## 考虑过但没做
 
 | 选项 | 不做的理由 |
 |---|---|
-| ESLint | 引入 devDependency + 一份配置 + 83 个文件的整改，首版收益不抵成本；`node --check` 先挡住语法错这一类。后续想加随时能加，不影响已有结构 |
-| 让 harness 支持 node 运行时（CI 跑纯 node 一轮） | 要改 `tests/helpers/mock-harness.js` 与 `tests/e2e/start-impersonator.js`，多一份失败面。生产是 bun，CI 跟着生产走即可 |
-| 自托管 runner 自动部署 | CI 任务将与生产服务同机运行，代价与收益不匹配；门禁价值高于自动上线 |
-| gitleaks 密钥扫描 | 值得做（仓库满地 API key），但不在本次选定范围，可作为下一个 workflow 增量加 |
-| `admin.html` 体积护栏 | 同上，独立增量 |
+| Node 版本矩阵 | 实测走死：22/23/24 不支持 `--test <目录>`，22 跑不过本仓测试；生产是 bun，CI 跟生产走 |
+| 保留 `node --test` 只钉一个 Node 版本 | 等于放弃「CI 与生产同运行时」，且 `engines.node` 的声明本来就不成立 |
+| ESLint | 引入 devDependency + 一份配置 + 25 个文件的整改；`bun build` 先挡住语法错这一类 |
+| 自托管 runner 自动部署 | CI 任务将与生产服务同机运行，代价与收益不匹配 |
+| gitleaks / 体积护栏 / 定时 / 发布 | 值得做，但不在本次选定范围，可作为下一个 workflow 增量加 |
 
 ## 留给实现者的
 
-1. 先修 `tests/integration/test-peak-api-integration.js` 的端口段冲突，`workSvc` 用独立段（如 `PORT_BASE + 81`），独立 commit，单独验证该文件绿
-2. 写 `.github/workflows/ci.yml`
-3. 本地自检：在有 bun 的机器上逐条跑 `node --check` 全量、`node --test tests/unit tests/integration`、`cd tests/e2e && npx playwright test`
-4. 首次推送后看 GitHub 上三条 job 的实际耗时与结论，再按实测定 `timeout-minutes` 与是否保留 Node 24 档
+1. 先修 peak-api 端口段（`workSvc` 用 `PORT_BASE + 100`），独立 commit
+2. 修 zstd 截断检测（读侧 EOF 残余判定），独立 commit
+3. 把集成测试收敛到 bun（三类差异，逐类改测试侧）
+4. 25 个测试文件改名 `test-*.js` → `*.test.js`，`package.json` 脚本切 bun
+5. 写 `.github/workflows/ci.yml`
+6. README 双语同步（目录结构表 30 行 + 脚本说明 + CI 徽章）
+7. 首跑验证并记录实测耗时
 
 ## 风险与已知缺口
 
-- **依赖 GitHub 托管 runner 出网**：e2e 要装 Chromium，holiday-cn 相关测试在 CI 里走的是本地夹具源（`tests/e2e/start-impersonator.js` 写死了本地节假日目录），不依赖网络
-- **私有仓库额度**：免费账户私有仓库 2000 分钟/月；e2e 单次约 2–3 分钟，Node 矩阵 × 2 档，常规 PR 量下够用
-- **Node 24 为当前 LTS、Node 22 为维护期**：两档都留，若将来想省额度砍掉 22 档即可
+- **改名触及面大**：25 个测试文件 + README 目录结构表 25 行 + `docs/` 里引用旧文件名的文档。改名用 `git mv` 保留历史
+- **bun 的 runner 语义与 node:test 有差异**：`--timeout` 默认 5s、文件收集规则、单进程执行（node:test 是每文件独立进程）→ 集成测试的端口段登记表在 bun 下跨文件共享（更严格，但顺序执行时合法）
+- **依赖 GitHub 托管 runner 出网**：e2e 要装 Chromium；holiday-cn 相关测试走本地夹具源，不依赖网络
+- **私有仓库额度**：免费账户私有仓库 2000 分钟/月；e2e 单次约 2 分钟，常规 PR 量下够用
