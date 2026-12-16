@@ -9,7 +9,7 @@
 //      不必再在测试里维护自己的 upstreamRecords 副本;
 //   ③ 预置响应与请求记录同源,「mock 返回 X 且确实收到 Y」这类双向断言不再需要两套夹具。
 //
-// 本文件是**共享库**,不是测试用例:bun test 只收 .test./.spec. 命名的文件,
+// 本文件是**共享库**,不是测试用例:bun test 只收 .test./.spec./_test_./_spec_ 命名的文件,
 // 本文件不以 .test. 结尾,故不会被收集(已实测 bun test 的收集规则)。
 
 const { spawn } = require('child_process');
