@@ -430,7 +430,7 @@ test('末条记录没有换行结尾（EOF 有残余）判截断：unreadable �
     const r = await archive.openArchive(dir, 'capture-20261206-001.zst', {});
     assert.strictEqual(r.state, 'unreadable');
     assert.ok(r.error, '必须带错误原因');
-    assert.match(r.error, /末尾不完整/, '原因须说明末条记录被截断');
+    assert.match(r.error, /末尾不完整/, '原因须说明末条记录未收尾');
 });
 
 // 判据二的**负向面**：0 字节文件（未收尾的活动文件）不得被归因为"截断/损坏"。

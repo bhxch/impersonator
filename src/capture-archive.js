@@ -390,7 +390,7 @@ async function forEachLine(filePath, stats, onLine, onSlice) {
         }
         // 末尾无换行的残余段（末行可能没有结尾换行）：非空白才算一行
         // tailIsLine 与「算不算一行」同口径：纯空白的残余段不算一行，也不判截断
-        // （否则会出现"不算一行却报末条记录被截断"的自相矛盾）。
+        // （否则会出现"不算一行却报末条记录未收尾"的自相矛盾）。
         let tailIsLine = false;
         if (partsLen) {
             const buf = Buffer.concat(parts, partsLen);
