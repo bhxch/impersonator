@@ -304,7 +304,7 @@ describe('代理转发主链路 · 协议转换端到端(客户端 Anthropic ⇄
         assert.equal(raw['x-api-key'], undefined);
     });
 
-    it('出站凭据缺省现状:客户端不带任何凭据时,出站请求不带任何凭据头(锁定当前实际行为,疑似缺陷)', async () => {
+    it('出站凭据缺省现状:客户端不带任何凭据时,出站请求不带任何凭据头(锁定当前实际行为,现状非待办)', async () => {
         const res = await fetch(`${svc.baseUrl}/keyai/v1/messages`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
@@ -314,7 +314,8 @@ describe('代理转发主链路 · 协议转换端到端(客户端 Anthropic ⇄
         const raw = rawToObj(lastRequest(mockJson).rawHeaders);
         // 当前实际行为:后端配了 apiKey,但客户端未带 Authorization/x-api-key 时,
         // 代理不会注入后端 key → 上游收不到任何凭据头。
-        // 与「后端配了 apiKey 就该带上」的直觉不符(疑似缺陷),此处锁定现状,不改生产代码。
+        // 与「后端配了 apiKey 就该带上」的直觉不符,但这是**现状**而非待办:本用例
+        // 把它锁住,不改生产代码。
         assert.equal(raw['authorization'], undefined, '现状:无入站凭据时不注入 authorization');
         assert.equal(raw['Authorization'], undefined);
         assert.equal(raw['x-api-key'], undefined);
