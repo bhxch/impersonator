@@ -406,9 +406,13 @@ async function forEachLine(filePath, stats, onLine, onSlice) {
             }
         }
         // EOF 仍有残余（末条记录没有换行结尾）→ 文件被截断。
-        // 不能只靠解码器报错判损坏：bun 的 zstd 解码器对截断帧不报错（Node 会），
-        // 那样截断的归档会被判成 ok，坏内容静默通过。写侧每条记录都以 '\n' 结尾
-        // （src/capture.js），故「EOF 有残余」是运行时无关的截断判据。
+        // 不能只靠解码器报错判损坏：bun 的 zstd 解码器对截断帧**从不报错**（Node 会），
+        // 且有两种表现（实测）：
+        //   - 单块小帧：什么都不吐 → 产出 0 → 靠 stateOf 的 produced===0 兜底判成
+        //     unreadable，但没有任何原因，且 searchArchive 不抛错、静默返回空结果；
+        //   - 多块帧：只吐解得完的那些块 → 产出 > 0 → 才会被判成 ok，坏内容静默通过。
+        // 写侧每条记录都以 '\n' 结尾（src/capture.js），故「EOF 有残余」是运行时无关的
+        // 截断判据（多块形态靠它；单块形态产出为空，由下面那条判据兜住）。
         //
         // 错误挂 streamError 而不是 stats.error：finally 块里的
         // `stats.error = streamError` 会覆盖 stats.error。
