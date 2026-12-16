@@ -152,7 +152,7 @@ bun build --target=bun --outdir="$RUNNER_TEMP/syntax" \
 
 - 顶层 `permissions: contents: read`——三条流水线都只读代码，不写
 - `actions/setup-node` 仅为 `npm ci` 提供 node（runner 自带；e2e 的 Playwright 工具链是 node 生态），开 `cache: npm` + `cache-dependency-path: tests/e2e/package-lock.json`
-- action 用主版本 tag（`@v4`/`@v2`），不 pin SHA：私有仓库、个人维护项目，可读性优先
+- action 用主版本 tag（`@v4`/`@v2`），不 pin SHA：个人维护项目，可读性优先
 
 ### 仓库侧配套（不在仓库文件内）
 
@@ -178,9 +178,25 @@ GitHub 仓库设置里把三个 job 配成 `main` 的必需状态检查（branch
 6. README 双语同步（目录结构表 30 行 + 脚本说明 + CI 徽章）
 7. 首跑验证并记录实测耗时
 
+## 首跑实测（2026-12-16，run 49747591351）
+
+推 main 后由 `push` 触发，三条 job **全绿**，总耗时 **153 秒**：
+
+| job | 耗时 | 本地对照 |
+|---|---|---|
+| 语法校验 | 7s | `bun build` 53 入口约 0.04s（CI 多的是 setup-bun 与 checkout） |
+| 单元+集成测试 | 42s | 本地 `bun test --timeout 60000 tests/unit tests/integration` 约 28s |
+| e2e (Playwright) | 149s | 本地 `bunx playwright test` 约 114s；CI 多的是装 chromium 与 `npm ci` |
+
+单次全量约 2.5 分钟，对常规提交量而言额度无忧（公开仓库，托管 runner 免费无限量）。
+
+**分支保护未配**：当前 PAT（细粒度）缺 Administration 写权限，`gh api` 设保护返回 403（连读都 403）。需在 GitHub 网页手工把三个 job 显示名 `语法校验` / `单元+集成测试` / `e2e (Playwright)` 配成 main 的必需状态检查。
+
+**备份端同步**：三端同步时 Azure DevOps 侧返回 HTTP 503（RPC 断开），该失败被包装脚本的 `|| true` 吞掉、只留一行红字——GitLab 与 GitHub 正常。备份端落后需重试。
+
 ## 风险与已知缺口
 
 - **改名触及面大**：25 个测试文件 + README 目录结构表 25 行 + `docs/` 里引用旧文件名的文档。改名用 `git mv` 保留历史
 - **bun 的 runner 语义与 node:test 有差异**：`--timeout` 默认 5s、文件收集规则、单进程执行（node:test 是每文件独立进程）→ 集成测试的端口段登记表在 bun 下跨文件共享（更严格，但顺序执行时合法）
 - **依赖 GitHub 托管 runner 出网**：e2e 要装 Chromium；holiday-cn 相关测试走本地夹具源，不依赖网络
-- **私有仓库额度**：免费账户私有仓库 2000 分钟/月；e2e 单次约 2 分钟，常规 PR 量下够用
+- **额度**：仓库实测是 **public**（`private=false`，`visibility=public`）→ GitHub 托管 runner 对公开仓库免费无限量，不存在私有仓库的 2000 分钟/月限制
