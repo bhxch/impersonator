@@ -65,7 +65,9 @@ jobs:
           test -d src/viewer || { echo '缺 src/viewer/:族专用视图与大 body 增量扫描不可用'; exit 1; }
       - name: 安装 e2e 依赖
         working-directory: tests/e2e
-        run: npm ci
+        # lock 里的 resolved 指向 npmmirror;npm 默认 replace-registry-host=npmjs 只替换
+        # host 恰为 registry.npmjs.org 的条目,第三方镜像会被原样拉取 → CI 强制走官方源。
+        run: npm ci --replace-registry-host=always --registry=https://registry.npmjs.org
       - name: 安装 chromium
         working-directory: tests/e2e
         run: npx playwright install --with-deps chromium
