@@ -420,7 +420,8 @@ async function forEachLine(filePath, stats, onLine, onSlice) {
             streamError = new Error('抓包文件末尾不完整：末条记录被截断');
         }
         // 另一种形态：源文件非空，但解压产出为空且解码器没报错。
-        // bun 的 zstd 解码器遇到截断帧会**静默放弃**（不产出、也不报错），Node 则报错。
+        // bun 的 zstd 解码器对截断帧**从不报错**（Node 会报错）：单块小帧时它**什么都不吐**
+        // （产出 0、无报错，实测）——本条判据抓的就是这一种；多块/大帧归判据一（EOF 有残余）管。
         // 产出为空 → 帧没解完 → 判坏（stateOf 本就会因 produced===0 判 unreadable，
         // 但没有原因就说不清坏在哪）。
         // **不预设成因**：源文件非空 + 产出为空也可能是"合法的空归档"（写侧 openFile
