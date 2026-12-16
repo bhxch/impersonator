@@ -136,7 +136,8 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 
 ## 部署信息
 
-- 运行时：Bun（`deploy/impersonator.service` 的 `ExecStart=/usr/local/bin/bun ...`）——生产与测试统一用 bun ≥ 1.4.5：`bun test` 跑单元与集成，`bunx playwright test` 跑 e2e；Node 侧代码仍兼容 Node ≥ 22.15（`package.json` 的 `engines.node` 已声明 `>=22.15`；归档检索用到 `zlib.createZstdDecompress()`，该 API 自 Node 22.15 才有），但不再用 Node 跑测试
+- 运行时：Bun（`deploy/impersonator.service` 的 `ExecStart=/usr/local/bin/bun ...`）——生产与测试统一用 bun ≥ 1.4.5：`bun test` 跑单元与集成，`bunx playwright test` 跑 e2e
+- Node 兼容性：代码层面兼容 Node ≥ 22.15（归档检索用到 `zlib.createZstdDecompress()`，该 API 自 Node 22.15 才有），但**测试不在 Node 上跑**——`node --test <目录>` 需 Node 26（Node 22/23/24 会把目录当模块 require），所以测试一律走 bun
 - 管理：systemd (`systemctl restart/stop/status/reload impersonator`;`reload` 热重载配置,不中断在途请求)
 - 日志:`journalctl -u impersonator`(重载审计日志——端点增删、鉴权变更——也在这里审查)
 
@@ -222,6 +223,6 @@ npm run test:integration # 仅集成测试（spawn 真实服务，需本机装 b
 npm run test:e2e         # Playwright 端到端（cd tests/e2e && bunx playwright test）
 ```
 
-CI 门禁：`.github/workflows/ci.yml` 在 PR 与 push 到 main 时自动跑语法校验、单元+集成测试与 e2e，三条全绿才算数。部署不在这条流水线内（内网 systemd，人工 `rsync` + `systemctl restart`）。
+CI 门禁：`.github/workflows/ci.yml` 在 PR 与 push 到 main 时自动跑语法校验、单元+集成测试与 e2e，三条全绿才算数（也可在 GitHub 上手动触发重跑）。部署不在这条流水线内（内网 systemd，人工 `rsync` + `systemctl restart`）。
 
 ⚠️ `bun test` 必须带目录过滤（如 `bun test tests/unit`）：裸 `bun test` 会把 `tests/e2e/specs/` 下的 Playwright 文件也当用例收进来（bun 不读 `playwright.config.js`），报一堆看不懂的错。
