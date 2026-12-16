@@ -1,0 +1,84 @@
+# CI 门禁:语法校验 + 单元/集成测试 + e2e。三条 job 全绿才算数。
+# 运行时统一用 bun——生产跑的是 bun(deploy/impersonator.service),CI 跟生产走。
+# 部署不在本流水线内——内网 systemd,保持人工 rsync + systemctl restart。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  syntax-check:
+    name: 语法校验
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.5'
+      - name: bun build 全量语法校验
+        run: |
+          bun build --target=bun --outdir="$RUNNER_TEMP/syntax" \
+            src/*.js src/viewer/*.js tools/*.js \
+            tests/unit/*.test.js tests/integration/*.test.js tests/helpers/*.js
+
+  test:
+    name: 单元+集成测试
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.5'
+      - name: bun test（单元+集成）
+        run: bun test --timeout 60000 tests/unit tests/integration
+
+  e2e:
+    name: e2e (Playwright)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: tests/e2e/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.5'
+      - name: 部署文件完整性自检
+        run: |
+          test -f public/admin.html || { echo '缺 public/admin.html:管理台不可用'; exit 1; }
+          test -d src/viewer || { echo '缺 src/viewer/:族专用视图与大 body 增量扫描不可用'; exit 1; }
+      - name: 安装 e2e 依赖
+        working-directory: tests/e2e
+        run: npm ci
+      - name: 安装 chromium
+        working-directory: tests/e2e
+        run: npx playwright install --with-deps chromium
+      - name: 运行 e2e
+        working-directory: tests/e2e
+        run: bunx playwright test --reporter=list,html
+      - name: 上传失败现场
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-artifacts
+          path: |
+            tests/e2e/test-results/
+            tests/e2e/playwright-report/
+          retention-days: 7
+          if-no-files-found: ignore
