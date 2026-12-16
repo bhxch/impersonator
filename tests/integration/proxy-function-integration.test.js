@@ -21,7 +21,7 @@
 //
 // 依赖什么夹具:
 //   - bun(生产运行时;被测服务由 bun 拉起 src/impersonator.js)
-//   - tests/helpers/mock-harness.js(共享脚手架:startMockUpstream/startService/login/sudo/headersToObject)
+//   - tests/helpers/mock-harness.js(共享脚手架:startMockUpstream/startService/login/sudo/headersToObject/requestRaw)
 //   - tools/mock-backend.js(可内联的 mock 上游;规则声明式预置响应,收到的请求可断言)
 //   - node:http(裸上游与裸客户端:mock 只记 pathname,查询串/请求行/hop-by-hop 头只能用裸上游断言)
 //
@@ -98,22 +98,10 @@ function startRawUpstream(handler) {
     });
 }
 
-// 裸客户端:fetch(undici) 会拦掉部分 hop-by-hop 头,这里用 node:http 直发,便于构造任意请求头
+// 裸客户端:node:http 直发,便于构造任意请求头(含 hop-by-hop 头与头名大小写)。
+// 不用 fetch:bun 的 fetch 客户端会把出站头名规范化成 Title-Case。
 function rawRequest(port, { method = 'POST', urlPath = '/', headers = {}, body = '' } = {}) {
-    return new Promise((resolve, reject) => {
-        const req = http.request({ host: '127.0.0.1', port, method, path: urlPath, headers }, (res) => {
-            const chunks = [];
-            res.on('data', d => chunks.push(d));
-            res.on('end', () => resolve({
-                status: res.statusCode,
-                headers: res.headers,
-                body: Buffer.concat(chunks).toString('utf8'),
-            }));
-        });
-        req.on('error', reject);
-        if (body) req.write(body);
-        req.end();
-    });
+    return h.requestRaw(`http://127.0.0.1:${port}`, { method, path: urlPath, headers, body });
 }
 
 // ===========================================================================
@@ -282,34 +270,34 @@ describe('代理转发主链路 · 协议转换端到端(客户端 Anthropic ⇄
 
     it('出站凭据形态:方案大小写与头名保真;转换模式下 x-api-key 转成 Authorization', async () => {
         // ① 透传模式(后端无 apiKey):入站 authorization 的头名与方案原样透传
-        let res = await fetch(`${svc.baseUrl}/ai/v1/messages`, {
+        await h.requestRaw(svc.baseUrl, {
             method: 'POST',
+            path: '/ai/v1/messages',
             headers: { 'content-type': 'application/json', authorization: 'bearer client-tok-A' },
             body: JSON.stringify({ model: 'claude-x', messages: [] }),
         });
-        await res.text();
         let raw = rawToObj(lastRequest(mockJson).rawHeaders);
         assert.equal(raw['authorization'], 'bearer client-tok-A', '后端无 apiKey 时客户端凭据原样透传(方案小写也保留)');
         assert.equal(raw['Authorization'], undefined, '不应另起一个大写 Authorization 头');
 
         // ② 后端配了 apiKey:客户端凭据被换成后端 key,方案大小写沿用客户端
-        res = await fetch(`${svc.baseUrl}/keyai/v1/messages`, {
+        await h.requestRaw(svc.baseUrl, {
             method: 'POST',
+            path: '/keyai/v1/messages',
             headers: { 'content-type': 'application/json', authorization: 'bearer client-tok-A' },
             body: JSON.stringify({ model: 'claude-x', messages: [] }),
         });
-        await res.text();
         raw = rawToObj(lastRequest(mockJson).rawHeaders);
         assert.equal(raw['authorization'], 'bearer sk-BACKEND-A', '客户端 bearer 方案 + 后端 key 组合');
         assert.ok(!('Authorization' in raw), '不应重复出现大写 Authorization 头');
 
         // ③ 转换模式 + 入站只有 x-api-key:转成 Authorization: Bearer <后端 key>,并删除 x-api-key
-        res = await fetch(`${svc.baseUrl}/keyai/v1/messages`, {
+        await h.requestRaw(svc.baseUrl, {
             method: 'POST',
+            path: '/keyai/v1/messages',
             headers: { 'content-type': 'application/json', 'X-API-KEY': 'k-client-A' },
             body: JSON.stringify({ model: 'claude-x', messages: [] }),
         });
-        await res.text();
         raw = rawToObj(lastRequest(mockJson).rawHeaders);
         assert.equal(raw['Authorization'], 'Bearer sk-BACKEND-A', 'x-api-key 被转成 Authorization: Bearer <后端 key>');
         assert.equal(raw['X-API-KEY'], undefined, '入站 x-api-key 不应再出现在出站请求里');
@@ -381,13 +369,15 @@ describe('代理转发主链路 · 模型映射与凭据生命周期(改映射�
     });
 
     // 以某个模型名打一次代理请求,返回上游收到的请求记录
+    // 用 node:http 客户端(而非 fetch):上游断言的是「客户端原始大小写的头名」,
+    // bun 的 fetch 会把出站头名规范化成 Title-Case,改写后断言必然取不到。
     async function callProxy(model, extraHeaders = {}) {
-        const res = await fetch(`${svc.baseUrl}/plain/v1/x`, {
+        const res = await h.requestRaw(svc.baseUrl, {
             method: 'POST',
+            path: '/plain/v1/x',
             headers: Object.assign({ 'content-type': 'application/json', authorization: 'Bearer client-tok-B' }, extraHeaders),
             body: JSON.stringify({ model, messages: [] }),
         });
-        await res.text();
         return res.status;
     }
 

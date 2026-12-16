@@ -13,6 +13,7 @@
 // (下划线变体实测为 _test./_spec.,非 _test_./_spec_.),本文件不以 .test. 结尾,故不会被收集。
 
 const { spawn } = require('child_process');
+const http = require('node:http');
 const net = require('net');
 const path = require('path');
 const { createMockServer } = require('../../tools/mock-backend');
@@ -208,6 +209,49 @@ async function sudo(baseUrl, password) {
     return sc.split(';')[0];
 }
 
+/**
+ * 保留 header 名原始大小写的 HTTP 客户端(基于 node:http)。
+ * 为什么不用 fetch:bun 的 fetch 客户端会把出站 header 名规范化成 Title-Case
+ * ('authorization' → 'Authorization'),而 bun 的 node:http 不改写——测「上游收到
+ * 客户端原始大小写」这类语义必须用后者(bun 的 http **服务端**能原样保留收到的
+ * 大小写,改写发生在客户端这一侧)。
+ * @param {string} baseUrl 形如 http://127.0.0.1:1234
+ * @param {object} [opts]
+ * @param {string} [opts.method='GET']
+ * @param {string} [opts.path='/']
+ * @param {object} [opts.headers={}] 头名按给定写法原样发出
+ * @param {string|Buffer} [opts.body] 省略/null 表示无请求体
+ * @returns {Promise<{status:number, headers:object, body:string}>}
+ */
+function requestRaw(baseUrl, { method = 'GET', path = '/', headers = {}, body } = {}) {
+    return new Promise((resolve, reject) => {
+        const u = new URL(path, baseUrl);
+        const hdrs = { ...headers };
+        // 未显式给 Content-Length 时按请求体长度补一个(调用方自带则不改写)
+        if (body != null && !Object.keys(hdrs).some(k => k.toLowerCase() === 'content-length')) {
+            hdrs['Content-Length'] = Buffer.byteLength(body);
+        }
+        const req = http.request({
+            hostname: u.hostname,
+            port: u.port,
+            path: u.pathname + u.search,
+            method,
+            headers: hdrs,
+        }, res => {
+            const chunks = [];
+            res.on('data', d => chunks.push(d));
+            res.on('end', () => resolve({
+                status: res.statusCode,
+                headers: res.headers,
+                body: Buffer.concat(chunks).toString('utf8'),
+            }));
+        });
+        req.on('error', reject);
+        if (body != null) req.write(body);
+        req.end();
+    });
+}
+
 // 扁平 header 数组(与 mock 上游记录同格式)→ 对象;同名头取最后一个
 function headersToObject(flat) {
     const out = {};
@@ -234,6 +278,7 @@ module.exports = {
     startService,
     login,
     sudo,
+    requestRaw,
     headersToObject,
     rawHeadersToObject,
 };

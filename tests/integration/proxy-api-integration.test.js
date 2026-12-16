@@ -21,7 +21,7 @@
 //   bun test tests/integration/proxy-api-integration.test.js
 //
 // 依赖:
-//   - tests/helpers/mock-harness.js(共享脚手架:startMockUpstream / startService / headersToObject)
+//   - tests/helpers/mock-harness.js(共享脚手架:startMockUpstream / startService / headersToObject / requestRaw)
 //   - tools/mock-backend.js(mock 上游,用规则声明预置响应)
 //   - 本机需安装 bun(被测服务以 bun 运行 src/impersonator.js)
 //
@@ -76,28 +76,11 @@ function startRawRecorder() {
 
 /**
  * 用 node:http 客户端发请求(不用 fetch:fetch(undici)会拒收 keep-alive/trailer 等头,
- * 也无法设置头名大小写)。返回 {status, headers, body}。
+ * 也无法设置头名大小写——bun 的 fetch 还会把出站头名规范化成 Title-Case)。
+ * 实现复用共享脚手架的 requestRaw,返回 {status, headers, body}。
  */
 function request(baseUrl, pathname, { method = 'GET', headers = {}, body = null } = {}) {
-    return new Promise((resolve, reject) => {
-        const u = new URL(pathname, baseUrl);
-        const hdrs = { ...headers };
-        if (body != null && !Object.keys(hdrs).some(k => k.toLowerCase() === 'content-length')) {
-            hdrs['Content-Length'] = Buffer.byteLength(body);
-        }
-        const req = http.request({ hostname: u.hostname, port: u.port, path: u.pathname + u.search, method, headers: hdrs }, res => {
-            const chunks = [];
-            res.on('data', c => chunks.push(c));
-            res.on('end', () => resolve({
-                status: res.statusCode,
-                headers: res.headers,
-                body: Buffer.concat(chunks).toString('utf8'),
-            }));
-        });
-        req.on('error', reject);
-        if (body != null) req.write(body);
-        req.end();
-    });
+    return h.requestRaw(baseUrl, { method, path: pathname, headers, body });
 }
 
 /** 裸 socket 发原始 HTTP 报文(用于 hop-by-hop 头:trailer/keep-alive/upgrade 等 Node 客户端拒收的头) */
