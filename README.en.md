@@ -121,7 +121,7 @@ For concrete endpoint and mapping configuration, see `impersonator.env.example`.
 ## Deployment
 
 - Runtime: Bun (`deploy/impersonator.service` uses `ExecStart=/usr/local/bin/bun ...`) — production and tests both run on bun ≥ 1.4.5: `bun test` for unit + integration, `bunx playwright test` for e2e
-- Node compatibility: the code is compatible with Node ≥ 22.15 (archive retrieval uses `zlib.createZstdDecompress()`, an API that only exists from Node 22.15), but **the tests do not run under Node** — `node --test <directory>` needs Node 26 (Node 22/23/24 require the directory as a module), so the test suite goes through bun
+- Node compatibility: the code is compatible with Node ≥ 22.15 (archive retrieval uses `zlib.createZstdDecompress()`, an API that only exists from Node 22.15), but **the tests do not run under Node** — measured: on Node 22/23/24 `node --test <directory>` tries to require the directory as a module, while Node 26 onwards supports the directory argument, so the test suite goes through bun
 - Management: systemd (`systemctl restart/stop/status/reload impersonator`; `reload` hot-reloads config without dropping in-flight requests)
 - Logs: `journalctl -u impersonator` (the reload audit log — endpoint add/remove, auth changes — lands here too)
 
@@ -207,6 +207,6 @@ npm run test:integration # integration tests only (spawns the real service, need
 npm run test:e2e         # Playwright end-to-end (cd tests/e2e && bunx playwright test)
 ```
 
-CI gate: `.github/workflows/ci.yml` runs the syntax check, unit + integration tests and e2e automatically on pull requests and pushes to `main`; all three must be green (it can also be triggered manually from GitHub to re-run). Deployment is not part of this pipeline (intranet systemd, manual `rsync` + `systemctl restart`).
+CI gate: `.github/workflows/ci.yml` runs the syntax check, unit + integration tests and e2e automatically on pull requests and pushes to `main`; all three must be green (the workflow can also be re-run manually from GitHub). Deployment is not part of this pipeline (intranet systemd, manual `rsync` + `systemctl restart`).
 
 ⚠️ `bun test` must be given a directory filter (e.g. `bun test tests/unit`): a bare `bun test` also collects the Playwright files under `tests/e2e/specs/` as test cases (bun does not read `playwright.config.js`), producing a pile of confusing errors.
