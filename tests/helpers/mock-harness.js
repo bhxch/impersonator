@@ -13,7 +13,7 @@
 // (下划线变体实测为 _test./_spec.,非 _test_./_spec_.),本文件不以 .test. 结尾,故不会被收集。
 
 const { spawn } = require('child_process');
-const http = require('node:http');
+const http = require('http');
 const net = require('net');
 const path = require('path');
 const { createMockServer } = require('../../tools/mock-backend');
@@ -221,9 +221,11 @@ async function sudo(baseUrl, password) {
  * @param {string} [opts.path='/']
  * @param {object} [opts.headers={}] 头名按给定写法原样发出
  * @param {string|Buffer} [opts.body] 省略/null 表示无请求体
+ * @param {number} [opts.timeoutMs=30000] 请求级超时;超时按错误 reject,
+ *        避免被测服务挂死时整个 promise 永不 settle、只能等 runner 的全局超时兜底
  * @returns {Promise<{status:number, headers:object, body:string}>}
  */
-function requestRaw(baseUrl, { method = 'GET', path = '/', headers = {}, body } = {}) {
+function requestRaw(baseUrl, { method = 'GET', path = '/', headers = {}, body, timeoutMs = 30000 } = {}) {
     return new Promise((resolve, reject) => {
         const u = new URL(path, baseUrl);
         const hdrs = { ...headers };
@@ -231,6 +233,20 @@ function requestRaw(baseUrl, { method = 'GET', path = '/', headers = {}, body } 
         if (body != null && !Object.keys(hdrs).some(k => k.toLowerCase() === 'content-length')) {
             hdrs['Content-Length'] = Buffer.byteLength(body);
         }
+        // settled 门闩:请求已完成后再触发超时/错误也不重复结算
+        let settled = false;
+        const finish = (fn, arg) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            fn(arg);
+        };
+        const timer = setTimeout(() => {
+            // 先结算再断开:门闩保证随后到达的 socket error 不再二次结算
+            finish(reject, new Error(`请求超时(${timeoutMs}ms): ${method} ${u.pathname}`));
+            req.destroy();
+        }, timeoutMs);
+        if (typeof timer.unref === 'function') timer.unref(); // 不因计时器本身吊住进程退出
         const req = http.request({
             hostname: u.hostname,
             port: u.port,
@@ -240,13 +256,15 @@ function requestRaw(baseUrl, { method = 'GET', path = '/', headers = {}, body } 
         }, res => {
             const chunks = [];
             res.on('data', d => chunks.push(d));
-            res.on('end', () => resolve({
+            // 响应体被中途掐断时 res 会发 error,一并走 reject(否则 promise 永不 settle)
+            res.on('error', e => finish(reject, e));
+            res.on('end', () => finish(resolve, {
                 status: res.statusCode,
                 headers: res.headers,
                 body: Buffer.concat(chunks).toString('utf8'),
             }));
         });
-        req.on('error', reject);
+        req.on('error', e => finish(reject, e));
         if (body != null) req.write(body);
         req.end();
     });

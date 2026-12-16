@@ -547,8 +547,11 @@ describe('代理转发主链路 · 请求合法性短路(错误语义与零上�
 
     it('入站 x-api-key 命中 → 转发且客户端的 x-api-key 值被换成后端 key(头名大小写保留)', async () => {
         const before = mock.requests().length;
-        const res = await fetch(`${svc.baseUrl}/keyed/v1/x`, {
-            method: 'POST', headers: { 'content-type': 'application/json', 'X-API-KEY': 'k-client-C' },
+        // 用 node:http 客户端:断言的是「上游收到的头名原始大小写」,不能依赖 bun 的 fetch
+        // 恰好不改写非标准头名(规范化表一变这条就会无征兆地红)
+        const res = await h.requestRaw(svc.baseUrl, {
+            method: 'POST', path: '/keyed/v1/x',
+            headers: { 'content-type': 'application/json', 'X-API-KEY': 'k-client-C' },
             body: '{"model":"m"}',
         });
         assert.equal(res.status, 200);
