@@ -1,7 +1,7 @@
-// test-peak-integration.js
+// peak-integration.test.js
 // 高峰时段 429 拒答 集成测试：spawn 真实服务（bun src/impersonator.js）+ 同进程极简 echo 上游，端到端验证。
-// 运行：node --test tests/integration/test-peak-integration.js（需本机安装 bun）
-// 模式复制 test-admin-integration.js（findFreePort/waitFor/echo 上游/spawn/after 兜底强杀），
+// 运行：bun test tests/integration/peak-integration.test.js（需本机安装 bun）
+// 模式复制 admin-integration.test.js（findFreePort/waitFor/echo 上游/spawn/after 兜底强杀），
 // echo 上游精简为：记录请求 + 返回 {ok:true}（本套件只关心网关侧行为，响应体形态无关）。
 
 const { describe, it, before, after } = require('node:test');

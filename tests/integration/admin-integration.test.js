@@ -1,6 +1,6 @@
-// test-admin-integration.js
+// admin-integration.test.js
 // 管理页面集成测试：spawn 真实服务（bun src/impersonator.js）+ 同进程 echo 上游，端到端验证。
-// 运行：node --test tests/integration/test-admin-integration.js（需本机安装 bun）
+// 运行：bun test tests/integration/admin-integration.test.js（需本机安装 bun）
 // 覆盖：鉴权与会话（Cookie 作用域/篡改/413/400）、config 脱敏、playground resolve、代理主路径回归。
 
 const { describe, it, before, after } = require('node:test');

@@ -6,13 +6,14 @@ mock 上游(`tools/mock-backend.js`,可预置响应) + impersonator 全链路浏
 
 ```bash
 cd tests/e2e
-npm install                 # @playwright/test(独立工具链,不影响项目运行时零依赖)
-npx playwright install chromium   # 首次需要下载浏览器
-npm test                    # 编排 mock(9210) + impersonator(9211) 并跑全部用例
-npm run ui                  # 交互式调试
+npm ci                      # @playwright/test(独立工具链,不影响项目运行时零依赖)
+bunx playwright install chromium   # 首次需要下载浏览器
+bunx playwright test        # 编排 mock(9210) + impersonator(9211) 并跑全部用例
+bunx playwright test --ui   # 交互式调试
 ```
 
 要求:本机安装 bun(impersonator 运行时)。端口 9210/9211 被占用时先释放。
+测试运行时是 bun(bunx),与生产一致。
 
 ## 覆盖
 

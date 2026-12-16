@@ -1,5 +1,5 @@
-// test-capture-api-integration.js
-// 抓包与归档 API 的**契约面**集成测试（补 tests/integration/test-capture-archive-integration.js
+// capture-api-integration.test.js
+// 抓包与归档 API 的**契约面**集成测试（补 tests/integration/capture-archive-integration.test.js
 // 已覆盖行为之外的缺口）。
 //
 // 覆盖什么：
@@ -20,12 +20,12 @@
 //      路径穿越的新形状在每个归档路由上都被拒。
 //
 // 怎么跑：
-//   cd /share/rw/repo/tools/impersonator && node --test tests/integration/test-capture-api-integration.js
+//   bun test tests/integration/capture-api-integration.test.js
 //
 // 依赖什么夹具：
 //   - tests/helpers/mock-harness.js（共享脚手架）：mock 上游（tools/mock-backend.js 内联工厂）
 //     + 被测服务（bun 跑 src/impersonator.js）+ 登录/提权会话。
-//   - 本文件独占端口段 29699 起（node --test 同目录文件并行跑，端口段互不重叠）。
+//   - 本文件独占端口段 29699 起（bun test 逐文件串行跑；各文件仍独占一段，避免与残留服务或手工并发跑撞端口）。
 //   - 归档侧用**手写夹具**：自己用 zstd 压缩器写「已收尾」的抓包文件（压缩器从不 flush，
 //     未 end 的文件在盘上是 0 字节 → 读不出内容），记录形态与生产方一致（字段序 = 生产形态：
 //     元数据段(截断标记 + 各侧字节数) → header 数组 → body → captureFile）。
@@ -41,7 +41,7 @@ const crypto = require('node:crypto');
 const h = require('../helpers/mock-harness');
 const captureMod = require('../../src/capture');
 
-const PORT_BASE = 29699;              // 本文件独占端口段（与其他并行测试文件隔离）
+const PORT_BASE = 29699;              // 本文件独占端口段（与其他测试文件隔离）
 const PASSWORD = 'capapi-pass-123';
 const SUDO_PASS = 'capapi-sudo-pass-456';
 

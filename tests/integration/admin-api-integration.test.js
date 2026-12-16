@@ -1,4 +1,4 @@
-// test-admin-api-integration.js
+// admin-api-integration.test.js
 // 管理 API 契约面集成测试：逐路由 × 鉴权分级（无会话 / 登录会话 / 已提权）× 参数校验矩阵。
 // 路由清单以 src/impersonator.js 的 handleAdminRequest 为准（页面本体与 viewer 静态模块之外，
 // 全部 /_admin/api/** 路由都在统一会话门 checkAdminAuth 之后，sudo 门在其内）。
@@ -17,9 +17,9 @@
 //   ⑦ 响应头契约：管理 JSON 统一 no-store + nosniff；管理页 no-store/nosniff/X-Frame-Options/CSP。
 //
 // 怎么跑：
-//   cd /share/rw/repo/tools/impersonator && node --test tests/integration/test-admin-api-integration.js
+//   bun test tests/integration/admin-api-integration.test.js
 //   （需本机安装 bun：被测服务由 bun 跑真实 src/impersonator.js。本文件独占端口段 28199~29199，
-//     与其他并行测试文件不冲突；每个 describe 用自己的 portBase。）
+//     与其他测试文件不冲突；每个 describe 用自己的 portBase。）
 //
 // 依赖什么夹具：
 //   tests/helpers/mock-harness.js（共享脚手架：内联 mock 上游 + 被测服务 + login/sudo 取 Cookie）。

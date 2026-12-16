@@ -1,6 +1,6 @@
-// test-capture-archive-integration.js
+// capture-archive-integration.test.js
 // 归档 API 集成测试（/files、/archive、/archive/record、/archive/search、/body）。
-// 运行：node --test tests/integration/test-capture-archive-integration.js
+// 运行：bun test tests/integration/capture-archive-integration.test.js
 //
 // 夹具要点：抓包文件必须"已收尾"才能扫出内容——zstd 压缩器从不 flush，未 end() 的
 // 文件在盘上是 0 字节（spec §7.2）。故夹具一律 end() 后再扫。

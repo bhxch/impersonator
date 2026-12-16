@@ -1,4 +1,4 @@
-// test-peak-api-integration.js
+// peak-api-integration.test.js
 // 高峰闸门与豁免 API 的**契约面**集成测试：spawn 真实服务(bun src/impersonator.js)+ 内联 mock 上游
 // (tools/mock-backend.js 工厂)，端到端钉住下列行为：
 //   ① 三层绑定(backend/endpoint/mapping)各自触发 429 时的响应体 / Retry-After / 拒答日志形态与差异
@@ -15,10 +15,10 @@
 //   ⑦ holiday:'cn' 的端到端行为（休息日放行 / 工作日照拦，节假日数据走本地目录源，不依赖网络）；
 //   ⑧ PUT /_admin/api/endpoints 的整体替换语义：未提交的 peak 被清空后闸门随之失效。
 //
-// 运行：node --test tests/integration/test-peak-api-integration.js（需本机安装 bun）
+// 运行：bun test tests/integration/peak-api-integration.test.js（需本机安装 bun）
 // 依赖夹具：tests/helpers/mock-harness.js（内联 mock 上游 + 被测服务 + 登录/提权脚手架）与
 //           tools/mock-backend.js（mock 上游工厂）；端点文件/节假日数据写在临时目录里。
-// 端口：本文件独占 27199 起的端口段（node --test 同目录文件并行跑，端口段互不重叠）。
+// 端口：本文件独占 27199 起的端口段（bun test 逐文件串行跑；各文件仍独占一段，避免与残留服务或手工并发跑撞端口）。
 
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
@@ -27,7 +27,7 @@ const os = require('os');
 const path = require('path');
 const h = require('../helpers/mock-harness');
 
-const PORT_BASE = 27199;              // 本文件独占端口段（与其他并行测试文件隔离）
+const PORT_BASE = 27199;              // 本文件独占端口段（与其他测试文件隔离）
 const PASSWORD = 'peakapi-pass-123';
 const SUDO_PASS = 'peakapi-sudo-pass-456';
 

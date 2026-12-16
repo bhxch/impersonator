@@ -1,6 +1,6 @@
-// test-peak.js
+// peak.test.js
 // peak 模块单元测试:配置校验/解析、时区墙钟分钟、窗口数学(含跨午夜)、绑定键与闸门命中。
-// 运行:node --test tests/unit/test-peak.js
+// 运行:bun test tests/unit/peak.test.js
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');

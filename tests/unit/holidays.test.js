@@ -1,8 +1,8 @@
-// test-holidays.js
+// holidays.test.js
 // holidays 模块单元测试:payload 解析校验、isOffDay 查询语义(true/false/null)、
 // 多源按序回退、pending(次年未公布)分类、lastError 聚合与缓存不回滚。
 // fetch/readFile/now 全程经 io 注入,零真实网络。
-// 运行:node --test tests/unit/test-holidays.js
+// 运行:bun test tests/unit/holidays.test.js
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');

@@ -1,8 +1,8 @@
-// test-viewer-modules-integration.js
+// viewer-modules-integration.test.js
 // 浏览器共享模块（src/viewer/）集成测试：spawn 真实服务（bun src/impersonator.js），
 // 验证 /_admin/viewer/<name>.js 白名单静态路由与、管理页 CSP 的 script-src 放宽。
-// 运行：node --test tests/integration/test-viewer-modules-integration.js（需本机安装 bun）
-// 模式复制 test-admin-integration.js（findFreePort/waitFor/spawn/after 兜底强杀）。
+// 运行：bun test tests/integration/viewer-modules-integration.test.js（需本机安装 bun）
+// 模式复制 admin-integration.test.js（findFreePort/waitFor/spawn/after 兜底强杀）。
 
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');

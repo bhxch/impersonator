@@ -1,4 +1,4 @@
-// test-proxy-api-integration.js
+// proxy-api-integration.test.js
 // 代理转发主链路「契约面」集成测试:拉起 mock 上游 + 被测服务(bun 跑 src/impersonator.js),
 // 直接打 HTTP,断言精确的状态码 / 响应头 / 上游实际收到的请求内容(method/path/headers/body)。
 //
@@ -17,8 +17,8 @@
 //      非 JSON 请求体不转换但响应仍转 Anthropic 形态(请求/响应转换不对称)
 //   ⑨ 后端不可用:502 Backend not configured / 502 Proxy upstream error
 //
-// 怎么跑(本文件独占端口段 27700 起,避免与并行跑的其它集成测试文件撞端口):
-//   cd /share/rw/repo/tools/impersonator && node --test tests/integration/test-proxy-api-integration.js
+// 怎么跑(本文件独占端口段 27700 起,避免与其它集成测试文件撞端口):
+//   bun test tests/integration/proxy-api-integration.test.js
 //
 // 依赖:
 //   - tests/helpers/mock-harness.js(共享脚手架:startMockUpstream / startService / headersToObject)

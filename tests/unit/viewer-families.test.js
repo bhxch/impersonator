@@ -1,10 +1,10 @@
-// test-viewer-families.js
+// viewer-families.test.js
 // 族描述表与族识别单元测试：三族区分性字段、结构歧义不猜、端点/后端协议作权威信号、
 // 响应侧判据、非 JSON 与畸形输入的降级、浏览器分支（UMD）可加载；
 // 判据级防线（判据矩阵 / 判据清单完备性核对 / 共有形态负向探针 / 撞车消解矩阵）；
 // 请求侧族解析器：三族请求体 → 统一 IR（消息块 / 段落 / 工具清单 / 摘要卡）；
 // 响应侧族解析器：三族响应规范对象 → 同一套 IR（摘要卡 / 段落 / 结束原因 / usage）。
-// 运行：node --test tests/unit/test-viewer-families.js
+// 运行：bun test tests/unit/viewer-families.test.js
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');

@@ -1,8 +1,8 @@
-// test-reload-endpoints-integration.js
+// reload-endpoints-integration.test.js
 // 端点配置重载 API(POST /_admin/api/endpoints/reload)集成测试:spawn 真实服务(bun
 // src/impersonator.js)+ 同进程 echo 上游,ENDPOINTS_FILE 部署形态(与 SIGHUP 用例的
 // env 层部署形态不同,故独立文件)——agent 改配置 JSON 后调接口免 SIGHUP 的全链路验证。
-// 运行:node --test tests/integration/test-reload-endpoints-integration.js(需本机安装 bun)
+// 运行:bun test tests/integration/reload-endpoints-integration.test.js(需本机安装 bun)
 // 覆盖:403 门控(未 sudo/sudo 未启用)、成功重载(rev 推进+新端点生效)、坏 JSON 500 透传
 // 明确错误且旧配置继续服务、配置规则违规(未知后端引用)500、env 层不受 reload 影响。
 

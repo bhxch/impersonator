@@ -1,8 +1,8 @@
-// test-viewer-sse.js
+// viewer-sse.test.js
 // SSE 事件解析与三族组装单元测试：event/data/注释/[DONE] 解析；三族按事件结构
 // 自动识别并组装成规范对象；Anthropic 工具入参增量、OpenAI chat 空 choices 末块、
 // Responses 分段定位；认不出族/空流/数据非 JSON 的降级；浏览器分支（UMD）可加载。
-// 运行：node --test tests/unit/test-viewer-sse.js
+// 运行：bun test tests/unit/viewer-sse.test.js
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');

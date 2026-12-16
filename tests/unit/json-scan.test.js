@@ -1,7 +1,7 @@
-// test-json-scan.js
+// json-scan.test.js
 // 增量 JSON 扫描器（SAX 事件流）单元测试：事件序列、原文偏移、字符串解码、
 // 语法错误识别（畸形 JSON 不得被当成完整 JSON）、截断表现、提前停止消费。
-// 运行：node --test tests/unit/test-json-scan.js
+// 运行：bun test tests/unit/json-scan.test.js
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');

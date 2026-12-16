@@ -1,4 +1,4 @@
-// test-proxy-function-integration.js
+// proxy-function-integration.test.js
 // 代理转发主链路 —— 功能测试(端到端业务流视角)
 //
 // 覆盖什么(按业务流组织,一次调用串多个环节,而非单点字段):
@@ -17,7 +17,7 @@
 //      SSE 每条 data 行顶层 model 字节级改写。
 //
 // 怎么跑(确切命令):
-//   cd /share/rw/repo/tools/impersonator && node --test tests/integration/test-proxy-function-integration.js
+//   bun test tests/integration/proxy-function-integration.test.js
 //
 // 依赖什么夹具:
 //   - bun(生产运行时;被测服务由 bun 拉起 src/impersonator.js)
@@ -26,7 +26,7 @@
 //   - node:http(裸上游与裸客户端:mock 只记 pathname,查询串/请求行/hop-by-hop 头只能用裸上游断言)
 //
 // 端口隔离:本文件独占 28999 起,每个 describe 用 100 的步长再错开一档
-// (node --test 并行跑同目录文件,端口互不踩)。
+// (bun test 逐文件串行跑,各文件仍独占一段,端口互不踩)。
 
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');

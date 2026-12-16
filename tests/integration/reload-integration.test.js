@@ -1,7 +1,7 @@
-// test-reload-integration.js
+// reload-integration.test.js
 // 配置热重载集成测试:spawn 真实服务(bun src/impersonator.js)+ 同进程 echo/SSE 上游,
 // 经 ENV_FILE 指向临时 env 文件驱动 SIGHUP 场景,端到端验证。
-// 运行:node --test tests/integration/test-reload-integration.js(需本机安装 bun)
+// 运行:bun test tests/integration/reload-integration.test.js(需本机安装 bun)
 // 覆盖:SIGHUP 生效、SSE 在途流跨重载、坏配置保留旧配置、文件全缺失降级、admin.html 重读。
 
 const { describe, it, before, after } = require('node:test');

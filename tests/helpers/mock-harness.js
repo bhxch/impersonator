@@ -9,8 +9,8 @@
 //      不必再在测试里维护自己的 upstreamRecords 副本;
 //   ③ 预置响应与请求记录同源,「mock 返回 X 且确实收到 Y」这类双向断言不再需要两套夹具。
 //
-// 本文件是**共享库**,不是测试用例:node --test 只收集 test-*.js / *.test.js 等命名,
-// 放在 tests/helpers/ 下不会被当作用例收集(已实测 node --test 目录收集规则)。
+// 本文件是**共享库**,不是测试用例:bun test 只收 .test./.spec. 命名的文件,
+// 本文件不以 .test. 结尾,故不会被收集(已实测 bun test 的收集规则)。
 
 const { spawn } = require('child_process');
 const net = require('net');
@@ -41,7 +41,7 @@ function findFreePort(start, limit = 50) {
 // 而根因(端口段重复)离现场很远。在起服务那一刻把冲突喊出来,比在断言里
 // 看到 undefined 强得多。
 //
-// 顺序复用同一段是合法的(node --test 的 describe 顺序执行,前一个服务已停),
+// 顺序复用同一段是合法的(bun test 的 describe 顺序执行,前一个服务已停),
 // 故登记随服务 stop 释放,只挡并发重叠。
 const usedPortBases = new Map();
 
@@ -119,8 +119,8 @@ async function startService(opts = {}) {
     if (backends) envBase.BACKENDS = JSON.stringify(backends);
     if (opts.endpoints) envBase.ENDPOINTS = JSON.stringify(opts.endpoints);
 
-    // 端口探测与真正绑定之间存在竞态窗口:node --test 并行跑同目录文件时,
-    // 两个文件可能同时探测到同一端口,其中一个服务 bind 失败(EADDRINUSE)起不来。
+    // 端口探测与真正绑定之间存在竞态窗口:并发跑的测试文件(或残留服务)可能同时
+    // 探测到同一端口,其中一个服务 bind 失败(EADDRINUSE)起不来。
     // 做法:绑定失败(child 早退)就换一个端口重试,而不是把锅甩给调用方。
     const maxAttempts = opts.portAttempts || 20;
     let lastErr = null;

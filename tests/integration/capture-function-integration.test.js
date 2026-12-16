@@ -1,8 +1,8 @@
-// test-capture-function-integration.js
+// capture-function-integration.test.js
 // 抓包与归档链路的**功能测试**（管理员视角的端到端业务闭环）。
 //
 // 怎么跑（确切命令）：
-//   cd /share/rw/repo/tools/impersonator && node --test tests/integration/test-capture-function-integration.js
+//   bun test tests/integration/capture-function-integration.test.js
 //
 // 覆盖什么：
 //   1) 完整业务闭环：开窗 → 打三种形态流量（JSON / SSE 事件流 / Anthropic↔OpenAI 转换）→
@@ -19,7 +19,7 @@
 //     （src/impersonator.js，bun 运行时），并提供 login / sudo / waitFor 等。
 //   - 上游用 mock-backend 规则区分流量：/plain（JSON）、/sse（SSE 事件流）、/conv（转换）、
 //     /fail（500）。各请求体/响应体带唯一标记，断言能定位到具体记录。
-//   - 端口：本文件独占 26599 起的端口段（node --test 同目录文件并行跑，端口段互不重叠）。
+//   - 端口：本文件独占 26599 起的端口段（bun test 逐文件串行跑；各文件仍独占一段，避免与残留服务或手工并发跑撞端口）。
 
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
@@ -33,7 +33,7 @@ const captureMod = require('../../src/capture'); // 只取 dayStr：文件名日
 
 const PASSWORD = 'cap-fn-pass-123';
 const SUDO_PASS = 'cap-fn-sudo-456';
-const PORT_BASE = 26599; // 本文件独占端口段（与其他并行测试文件隔离）
+const PORT_BASE = 26599; // 本文件独占端口段（与其他测试文件隔离）
 
 // 当日抓包文件名（生产口径：capture-<day>-<seq 三位补零>.zst）
 const captureName = (seq) => `capture-${captureMod.dayStr()}-${String(seq).padStart(3, '0')}.zst`;
