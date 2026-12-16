@@ -326,6 +326,10 @@ async function listCaptureFiles(dir, opts = {}) {
  * 扫描与重扫共用同一节奏（都不得整体阻塞代理主链路）。
  *
  * stats = { produced, error }：回填解压产出字节数与流错误（自身缺陷不吞，交调用方抛）。
+ *
+ * 截断检测（运行时无关）：解码器对截断帧的表现因运行时而异（Node 报错，bun 不报错
+ * 甚至静默不产出），故不能只靠解码器报错判损坏——本函数另行按「写侧每条记录都以
+ * '\n' 结尾」这一不变量检出截断，检出的截断同样经 stats.error 带出去（见函数末尾）。
  */
 async function forEachLine(filePath, stats, onLine, onSlice) {
     const rs = fs.createReadStream(filePath);
@@ -383,6 +387,7 @@ async function forEachLine(filePath, stats, onLine, onSlice) {
             }
         }
         // 末尾无换行的残余段（末行可能没有结尾换行）：非空白才算一行
+        const truncatedTail = partsLen;   // 记下：EOF 仍有残余 = 末条记录被截断
         if (partsLen) {
             const buf = Buffer.concat(parts, partsLen);
             parts = [];
@@ -391,6 +396,26 @@ async function forEachLine(filePath, stats, onLine, onSlice) {
                 no += 1;
                 if (onLine(no, buf, true) === false) return;
             }
+        }
+        // EOF 仍有残余（末条记录没有换行结尾）→ 文件被截断。
+        // 不能只靠解码器报错判损坏：bun 的 zstd 解码器对截断帧不报错（Node 会），
+        // 那样截断的归档会被判成 ok，坏内容静默通过。写侧每条记录都以 '\n' 结尾
+        // （src/capture.js），故「EOF 有残余」是运行时无关的截断判据。
+        //
+        // 错误挂 streamError 而不是 stats.error：finally 块里的
+        // `stats.error = streamError` 会覆盖 stats.error。
+        if (truncatedTail > 0 && !streamError) {
+            streamError = new Error('抓包文件末尾不完整：末条记录被截断');
+        }
+        // 另一种截断形态：源文件非空，但解压产出为空且解码器没报错。
+        // bun 的 zstd 解码器遇到截断帧会**静默放弃**（不产出、也不报错），Node 则报错。
+        // 产出为空 → 帧没解完 → 判损坏（stateOf 本就会因 produced===0 判 unreadable，
+        // 但没有原因就说不清坏在哪：帧未收尾？文件损坏？权限不足？）。
+        // 源文件本身为空（未收尾的抓包文件在盘上是 0 字节）不算损坏：那种情形由
+        // stateOf 的 produced===0 判 unreadable，不给"损坏"的理由。
+        // rs.bytesRead = 从盘上实读的字节数（Node/bun 都有该属性）。
+        if (!streamError && produced === 0 && rs.bytesRead > 0) {
+            streamError = new Error('抓包文件压缩帧不完整：解压没有产出');
         }
     } catch (e) {
         if (!streamError) throw e;   // 非流错误（自身缺陷）→ 不吞
@@ -600,8 +625,8 @@ async function scanFile(filePath, name, cap, onProgress, ring) {
         produced: stats.produced,    // 解压产出字节数（判 unreadable 用）
         // 出错与否**不靠错误消息文本判定**：message 可能为空串（如自定义 Error('')），
         // 空串会让 `if (scan.error)` 变假值 → 损坏文件被判成 ok（stateOf 用它）。
-        hasError: !!stats.error,     // 布尔事实：有流错误
-        error: stats.error ? stats.error.message : undefined,  // 解压/读盘错误原因（可能为空串）
+        hasError: !!stats.error,     // 布尔事实：有流错误或检出截断
+        error: stats.error ? stats.error.message : undefined,  // 解压/读盘/截断错误原因（可能为空串）
     };
 }
 
@@ -620,7 +645,8 @@ function resultCopy(res) {
 /**
  * 文件级状态三态（spec §7.2）——按**本次调用**的 isActiveFile 现算，绝不入缓存：
  *   active    —— 当前正在写的文件（活动文件名由 makeName(day, seq) 反推比对）
- *   unreadable—— 解压产出为空（压缩帧未收尾：未 end 的文件在盘上是 0 字节）或解压流报错
+ *   unreadable—— 解压产出为空（压缩帧未收尾：未 end 的文件在盘上是 0 字节）、
+ *                解压流报错、或检出截断（末条记录没换行结尾 / 帧没解完）
  *   ok        —— 正常解压出内容
  * 活动文件滚动收尾后 size/mtime 即冻结、缓存键不再变化——若把 state 固化进缓存，
  * 该文件会在 LRU 存续期内一直挂"正在写入"徽标。
