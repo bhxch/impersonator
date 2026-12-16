@@ -806,6 +806,7 @@ describe('高峰闸门契约：holiday:"cn" 的端到端过滤', () => {
         });
         workSvc = await h.startService({
             ...common,
+            portBase: PORT_BASE + 100,   // 与 restSvc 的 +80 相距 20：单服务最多探测 20 个端口,两段可达范围不重叠
             env: {
                 ADMIN_PASSWORD: PASSWORD, SUDO_PASSWORD: SUDO_PASS, ENV_FILE: '', ENDPOINTS_FILE: '',
                 HOLIDAY_CN_SOURCE: workDir,
