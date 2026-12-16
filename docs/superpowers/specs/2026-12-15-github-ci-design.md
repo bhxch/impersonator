@@ -27,8 +27,9 @@
 | 实测项 | 结论 |
 |---|---|
 | `bun test` 跑本仓用例 | ✅ `describe`/`before`/`after`/`node:assert` 全部正常 |
-| 文件命名 | ❌ bun 的 runner **只收** `.test.`/`.spec.`/`_test.`/`_spec_` 命名的文件，本仓 24 个 `test-*.js` 收不到；bun **没有**配置命名模式的选项（只有 `--path-ignore-patterns`）→ 必须改名 |
+| 文件命名 | ❌ bun 的 runner **只收** `.test.`/`.spec.`/`_test`/`_spec.` 命名的文件，本仓 24 个 `test-*.js` 收不到；bun **没有**配置命名模式的选项（只有 `--path-ignore-patterns`）→ 必须改名 |
 | 用例超时 | ⚠️ bun 的 runner **默认每个用例 5 秒超时**（node:test 无默认超时）→ 抓包那些等落盘的用例会被腰斩 |
+| 收集规则的坑 | ⚠️ bun 自己在报错行里印的 pattern（`**{.test,.spec,_test_,_spec_}.{js,ts,jsx,tsx}`）与它的**实际收集行为**不一致——实测收 `x.test.js`/`x.spec.js`/`x_test.js`/`x_spec.js`，**不收** `x_test_.js`/`x_spec_.js`（下划线变体是 `_test.`/`_spec.` 带点，不是 `_test_`） |
 | e2e（Playwright） | ✅ `bunx playwright test` 可用，**108 passed** 全绿 |
 | 单元测试 | ⚠️ 552 pass / **2 fail**（zstd 截断检测，生产运行时上的真 bug，见下） |
 | 集成测试 | ⚠️ 360 pass / **3 fail**（3 条全是 header 大小写，见下） |
