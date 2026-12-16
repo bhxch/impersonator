@@ -49,7 +49,12 @@
 
 ### ① 真 bug：zstd 截断帧检测在 bun 下失效（生产运行时）
 
-`src/capture-archive.js` 的文件级状态判定是「解压产出为空 **或** 解压流报错 → unreadable」。截断的 zstd 帧在 **Node 26 会让解码器报错**（于是判 unreadable ✓），在 **bun 不报错**（解出部分内容，`produced > 0 && !hasError`）→ 被判成 **ok**，坏归档静默通过。
+`src/capture-archive.js` 的文件级状态判定是「解压产出为空 **或** 解压流报错 → unreadable」。截断的 zstd 帧在 **Node 26 会让解码器报错**（于是判 unreadable ✓）；在 **bun 从不报错**，且有两种表现（实测）：
+
+- **单块小帧**：bun **什么都不吐**（产出 0 字节）→ 靠 `stateOf` 的 `produced===0` 兜底判成 unreadable，但**没有任何原因**，且 `searchArchive` 不抛错、**静默返回空结果**
+- **多块/大帧**（含 4MB 单帧截到一半，实测吐 1966080 字节）：bun 只吐解得完的那些块 → `produced > 0 && !hasError` → 被判成 **ok**，坏归档静默通过
+
+也就是说，同一个「截断」在 bun 下有三种症状（缺原因 / 搜索静默 / 误判 ok），修法不能只对其中一种。
 
 现成的两个红测试正好是它的护栏（`tests/unit/test-capture-archive.js` 的「截断的 zstd 帧标记为 unreadable 并给出错误原因」与「搜索损坏的抓包文件抛错」）。
 
