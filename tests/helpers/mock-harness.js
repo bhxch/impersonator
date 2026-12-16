@@ -235,38 +235,49 @@ function requestRaw(baseUrl, { method = 'GET', path = '/', headers = {}, body, t
         }
         // settled 门闩:请求已完成后再触发超时/错误也不重复结算
         let settled = false;
+        let timer = null;
+        let req = null;
         const finish = (fn, arg) => {
             if (settled) return;
             settled = true;
-            clearTimeout(timer);
+            if (timer) clearTimeout(timer);
             fn(arg);
         };
-        const timer = setTimeout(() => {
-            // 先结算再断开:门闩保证随后到达的 socket error 不再二次结算
-            finish(reject, new Error(`请求超时(${timeoutMs}ms): ${method} ${u.pathname}`));
-            req.destroy();
-        }, timeoutMs);
-        if (typeof timer.unref === 'function') timer.unref(); // 不因计时器本身吊住进程退出
-        const req = http.request({
-            hostname: u.hostname,
-            port: u.port,
-            path: u.pathname + u.search,
-            method,
-            headers: hdrs,
-        }, res => {
-            const chunks = [];
-            res.on('data', d => chunks.push(d));
-            // 响应体被中途掐断时 res 会发 error,一并走 reject(否则 promise 永不 settle)
-            res.on('error', e => finish(reject, e));
-            res.on('end', () => finish(resolve, {
-                status: res.statusCode,
-                headers: res.headers,
-                body: Buffer.concat(chunks).toString('utf8'),
-            }));
-        });
-        req.on('error', e => finish(reject, e));
-        if (body != null) req.write(body);
-        req.end();
+        try {
+            req = http.request({
+                hostname: u.hostname,
+                port: u.port,
+                path: u.pathname + u.search,
+                method,
+                headers: hdrs,
+            }, res => {
+                const chunks = [];
+                res.on('data', d => chunks.push(d));
+                // 响应体被中途掐断时 res 会发 error,一并走 reject(否则 promise 永不 settle)
+                res.on('error', e => finish(reject, e));
+                res.on('end', () => finish(resolve, {
+                    status: res.statusCode,
+                    headers: res.headers,
+                    body: Buffer.concat(chunks).toString('utf8'),
+                }));
+            });
+            req.on('error', e => finish(reject, e));
+            // 计时器**在 req 成功创建之后**才武装:http.request 对非法头名/头值/方法会
+            // 同步抛(ERR_INVALID_HTTP_TOKEN),那时若计时器已武装,到点回调会访问尚未
+            // 赋值的 req(TDZ)→ uncaught ReferenceError,且与真实原因相隔 30 秒。
+            timer = setTimeout(() => {
+                // 先结算再断开:门闩保证随后到达的 socket error 不再二次结算
+                finish(reject, new Error(`请求超时(${timeoutMs}ms): ${method} ${u.pathname}`));
+                req?.destroy();
+            }, timeoutMs);
+            if (typeof timer.unref === 'function') timer.unref(); // 不因计时器本身吊住进程退出
+            if (body != null) req.write(body);
+            req.end();
+        } catch (e) {
+            // 同步抛出(非法头名/头值/方法等):撤掉计时器再 reject,不留悬挂定时器
+            finish(reject, e);
+            req?.destroy();
+        }
     });
 }
 
