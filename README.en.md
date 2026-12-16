@@ -2,6 +2,8 @@ English | [简体中文](README.md)
 
 # Impersonator Proxy
 
+![CI](https://github.com/bhxch/impersonator/actions/workflows/ci.yml/badge.svg)
+
 An AI model proxy gateway with multiple backends, multiple endpoints, model mapping, and Anthropic↔OpenAI protocol conversion.
 
 ## Highlights
@@ -118,8 +120,7 @@ For concrete endpoint and mapping configuration, see `impersonator.env.example`.
 
 ## Deployment
 
-- Runtime: Bun (`deploy/impersonator.service` uses `ExecStart=/usr/local/bin/bun ...`)
-- Node version: production runs Bun; to run the tests under Node you need **Node ≥ 22.15** (archive retrieval uses `zlib.createZstdDecompress()`, an API that only exists from Node 22.15; `package.json`'s `engines.node` now says `>=22.15` to match)
+- Runtime: Bun (`deploy/impersonator.service` uses `ExecStart=/usr/local/bin/bun ...`) — production and tests both run on bun ≥ 1.4.5: `bun test` for unit + integration, `bunx playwright test` for e2e; the Node-side code is still compatible with Node ≥ 22.15 (`package.json`'s `engines.node` says `>=22.15`; archive retrieval uses `zlib.createZstdDecompress()`, an API that only exists from Node 22.15), but the tests no longer run under Node
 - Management: systemd (`systemctl restart/stop/status/reload impersonator`; `reload` hot-reloads config without dropping in-flight requests)
 - Logs: `journalctl -u impersonator` (the reload audit log — endpoint add/remove, auth changes — lands here too)
 
@@ -166,40 +167,45 @@ Note: with `User=` set in the unit, the service user needs read access to **ever
 | `tools/mock-backend.js` | Mock upstream server with programmable responses (for tests / troubleshooting); runnable as a CLI or reused in-process via `createMockServer()` |
 | `deploy/impersonator.service` | systemd service unit file |
 | `impersonator.env.example` | Configuration example (annotated) |
-| `tests/unit/test-converter.js` | Protocol conversion unit tests |
-| `tests/unit/test-peak.js` | Peak module unit tests (validation / window math / gate hit) |
-| `tests/unit/test-holidays.js` | Holiday calendar unit tests |
-| `tests/unit/test-admin.js` | Admin module unit tests (incl. admin.html static checks) |
-| `tests/unit/test-reload.js` | Config module unit tests |
-| `tests/unit/test-endpoints-store.js` | Endpoint write-side unit tests |
-| `tests/unit/test-logbuf.js` | Log ring buffer unit tests |
-| `tests/unit/test-capture.js` | Capture module unit tests |
-| `tests/unit/test-capture-archive.js` | Capture archive module unit tests |
-| `tests/unit/test-json-scan.js` | Incremental JSON scanner unit tests |
-| `tests/unit/test-viewer-families.js` | Family table / family detection / family parsers unit tests |
-| `tests/unit/test-viewer-sse.js` | SSE event parsing and assembly unit tests |
-| `tests/integration/test-peak-integration.js` | Peak gate & exemption route integration tests (spawns the real service) |
-| `tests/integration/test-admin-integration.js` | Admin page integration tests (spawns the real service) |
-| `tests/integration/test-reload-integration.js` | Config hot-reload integration tests (spawns the real service + SIGHUP) |
-| `tests/integration/test-reload-endpoints-integration.js` | Endpoint config reload API integration tests (`POST /_admin/api/endpoints/reload`, spawns the real service + ENDPOINTS_FILE deployment shape) |
-| `tests/integration/test-capture-archive-integration.js` | Capture archive API integration tests (spawns the real service) |
-| `tests/integration/test-viewer-modules-integration.js` | Browser shared-module static route and CSP integration tests (spawns the real service) |
-| `tests/integration/test-proxy-api-integration.js` | Proxy forwarding contract tests (via the mock upstream: error codes / outbound headers / path assembly / model detection / response rewriting) |
-| `tests/integration/test-proxy-function-integration.js` | Proxy forwarding functional tests (via the mock upstream: protocol conversion end-to-end / credential lifecycle / large-response round trip) |
-| `tests/integration/test-admin-api-integration.js` | Admin API contract tests (route-by-route × auth tier × parameter validation matrix) |
-| `tests/integration/test-capture-api-integration.js` | Capture & archive API contract tests (filtering / paging / path traversal / protocol signal headers) |
-| `tests/integration/test-peak-api-integration.js` | Peak-hour gating & exemption contract tests (three binding layers / exemption / revocation / bindings view) |
-| `tests/integration/test-capture-function-integration.js` | Capture observation full business-loop functional tests (open window → flush → archive → search → export) |
+| `tests/unit/converter.test.js` | Protocol conversion unit tests |
+| `tests/unit/peak.test.js` | Peak module unit tests (validation / window math / gate hit) |
+| `tests/unit/holidays.test.js` | Holiday calendar unit tests |
+| `tests/unit/admin.test.js` | Admin module unit tests (incl. admin.html static checks) |
+| `tests/unit/reload.test.js` | Config module unit tests |
+| `tests/unit/endpoints-store.test.js` | Endpoint write-side unit tests |
+| `tests/unit/logbuf.test.js` | Log ring buffer unit tests |
+| `tests/unit/capture.test.js` | Capture module unit tests |
+| `tests/unit/capture-archive.test.js` | Capture archive module unit tests |
+| `tests/unit/json-scan.test.js` | Incremental JSON scanner unit tests |
+| `tests/unit/viewer-families.test.js` | Family table / family detection / family parsers unit tests |
+| `tests/unit/viewer-sse.test.js` | SSE event parsing and assembly unit tests |
+| `tests/integration/peak-integration.test.js` | Peak gate & exemption route integration tests (spawns the real service) |
+| `tests/integration/admin-integration.test.js` | Admin page integration tests (spawns the real service) |
+| `tests/integration/reload-integration.test.js` | Config hot-reload integration tests (spawns the real service + SIGHUP) |
+| `tests/integration/reload-endpoints-integration.test.js` | Endpoint config reload API integration tests (`POST /_admin/api/endpoints/reload`, spawns the real service + ENDPOINTS_FILE deployment shape) |
+| `tests/integration/capture-archive-integration.test.js` | Capture archive API integration tests (spawns the real service) |
+| `tests/integration/viewer-modules-integration.test.js` | Browser shared-module static route and CSP integration tests (spawns the real service) |
+| `tests/integration/proxy-api-integration.test.js` | Proxy forwarding contract tests (via the mock upstream: error codes / outbound headers / path assembly / model detection / response rewriting) |
+| `tests/integration/proxy-function-integration.test.js` | Proxy forwarding functional tests (via the mock upstream: protocol conversion end-to-end / credential lifecycle / large-response round trip) |
+| `tests/integration/admin-api-integration.test.js` | Admin API contract tests (route-by-route × auth tier × parameter validation matrix) |
+| `tests/integration/capture-api-integration.test.js` | Capture & archive API contract tests (filtering / paging / path traversal / protocol signal headers) |
+| `tests/integration/peak-api-integration.test.js` | Peak-hour gating & exemption contract tests (three binding layers / exemption / revocation / bindings view) |
+| `tests/integration/capture-function-integration.test.js` | Capture observation full business-loop functional tests (open window → flush → archive → search → export) |
 | `tests/helpers/mock-harness.js` | Shared integration-test harness (inlined mock upstream + service under test + login/sudo + port-range registry) |
 | `tests/e2e/` | Playwright end-to-end tests (own package.json, see its README) |
+| `.github/workflows/ci.yml` | CI gate pipeline (syntax check / unit + integration tests / e2e; triggered by pull requests and pushes to `main`) |
 | `docs/` | Design documents and historical plans |
 
 ## Development & Tests
 
 ```bash
 npm start                # run the service locally (bun src/impersonator.js)
-npm test                 # unit + integration tests (node --test)
+npm test                 # unit + integration tests (bun test, needs bun ≥ 1.4.5)
 npm run test:unit        # unit tests only
 npm run test:integration # integration tests only (spawns the real service, needs bun)
-npm run test:e2e         # Playwright end-to-end (cd tests/e2e && npx playwright test)
+npm run test:e2e         # Playwright end-to-end (cd tests/e2e && bunx playwright test)
 ```
+
+CI gate: `.github/workflows/ci.yml` runs the syntax check, unit + integration tests and e2e automatically on pull requests and pushes to `main`; all three must be green. Deployment is not part of this pipeline (intranet systemd, manual `rsync` + `systemctl restart`).
+
+⚠️ `bun test` must be given a directory filter (e.g. `bun test tests/unit`): a bare `bun test` also collects the Playwright files under `tests/e2e/specs/` as test cases (bun does not read `playwright.config.js`), producing a pile of confusing errors.

@@ -2,6 +2,8 @@
 
 # Impersonator Proxy
 
+![CI](https://github.com/bhxch/impersonator/actions/workflows/ci.yml/badge.svg)
+
 AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic↔OpenAI 协议转换。
 
 ## 项目特点
@@ -134,8 +136,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 
 ## 部署信息
 
-- 运行时：Bun（`deploy/impersonator.service` 的 `ExecStart=/usr/local/bin/bun ...`）
-- Node 版本：生产跑 Bun；若要用 Node 跑测试需 **Node ≥ 22.15**（归档检索用到 `zlib.createZstdDecompress()`，该 API 在 Node 22.15 才有；`package.json` 的 `engines.node` 已同步为 `>=22.15`）
+- 运行时：Bun（`deploy/impersonator.service` 的 `ExecStart=/usr/local/bin/bun ...`）——生产与测试统一用 bun ≥ 1.4.5：`bun test` 跑单元与集成，`bunx playwright test` 跑 e2e；Node 侧代码仍兼容 Node ≥ 22.15（`package.json` 的 `engines.node` 已声明 `>=22.15`；归档检索用到 `zlib.createZstdDecompress()`，该 API 自 Node 22.15 才有），但不再用 Node 跑测试
 - 管理：systemd (`systemctl restart/stop/status/reload impersonator`;`reload` 热重载配置,不中断在途请求)
 - 日志:`journalctl -u impersonator`(重载审计日志——端点增删、鉴权变更——也在这里审查)
 
@@ -182,40 +183,45 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 | `tools/mock-backend.js` | 可预置响应的 mock 上游服务（测试 / 排障用）；既可当 CLI 起，也可 `createMockServer()` 内联复用 |
 | `deploy/impersonator.service` | systemd 服务单元文件 |
 | `impersonator.env.example` | 配置示例（含注释说明） |
-| `tests/unit/test-converter.js` | 协议转换单元测试 |
-| `tests/unit/test-peak.js` | 高峰模块单元测试（校验/窗口数学/闸门命中） |
-| `tests/unit/test-holidays.js` | 节假日日历单元测试 |
-| `tests/unit/test-admin.js` | 管理模块单元测试（含 admin.html 静态校验） |
-| `tests/unit/test-reload.js` | 配置模块单元测试 |
-| `tests/unit/test-endpoints-store.js` | 端点写侧单元测试 |
-| `tests/unit/test-logbuf.js` | 日志环形缓冲单元测试 |
-| `tests/unit/test-capture.js` | 抓包模块单元测试 |
-| `tests/unit/test-capture-archive.js` | 抓包归档模块单元测试 |
-| `tests/unit/test-json-scan.js` | 增量 JSON 扫描器单元测试 |
-| `tests/unit/test-viewer-families.js` | 族描述表 / 族识别 / 族解析器单元测试 |
-| `tests/unit/test-viewer-sse.js` | SSE 事件解析与组装单元测试 |
-| `tests/integration/test-peak-integration.js` | 高峰闸门与赦免路由集成测试（spawn 真实服务） |
-| `tests/integration/test-admin-integration.js` | 管理页面集成测试（spawn 真实服务） |
-| `tests/integration/test-reload-integration.js` | 配置热重载集成测试（spawn 真实服务 + SIGHUP） |
-| `tests/integration/test-reload-endpoints-integration.js` | 端点配置重载 API 集成测试（`POST /_admin/api/endpoints/reload`，spawn 真实服务 + ENDPOINTS_FILE 部署形态） |
-| `tests/integration/test-capture-archive-integration.js` | 抓包归档 API 集成测试（spawn 真实服务） |
-| `tests/integration/test-viewer-modules-integration.js` | 浏览器共享模块静态路由与 CSP 集成测试（spawn 真实服务） |
-| `tests/integration/test-proxy-api-integration.js` | 代理转发契约面集成测试（走 mock 上游：错误码 / 出站头 / 路径拼装 / 模型识别 / 响应改写） |
-| `tests/integration/test-proxy-function-integration.js` | 代理转发功能测试（走 mock 上游：协议转换端到端 / 凭据生命周期 / 大响应体往返） |
-| `tests/integration/test-admin-api-integration.js` | 管理 API 契约面集成测试（逐路由 × 鉴权分级 × 参数校验矩阵） |
-| `tests/integration/test-capture-api-integration.js` | 抓包与归档 API 契约面集成测试（筛选 / 分页 / 路径穿越 / 协议信号头） |
-| `tests/integration/test-peak-api-integration.js` | 高峰闸门与赦免契约面集成测试（三层绑定 / 赦免 / 撤销 / bindings 呈现） |
-| `tests/integration/test-capture-function-integration.js` | 抓包观测完整业务闭环功能测试（开窗 → 落盘 → 归档 → 检索 → 导出） |
+| `tests/unit/converter.test.js` | 协议转换单元测试 |
+| `tests/unit/peak.test.js` | 高峰模块单元测试（校验/窗口数学/闸门命中） |
+| `tests/unit/holidays.test.js` | 节假日日历单元测试 |
+| `tests/unit/admin.test.js` | 管理模块单元测试（含 admin.html 静态校验） |
+| `tests/unit/reload.test.js` | 配置模块单元测试 |
+| `tests/unit/endpoints-store.test.js` | 端点写侧单元测试 |
+| `tests/unit/logbuf.test.js` | 日志环形缓冲单元测试 |
+| `tests/unit/capture.test.js` | 抓包模块单元测试 |
+| `tests/unit/capture-archive.test.js` | 抓包归档模块单元测试 |
+| `tests/unit/json-scan.test.js` | 增量 JSON 扫描器单元测试 |
+| `tests/unit/viewer-families.test.js` | 族描述表 / 族识别 / 族解析器单元测试 |
+| `tests/unit/viewer-sse.test.js` | SSE 事件解析与组装单元测试 |
+| `tests/integration/peak-integration.test.js` | 高峰闸门与赦免路由集成测试（spawn 真实服务） |
+| `tests/integration/admin-integration.test.js` | 管理页面集成测试（spawn 真实服务） |
+| `tests/integration/reload-integration.test.js` | 配置热重载集成测试（spawn 真实服务 + SIGHUP） |
+| `tests/integration/reload-endpoints-integration.test.js` | 端点配置重载 API 集成测试（`POST /_admin/api/endpoints/reload`，spawn 真实服务 + ENDPOINTS_FILE 部署形态） |
+| `tests/integration/capture-archive-integration.test.js` | 抓包归档 API 集成测试（spawn 真实服务） |
+| `tests/integration/viewer-modules-integration.test.js` | 浏览器共享模块静态路由与 CSP 集成测试（spawn 真实服务） |
+| `tests/integration/proxy-api-integration.test.js` | 代理转发契约面集成测试（走 mock 上游：错误码 / 出站头 / 路径拼装 / 模型识别 / 响应改写） |
+| `tests/integration/proxy-function-integration.test.js` | 代理转发功能测试（走 mock 上游：协议转换端到端 / 凭据生命周期 / 大响应体往返） |
+| `tests/integration/admin-api-integration.test.js` | 管理 API 契约面集成测试（逐路由 × 鉴权分级 × 参数校验矩阵） |
+| `tests/integration/capture-api-integration.test.js` | 抓包与归档 API 契约面集成测试（筛选 / 分页 / 路径穿越 / 协议信号头） |
+| `tests/integration/peak-api-integration.test.js` | 高峰闸门与赦免契约面集成测试（三层绑定 / 赦免 / 撤销 / bindings 呈现） |
+| `tests/integration/capture-function-integration.test.js` | 抓包观测完整业务闭环功能测试（开窗 → 落盘 → 归档 → 检索 → 导出） |
 | `tests/helpers/mock-harness.js` | 集成测试共享脚手架（内联 mock 上游 + 被测服务 + 登录/提权 + 端口段登记） |
 | `tests/e2e/` | Playwright 端到端测试（自带 package.json，详见其 README） |
+| `.github/workflows/ci.yml` | CI 门禁流水线（语法校验 / 单元+集成测试 / e2e；PR 与 push 到 main 时触发） |
 | `docs/` | 设计文档与历史计划 |
 
 ## 开发与测试
 
 ```bash
 npm start                # 本地起服务（bun src/impersonator.js）
-npm test                 # 单元 + 集成测试（node --test）
+npm test                 # 单元 + 集成测试（bun test，需 bun ≥ 1.4.5）
 npm run test:unit        # 仅单元测试
 npm run test:integration # 仅集成测试（spawn 真实服务，需本机装 bun）
-npm run test:e2e         # Playwright 端到端（cd tests/e2e && npx playwright test）
+npm run test:e2e         # Playwright 端到端（cd tests/e2e && bunx playwright test）
 ```
+
+CI 门禁：`.github/workflows/ci.yml` 在 PR 与 push 到 main 时自动跑语法校验、单元+集成测试与 e2e，三条全绿才算数。部署不在这条流水线内（内网 systemd，人工 `rsync` + `systemctl restart`）。
+
+⚠️ `bun test` 必须带目录过滤（如 `bun test tests/unit`）：裸 `bun test` 会把 `tests/e2e/specs/` 下的 Playwright 文件也当用例收进来（bun 不读 `playwright.config.js`），报一堆看不懂的错。
