@@ -433,6 +433,19 @@ test('末条记录没有换行结尾（EOF 有残余）判截断：unreadable �
     assert.match(r.error, /末尾不完整/, '原因须说明末条记录被截断');
 });
 
+// 判据二的**负向面**：0 字节文件（未收尾的活动文件）不得被归因为"截断/损坏"。
+// 判据二的守卫是「源文件非空」（rs.bytesRead > 0）——源文件明明是空的，说它帧被截断
+// 是误导。此断言把守卫钉住：改坏守卫只有本用例能第一时间发现（集成层虽有未收尾用例，
+// 但它只查 state，查不出"归因错了"）。
+test('0 字节文件（未收尾）判 unreadable 但不归因为截断/损坏', async () => {
+    const dir = mkDir();
+    fs.writeFileSync(path.join(dir, 'capture-20261206-001.zst'), '');
+    const r = await archive.openArchive(dir, 'capture-20261206-001.zst', {});
+    assert.strictEqual(r.state, 'unreadable');
+    assert.ok(!r.error || !/截断|损坏/.test(r.error),
+        '空文件不得归因为截断/损坏（须与"帧没解完"区分开）');
+});
+
 // 「是否出错」是布尔事实，不能靠错误消息文本的真值判定：消息为空串时（如某些流错误
 // 只带 code 不带 message），用 `if (scan.error)` 判错会得到假值 → 损坏文件被判成 ok，
 // 用户看到一份"读得好好的"归档，实际内容是坏的。

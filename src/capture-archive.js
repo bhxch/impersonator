@@ -366,6 +366,8 @@ async function forEachLine(filePath, stats, onLine, onSlice) {
                 } else {
                     buf = piece;
                 }
+                // 回调叫停（搜索达上限早停、重扫命中即停）→ **提前退出不参与截断判定**：
+                // 没读到 EOF 就无从判断文件是否被截断（早停是正常路径，不能当成坏归档）。
                 if (onLine(no, buf, false) === false) return;
                 linesSinceYield += 1;
                 if (linesSinceYield >= SLICE_LINES) {
@@ -387,13 +389,19 @@ async function forEachLine(filePath, stats, onLine, onSlice) {
             }
         }
         // 末尾无换行的残余段（末行可能没有结尾换行）：非空白才算一行
-        const truncatedTail = partsLen;   // 记下：EOF 仍有残余 = 末条记录被截断
+        // tailIsLine 与「算不算一行」同口径：纯空白的残余段不算一行，也不判截断
+        // （否则会出现"不算一行却报末条记录被截断"的自相矛盾）。
+        let tailIsLine = false;
         if (partsLen) {
             const buf = Buffer.concat(parts, partsLen);
             parts = [];
             partsLen = 0;
             if (buf.toString('utf8').trim()) {
+                tailIsLine = true;
                 no += 1;
+                // 条数超上限（scanFile 的 cap 命中）时回调叫停 → **提前退出不参与截断
+                // 判定**：没读到 EOF 就无从判断文件是否被截断（"记录数超上限的截断归档"
+                // 在 bun 下仍会判 ok——默认上限 50 万，只有小上限/超大文件才可见）。
                 if (onLine(no, buf, true) === false) return;
             }
         }
@@ -404,18 +412,21 @@ async function forEachLine(filePath, stats, onLine, onSlice) {
         //
         // 错误挂 streamError 而不是 stats.error：finally 块里的
         // `stats.error = streamError` 会覆盖 stats.error。
-        if (truncatedTail > 0 && !streamError) {
+        if (tailIsLine && !streamError) {
             streamError = new Error('抓包文件末尾不完整：末条记录被截断');
         }
-        // 另一种截断形态：源文件非空，但解压产出为空且解码器没报错。
+        // 另一种形态：源文件非空，但解压产出为空且解码器没报错。
         // bun 的 zstd 解码器遇到截断帧会**静默放弃**（不产出、也不报错），Node 则报错。
-        // 产出为空 → 帧没解完 → 判损坏（stateOf 本就会因 produced===0 判 unreadable，
-        // 但没有原因就说不清坏在哪：帧未收尾？文件损坏？权限不足？）。
-        // 源文件本身为空（未收尾的抓包文件在盘上是 0 字节）不算损坏：那种情形由
-        // stateOf 的 produced===0 判 unreadable，不给"损坏"的理由。
+        // 产出为空 → 帧没解完 → 判坏（stateOf 本就会因 produced===0 判 unreadable，
+        // 但没有原因就说不清坏在哪）。
+        // **不预设成因**：源文件非空 + 产出为空也可能是"合法的空归档"（写侧 openFile
+        // 建了文件但首条记录被写队列挤掉 → 落下一个内容为空但结构完整的 zstd 帧），
+        // 故文案只说事实，不说"被截断"。
+        // 源文件本身为空（未收尾的抓包文件在盘上是 0 字节）不算坏：那种情形由
+        // stateOf 的 produced===0 判 unreadable，不给"坏"的理由。
         // rs.bytesRead = 从盘上实读的字节数（Node/bun 都有该属性）。
         if (!streamError && produced === 0 && rs.bytesRead > 0) {
-            streamError = new Error('抓包文件压缩帧不完整：解压没有产出');
+            streamError = new Error('抓包文件解压没有产出：压缩帧可能未收尾，或归档里没有记录');
         }
     } catch (e) {
         if (!streamError) throw e;   // 非流错误（自身缺陷）→ 不吞
