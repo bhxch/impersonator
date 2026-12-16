@@ -47,8 +47,23 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.4.5'
-      - name: bun test（单元+集成）
-        run: bun run test
+      - name: 单元+集成测试
+        run: |
+          set -o pipefail
+          bun run test 2>&1 | tee "$RUNNER_TEMP/test.log"
+          # 收集数守卫：bun 收不到的文件不报错、只是用例变少 → job 照样变绿。
+          # 盘上口径取两目录下**全部 .js**（不只 *.test.js）：文件一旦被改成 bun
+          # 不收的命名（如 peak-tests.js），*.test.js 的 glob 也跟着少一个 →
+          # 两边一起少、比不出差异；只有按"全部 .js"计数才露得出"盘上有、bun 没收到"。
+          n=$(find tests/unit tests/integration -type f -name '*.js' | wc -l)
+          m=$(grep -oE 'across [0-9]+ files' "$RUNNER_TEMP/test.log" | grep -oE '[0-9]+' | tail -1 || true)
+          if [ "$n" != "$m" ]; then
+            echo "收集文件数不符：盘上 $n 个 .js 测试文件，bun 实收 $m 个"
+            echo "非 bun 收集形态的文件（bun 只收 .test./.spec./_test./_spec. 结尾）："
+            find tests/unit tests/integration -type f -name '*.js' \
+              ! -name '*.test.js' ! -name '*.spec.js' ! -name '*_test.js' ! -name '*_spec.js'
+            exit 1
+          fi
 
   e2e:
     name: e2e (Playwright)
