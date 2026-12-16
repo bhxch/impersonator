@@ -27,11 +27,13 @@
 | 实测项 | 结论 |
 |---|---|
 | `bun test` 跑本仓用例 | ✅ `describe`/`before`/`after`/`node:assert` 全部正常 |
-| 文件命名 | ❌ bun 的 runner **只收** `.test.`/`.spec.`/`_test.`/`_spec_` 命名的文件，本仓 25 个 `test-*.js` 收不到；bun **没有**配置命名模式的选项（只有 `--path-ignore-patterns`）→ 必须改名 |
+| 文件命名 | ❌ bun 的 runner **只收** `.test.`/`.spec.`/`_test.`/`_spec_` 命名的文件，本仓 24 个 `test-*.js` 收不到；bun **没有**配置命名模式的选项（只有 `--path-ignore-patterns`）→ 必须改名 |
 | 用例超时 | ⚠️ bun 的 runner **默认每个用例 5 秒超时**（node:test 无默认超时）→ 抓包那些等落盘的用例会被腰斩 |
 | e2e（Playwright） | ✅ `bunx playwright test` 可用，**108 passed** 全绿 |
 | 单元测试 | ⚠️ 552 pass / **2 fail**（zstd 截断检测，生产运行时上的真 bug，见下） |
-| 集成测试 | ⚠️ 337 pass / **22 fail**（三类，见下） |
+| 集成测试 | ⚠️ 360 pass / **3 fail**（3 条全是 header 大小写，见下） |
+
+合计 917 个用例（单元 554 + 集成 363），bun 下失败 5 条 = 2 条 zstd + 3 条 header 大小写；node 下同一套 917 全绿。
 
 ## 实测基线（2026-12-15，Node 26）
 
@@ -56,13 +58,14 @@
 
 见上，与运行时无关，修法是给 `workSvc` 独立端口段（相距 20：单服务最多探测 20 个端口，两段可达范围不重叠）。
 
-### ③ 测试侧的 bun 差异（三类，不改产品代码）
+### ③ 测试侧的 bun 差异（两类，不改产品代码）
 
 | 差异 | 现象 | 处理 |
 |---|---|---|
 | **bun 的 runner 默认 5 秒用例超时** | 抓包用例等落盘超过 5s → 超时中断 → 后续用例 ECONNREFUSED（服务已被 after 钩子停掉） | 脚本加 `--timeout 60000` |
-| **bun 的 fetch 客户端把出站 header 名规范化成 Title-Case** | 测试用 `fetch` 发的 `authorization` 到上游成了 `Authorization` → 「精确大小写」断言失败 | 断言大小写不敏感，或该处改用 `node:http` 客户端（bun 的 node:http **不**改写大小写，已实测） |
-| **抓包内存缓冲是懒的**（`pushMem` 只在最近 30 秒内有人轮询过 stream 时才收记录） | bun 下记录组装比测试的首次轮询更快 → 记录没进内存缓冲 → 「应看到 4 条记录」失败 | 测试先轮询一次 stream 再发请求（把「先轮询」从隐含前提变成显式前置） |
+| **bun 的 fetch 客户端把出站 header 名规范化成 Title-Case** | 测试用 `fetch` 发的 `authorization` 到上游成了 `Authorization` → 「精确大小写」断言失败 | 该处改用 `node:http` 客户端（bun 的 node:http **不**改写大小写，已实测）；断言保持精确大小写 |
+
+实测排除掉的第三类：**抓包内存缓冲是懒的**（`pushMem` 只在最近 30 秒内有人轮询过 stream 时才收记录）曾被怀疑是 bun 下抓包用例成片失败的原因——**实测不复现**：改名后 bun 下 5 条失败里没有一条是抓包类。故不做预防性改动（YAGNI）。
 
 补充实测（排除项，结论写进文档免得再查一遍）：
 
