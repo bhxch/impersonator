@@ -28,10 +28,15 @@ jobs:
         with:
           bun-version: '1.4.5'
       - name: bun build 全量语法校验
+        # --external 挡两样:@playwright/test 是 e2e 工具链(本 job 不装 node_modules);
+        # *.e2e-credentials.json 是 e2e 运行时生成、不在仓库里(静态 require 会解析失败)。
         run: |
-          bun build --target=bun --outdir="$RUNNER_TEMP/syntax" \
+          bun build --target=bun \
+            --external '@playwright/test' --external '*e2e-credentials.json' \
+            --outdir="$RUNNER_TEMP/syntax" \
             src/*.js src/viewer/*.js tools/*.js \
-            tests/unit/*.test.js tests/integration/*.test.js tests/helpers/*.js
+            tests/unit/*.test.js tests/integration/*.test.js tests/helpers/*.js \
+            tests/e2e/*.js tests/e2e/helpers/*.js tests/e2e/specs/*.js
 
   test:
     name: 单元+集成测试
@@ -43,7 +48,7 @@ jobs:
         with:
           bun-version: '1.4.5'
       - name: bun test（单元+集成）
-        run: bun test --timeout 60000 tests/unit tests/integration
+        run: bun run test
 
   e2e:
     name: e2e (Playwright)
