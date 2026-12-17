@@ -183,12 +183,32 @@ describe('buildConfig', () => {
             CAPTURE_KEEP_DAYS: '9999' });
         assert.equal(cfg.admin.sudoPassword, 'sp');
         assert.equal(cfg.log.bufferSize, 100);            // 钳下界
-        assert.deepEqual(cfg.capture, { dir: '/tmp/cap', maxBody: 1048576,   // 999 非法回退默认
+        assert.deepEqual(cfg.capture, { dir: '/tmp/cap', maxBody: -1,   // 999 非法回退默认(-1 不截断)
             maxFileSize: 104857600, keepDays: 365 });       // abc 回退默认; 9999 钳上界
         const cfg2 = config.buildConfig({});
         assert.equal(cfg2.admin.sudoPassword, '');
         assert.equal(cfg2.log.bufferSize, 1000);
         assert.equal(cfg2.capture.dir, '');
+    });
+    it('CAPTURE_MAX_BODY: 默认 -1 不截断；-1 与正值合法；其余非法回退 -1 并 warn', () => {
+        assert.equal(config.buildConfig({}).capture.maxBody, -1, '未设置默认 -1（不截断）');
+        assert.equal(config.buildConfig({ CAPTURE_MAX_BODY: '-1' }).capture.maxBody, -1, '-1 原样返回');
+        assert.equal(config.buildConfig({ CAPTURE_MAX_BODY: '1024' }).capture.maxBody, 1024, '下界正值合法');
+        assert.equal(config.buildConfig({ CAPTURE_MAX_BODY: '104857600' }).capture.maxBody, 104857600, '上界正值合法');
+
+        const origWarn = console.warn;
+        const warns = [];
+        console.warn = (m) => warns.push(String(m));
+        let bad;
+        try {
+            bad = ['0', '1023', '104857601', '10MB', '1e6']
+                .map(v => config.buildConfig({ CAPTURE_MAX_BODY: v }).capture.maxBody);
+        } finally {
+            console.warn = origWarn;
+        }
+        assert.deepEqual(bad, [-1, -1, -1, -1, -1], '非法/越界值回退默认 -1');
+        assert.equal(warns.length, 5, '每个非法值各发一条回退告警');
+        assert.ok(warns.every(m => m.includes('CAPTURE_MAX_BODY')), '告警应点名 CAPTURE_MAX_BODY');
     });
     it('敏感键扩充: ENDPOINTS_FILE/SUDO_PASSWORD/CAPTURE_DIR 第二文件即拒', () => {
         assert.throws(() => config.mergeEnvFirstWins({}, [{}, { SUDO_PASSWORD: 'x' }]));

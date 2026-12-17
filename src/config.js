@@ -111,15 +111,18 @@ const RESPONSE_MODEL_MODES = ['upstream', 'requested'];
  * → 回退默认并 warn;否则钳制 [min,max]。
  * strict 用于 CAPTURE_MAX_BODY:越界视为无效配置直接回退默认(spec:非法/越界值回退默认并 warn),
  * 其余字段越界按钳制归位。
+ * allowUnlimited:额外接受哨兵值 -1 原样返回(不截断,不受 [min,max] 约束与钳制)。
  */
-function intEnv(raw, def, min, max, name, strict) {
+function intEnv(raw, def, min, max, name, strict, allowUnlimited = false) {
     if (raw === undefined) return def;
     // 严格整数形态校验:parseInt 宽松('100abc'→100、'1e3'→1),先以正则拒尾部垃圾再解析
     const v = /^-?\d+$/.test(raw) ? parseInt(raw, 10) : NaN;
-    if (Number.isNaN(v) || (strict && (v < min || v > max))) {
+    const isUnlimited = allowUnlimited && v === -1;
+    if (Number.isNaN(v) || (strict && !isUnlimited && (v < min || v > max))) {
         console.warn(`[${new Date().toISOString()}] 配置 ${name}=${raw} 无效,回退默认 ${def}`);
         return def;
     }
+    if (isUnlimited) return -1; // 不截断哨兵：原样返回，不进钳制
     return Math.min(Math.max(v, min), max);
 }
 
@@ -180,7 +183,7 @@ function buildConfig(env) {
     };
     const capture = {
         dir: env.CAPTURE_DIR || '',
-        maxBody: intEnv(env.CAPTURE_MAX_BODY, 1048576, 1024, 104857600, 'CAPTURE_MAX_BODY', true),
+        maxBody: intEnv(env.CAPTURE_MAX_BODY, -1, 1024, 104857600, 'CAPTURE_MAX_BODY', true, true),
         maxFileSize: intEnv(env.CAPTURE_MAX_FILE_SIZE, 104857600, 1048576, 4294967296, 'CAPTURE_MAX_FILE_SIZE'),
         keepDays: intEnv(env.CAPTURE_KEEP_DAYS, 7, 1, 365, 'CAPTURE_KEEP_DAYS'),
     };

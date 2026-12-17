@@ -923,3 +923,70 @@ describe('归档读取契约：筛选 / 分页 / 索引 state / 搜索顺序 / �
         }
     });
 });
+
+describe('CAPTURE_MAX_BODY=-1：不截断（超旧默认 1MB 的四侧全量收集，截断标记不误报）', () => {
+    const { tmp, dir } = newCaptureDir('imp-capapi-unlimited-');
+    const BIG_KB = 1200;                    // > 旧默认 1MB：旧配置下必被截断
+    let mock = null;
+    let svc = null;
+    let admin = '';
+    let sudo = '';
+
+    before(async () => {
+        mock = await h.startMockUpstream([]);
+        svc = await h.startService({
+            mock,
+            portBase: PORT_BASE,
+            env: {
+                CAPTURE_DIR: dir,
+                CAPTURE_MAX_BODY: '-1',     // 显式写 -1：不依赖宿主环境未设该变量
+                ADMIN_PASSWORD: PASSWORD,
+                SUDO_PASSWORD: SUDO_PASS,
+            },
+            endpoints: [{ path: '/plain', default_backend: 'mock', protocol: 'openai' }],
+        });
+        admin = await h.login(svc.baseUrl, PASSWORD);
+        sudo = await h.sudo(svc.baseUrl, SUDO_PASS);
+    });
+
+    after(async () => {
+        if (svc) await svc.stop();
+        if (mock) await mock.close();
+        fs.rmSync(tmp, { recursive: true, force: true });
+    });
+
+    it('请求体与响应体均超 1MB：完整入记录，两侧 Truncated 均为 false', async () => {
+        const on = await fetch(`${svc.baseUrl}/_admin/api/capture`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: `${admin}; ${sudo}` },
+            body: JSON.stringify({ durationMin: 5 }),
+        });
+        assert.equal(on.status, 200, '开窗应 200');
+
+        const bigReq = JSON.stringify({ model: 'gpt-4', messages: [{ role: 'user', content: 'q'.repeat(BIG_KB * 1024) }] });
+        const bigRes = await fetch(`${svc.baseUrl}/plain/v1/__big?kb=${BIG_KB}`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: bigReq,
+        });
+        assert.equal(bigRes.status, 200, '大响应请求应被转发');
+        const resText = await bigRes.text();
+        assert.ok(Buffer.byteLength(resText, 'utf8') > 1048576, '夹具：响应应超过旧默认 1MB');
+        assert.ok(Buffer.byteLength(bigReq, 'utf8') > 1048576, '夹具：请求应超过旧默认 1MB');
+
+        const fl = await fetch(`${svc.baseUrl}/_admin/api/capture/flush`, {
+            method: 'POST', headers: { Cookie: `${admin}; ${sudo}` },
+        });
+        assert.equal(fl.status, 200);
+        const { flushed } = await fl.json();
+        assert.ok(flushed && flushed.name, 'flush 应回落盘文件名');
+
+        const recs = await readCaptureFile(path.join(dir, flushed.name));
+        const rec = recs.find(r => r.path === '/plain/v1/__big');
+        assert.ok(rec, '落盘文件里应有该记录');
+
+        assert.equal(rec.requestBodyTruncated, false, '不限时请求侧不得报截断');
+        assert.equal(rec.responseBodyTruncated, false, '不限时响应侧不得报截断');
+        assert.equal(rec.requestBody, bigReq, '请求侧应完整入记录（与入站原文一致）');
+        assert.equal(rec.responseBody, resText, '响应侧应完整入记录');
+        assert.equal(rec.responseBodyBytes, Buffer.byteLength(resText, 'utf8'), '字节数应与完整响应一致');
+    });
+});
