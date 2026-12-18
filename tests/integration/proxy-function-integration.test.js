@@ -31,10 +31,12 @@
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
+const zlib = require('node:zlib');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const h = require('../helpers/mock-harness');
+const captureMod = require('../../src/capture'); // 仅用 dayStr 对齐抓包文件名日期段(与被测服务同 TZ)
 
 const PASSWORD = 'proxy-fn-pass-123';
 const SUDO_PASS = 'proxy-fn-sudo-pass-456';
@@ -832,23 +834,50 @@ describe('代理转发主链路 · 路径拼装与出站请求细节', () => {
 describe('代理转发主链路 · 大响应体往返(不被中间层截断)', () => {
     // 1.2MB 的确定性正文(客户端与上游两侧都能独立算出同一份)
     const BIG_BODY = JSON.stringify({ model: 'upstream-model', blob: 'x'.repeat(1200 * 1024) });
+    // SSE 形态大流(~1.2MB,确定性):供「快路径 + 开抓包 tee」用例,与 JSON 大响应同量级
+    const sseChunk = () => 'data: ' + JSON.stringify({
+        id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'upstream-model',
+        choices: [{ index: 0, delta: { content: 'x'.repeat(1000) }, finish_reason: null }],
+    }) + '\n\n';
+    const BIG_SSE = Array.from({ length: 1100 }, sseChunk).join('') + 'data: [DONE]\n\n';
+    // 抓包 body 截断上限取小值:大流远超上限,tee 快速收满进入「只计数不存内容」状态
+    const CAP_MAX = 1024;
+    const tmpCap = fs.mkdtempSync(path.join(os.tmpdir(), 'imp-cap-big-'));
+    const capDir = path.join(tmpCap, 'impersonator'); // 尾段恰为 impersonator → 专属目录,落盘路径可预期
     let mock, svc;
+
+    // 抓包落盘文件(日期段与被测服务同 TZ 对齐;窗口每开关一轮滚动一个 seq)
+    const capFile = (seq) => path.join(capDir, `capture-${captureMod.dayStr()}-${String(seq).padStart(3, '0')}.zst`);
+
+    const readZst = (p) => new Promise((resolve, reject) => {
+        const chunks = [];
+        fs.createReadStream(p).pipe(zlib.createZstdDecompress())
+            .on('data', c => chunks.push(c))
+            .on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+            .on('error', reject);
+    });
 
     before(async () => {
         mock = await h.startMockUpstream([
             { method: 'POST', path: '/v1/big', status: 200, body: BIG_BODY },
+            { method: 'POST', path: '/v1/big-sse', status: 200, headers: { 'Content-Type': 'text/event-stream' }, body: BIG_SSE },
         ]);
         svc = await h.startService({
             portBase: PORT_F,
             backends: { mock: { target: mock.baseUrl, protocol: 'openai' } },
             endpoints: [{ path: '/plain', protocol: 'passthrough', stripPathPrefix: true, default_backend: 'mock' }],
-            env: { ADMIN_PASSWORD: PASSWORD, SUDO_PASSWORD: SUDO_PASS },
+            env: {
+                ADMIN_PASSWORD: PASSWORD, SUDO_PASSWORD: SUDO_PASS,
+                CAPTURE_DIR: capDir,                 // 抓包能力就绪(窗口默认关:首用例零影响)
+                CAPTURE_MAX_BODY: String(CAP_MAX),
+            },
         });
     });
 
     after(async () => {
         if (svc) await svc.stop();
         if (mock) await mock.close();
+        fs.rmSync(tmpCap, { recursive: true, force: true });
     });
 
     it('上游 1MB+ 响应经代理完整送达客户端(逐字节一致)', async () => {
@@ -862,6 +891,48 @@ describe('代理转发主链路 · 大响应体往返(不被中间层截断)', (
         assert.equal(Buffer.byteLength(text), Buffer.byteLength(BIG_BODY), '响应字节数与上游一致(未被截断)');
         assert.equal(text, BIG_BODY, '响应正文与上游逐字节一致');
         assert.ok(text.length > 1024 * 1024, '用例确实覆盖了 1MB 以上的大响应体');
+    });
+
+    it('快路径大流不反压:开抓包 tee 收满上限后客户端仍完整收完全部字节', async () => {
+        // 开抓包窗口(login + sudo + POST /_admin/api/capture)
+        const admin = await h.login(svc.baseUrl, PASSWORD);
+        const sudo = await h.sudo(svc.baseUrl, SUDO_PASS);
+        const capPost = (pathname, body) => fetch(`${svc.baseUrl}${pathname}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: `${admin}; ${sudo}` },
+            body: JSON.stringify(body),
+        });
+        const rOn = await capPost('/_admin/api/capture', { durationMin: 1 });
+        assert.equal(rOn.status, 200, '提权后开启抓包应 200');
+
+        // 快路径打 SSE 大流:总量 ~1.2MB 远超 tee 上限 CAP_MAX=1024
+        const before = mock.requests().length;
+        const res = await fetch(`${svc.baseUrl}/plain/v1/big-sse`, {
+            method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"model":"m"}',
+        });
+        assert.equal(res.status, 200);
+        const text = await res.text();
+        assert.equal(mock.requests().length, before + 1);
+        assert.equal(Buffer.byteLength(text), Buffer.byteLength(BIG_SSE), '客户端收到的字节数与上游一致(tee 收满不得反压主链路)');
+        assert.equal(text, BIG_SSE, 'SSE 正文与上游逐字节一致');
+
+        // 停窗(排空写队列)→ 落盘稳定 → 读记录:截断口径与 CAPTURE_MAX_BODY 一致
+        const rOff = await capPost('/_admin/api/capture', { enabled: false });
+        assert.equal(rOff.status, 200);
+        const file = capFile(1);
+        await h.waitFor(() => { assert.ok(fs.existsSync(file), '抓包文件未落盘'); }, 5000, '抓包文件出现');
+        await h.waitFor(async () => {
+            const size = fs.statSync(file).size;
+            assert.ok(size > 0, '抓包文件应为非空');
+            await new Promise(r => setTimeout(r, 200));
+            assert.equal(fs.statSync(file).size, size, '文件字节数应稳定(写队列已排空)');
+        }, 5000, '抓包文件稳定');
+        const recs = (await readZst(file)).split('\n').filter(Boolean).map(l => JSON.parse(l));
+        const rec = recs.find(r => r.path === '/plain/v1/big-sse');
+        assert.ok(rec, '应存在大流 SSE 的抓包记录');
+        assert.equal(rec.stream, true, '大流响应按流式记录');
+        assert.equal(rec.responseBodyTruncated, true, `线上字节远超 CAPTURE_MAX_BODY=${CAP_MAX} 应标记截断`);
+        assert.equal(rec.responseBody.length, CAP_MAX, '抓包响应体恰截断于 CAPTURE_MAX_BODY 字节(无编码即解码后口径)');
     });
 });
 

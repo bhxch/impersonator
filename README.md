@@ -19,6 +19,18 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 端点与映射的具体配置见 `impersonator.env.example`，多会话多端点的使用实践见
 [docs/multi-session-best-practices.md](docs/multi-session-best-practices.md)。
 
+## 请求体处理与压缩报文
+
+代理按端点配置把请求体分三档处理：
+
+- **快路径**（无模型映射、无 `responseModel: requested` 需求、无协议转换）：**不读请求体**，`Content-Length`/`Content-Encoding` 等头部与正文**字节级原样透传**。非法 JSON、超大（>100MB）请求体不再由网关拦截——语义交上游裁决。
+- **只读模型名**（配了 `mappings` 或需要从 body 取模型名）：缓冲并按需解码后用增量 JSON 扫描器取顶层 `model`，**原字节转发**（含压缩体原样）；JSON 非法 → `400 Invalid JSON body`，线上字节 >100MB 或解码输出 >100MB → `413 Payload too large`。
+- **改写 / 协议转换**（`target_model` 命中 / anthropic-compat）：仅命中映射时**只替换顶层 `model` 值**（其余字节——空白、键序、其他字段——逐字节保留）；协议转换仍全量转换。
+
+带 `Content-Encoding`（gzip/deflate/br/zstd，多层按序支持）的 JSON 请求体：需要处理的档按声明链**逆序解码 → 处理 → 按原链压回**（`Content-Encoding` 保留、`Content-Length` 重算）；**内容未改的档原样透传原始压缩字节**（不解压→重压）。头声明与实际不符（谎报）：一层都没解成且原文是合法 JSON → 按明文处理并剥掉 `Content-Encoding`；解过至少一层后失败 → `400`。解压输出上限 100MB（防压缩炸弹，超限 `413`）。
+
+`Accept-Encoding` 原样透传；仅 `responseModel: requested` 改写或协议转换时删除（避免响应需要解压/字节检索）。
+
 ## 管理页面
 
 浏览器访问 `http://<host>:<port>/_admin`。管理页共五个页面入口：
@@ -104,7 +116,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 
 - **结构化**：**族专用视图**——见下
 - **JSON**：JSON 形态；响应体是 SSE 时给的是**组装结果**（见下）
-- **原文**：抓到的原始字节（所见即所抓），SSE 响应体在这里是原始事件流
+- **原文**：该侧落盘的文本原文（压缩报文为解码后明文，响应头保留原始 `content-encoding`），SSE 响应体在这里是原始事件流
 
 **族专用查看器**共八种：Anthropic Messages / OpenAI Chat / OpenAI Responses 三族 × 请求体/响应体（结构化档给族专用时间线），加通用 JSON 与纯文本两种兜底（对应 `JSON` 档与 `原文` 档）——大体相同、略有差异，且有别于普通 JSON 和普通文本。族**自动识别**；识别不出时不猜，改为在页面上给族选择器手动选。
 
@@ -118,7 +130,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 - **落盘**：zstd 压缩滚动写入 `<CAPTURE_DIR>/capture-YYYYMMDD-NNN.zst`（单文件默认 100MB 滚动、跨天亦滚动），`CAPTURE_KEEP_DAYS`（默认 7 天）过期自动清理；`CAPTURE_MAX_BODY` 默认 `-1` 不截断（完整收集各侧报文），显式设正值（`[1024, 104857600]` 字节）则截断单侧报文并标记。落盘文件要在归档浏览页看，且**正在写的那个文件读不出内容**（压缩帧未收尾，详见下方「归档浏览页」一节）
 - **内存上界**：落盘写队列最多暂存 64 条未落盘记录（超限丢新记录并告警一次）。单条记录最多**四侧** body 并存：请求体 / 响应体 / 客户端响应体三侧受 `CAPTURE_MAX_BODY` 约束（默认 `-1` 不截断，完整驻留），而**上游请求体不截断**（存的是协议转换后的完整 body，量级受入站读体的 100MB 上限约束）。默认不截断时没有固定内存上界（随实际流量增长）；**需要上界时显式设 `CAPTURE_MAX_BODY` 为正字节数**：协议转换部署下单条最坏 ≈ 3 × `CAPTURE_MAX_BODY` + 100MB，队列最坏 ≈ 64 × (3 × `CAPTURE_MAX_BODY` + 100MB)（设为 1MB 时约 6.6GB；100MB 时约 25.6GB）——调大前先掂量内存预算。直连部署无客户端侧与上游请求体，仅在显式设 `CAPTURE_MAX_BODY` 为正值时成立，最坏 ≈ 64 × 2 × `CAPTURE_MAX_BODY`
 - **目录**：`CAPTURE_DIR` 建议默认 `/var/tmp/impersonator`；路径尾段恰为 `impersonator` 即视为专属目录直接使用，否则视为共享父目录、自动使用其下 `impersonator/` 子目录；目录不存在时自动创建（权限 0700）
-- **记录内容**：每条记录带 `captureFile`（落盘文件名，归档页按它定位）与三侧 body（请求体 / 上游请求体 / 响应体）。协议转换（Anthropic↔OpenAI）或模型名改写时**额外记录一份客户端实际收到的响应体** `clientResponseBody`，在归档页的记录详情里作为独立 body 段列出，可与上游原始字节上下对照，看出转换改了什么；直连未改写时不重复记录（客户端字节 == 上游字节）
+- **记录内容**：每条记录带 `captureFile`（落盘文件名，归档页按它定位）与三侧 body（请求体 / 上游请求体 / 响应体）。协议转换（Anthropic↔OpenAI）或模型名改写时**额外记录一份客户端实际收到的响应体** `clientResponseBody`，在归档页的记录详情里作为独立 body 段列出，可与上游原始字节上下对照，看出转换改了什么；直连未改写时不重复记录（客户端字节 == 上游字节）。**各侧 body 记录的是按 `Content-Encoding` 解码后的明文**（页面/归档搜索/SSE 组装直接可用）；解码失败降级存原始字节并记 `*DecodeError` 字段；`CAPTURE_MAX_BODY` 截断按解码后字节计，默认 `-1` 不限时（带需解码编码的 body 防压缩炸弹硬上限 100MB）
 - ⚠️ **隐私警告**：抓包含完整对话报文与 header（`authorization` / `cookie` 等凭据类值已掩码，报文正文原样落盘），目录权限 700 root 属主——仅 root 可读，排查完及时停止窗口并清理文件
 
 ### 归档浏览页（`/_admin/archive`）

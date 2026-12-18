@@ -364,6 +364,19 @@ describe('出站请求头构造(hop-by-hop 剥离 / Host / 凭据大小写保真
         assert.equal(conv['accept-encoding'], undefined, '协议转换端点应删除 accept-encoding(正文需重新序列化)');
     });
 
+    it('快路径保留客户端 Accept-Encoding 原样转发（不删）', async () => {
+        const r = await request(svc.baseUrl, '/hd/v1/x', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'accept-encoding': 'br' },
+            body: '{"other":1}',
+        });
+        assert.equal(r.status, 200);
+        const raw = h.rawHeadersToObject(lastUp().rawHeaders);
+        const ae = Object.keys(raw).find(k => k.toLowerCase() === 'accept-encoding');
+        assert.ok(ae, '快路径不应删除 Accept-Encoding');
+        assert.equal(raw[ae], 'br');
+    });
+
     it('档3a mapping 改写：只替换 model 值，其余字节原样保留（splice 语义）', async () => {
         const body = '{  "messages" : [ ],\n  "model" :  "m-1"  }';
         const r = await fetch(`${svc.baseUrl}/mp/v1/x`, {
