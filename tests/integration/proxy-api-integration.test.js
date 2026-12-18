@@ -16,6 +16,9 @@
 //   ⑧ 协议转换接线:转换后 Content-Length、上游 >=400 转 Anthropic 错误格式、上游非 JSON 正文原样透传、
 //      非 JSON 请求体不转换但响应仍转 Anthropic 形态(请求/响应转换不对称)
 //   ⑨ 后端不可用:502 Backend not configured / 502 Proxy upstream error
+//   ⑩ 压缩请求体:Content-Encoding 解码/重压/谎报矩阵——四编码×快路径原字节透传、档2 未命中原字节、
+//      档3a 重编码(解压后=splice 产物、CE 保留、CL 重算)、谎报剥头明文出站、部分谎报/坏数据 400、
+//      解压炸弹 413(maxOutputLength 生效)
 //
 // 怎么跑(本文件独占端口段 27700 起,避免与其它集成测试文件撞端口):
 //   bun test tests/integration/proxy-api-integration.test.js
@@ -840,5 +843,194 @@ describe('后端不可用(502 Backend not configured / 502 Proxy upstream error)
         const r = await fetch(`${svc.baseUrl}/dd/v1/x`);
         assert.equal(r.status, 502, '上游连接失败应回 502');
         assert.deepEqual(await r.json(), { error: 'Proxy upstream error' });
+    });
+});
+
+// ---------- ⑩ 压缩请求体：解码 → 处理 → 重压矩阵（决策2 方案B），未改内容原样透传 ----------
+//
+// 契约（plan「请求侧压缩体」节）：
+//   快路径与档 2（内容未改）→ 线上原压缩字节透传，CE/CL 头不动（不解压→重压）；
+//   档 3（改写/转换）→ 逆序解码 → 改写 → 按原链重编码（CE 保留、CL 按出站压缩字节重算）；
+//   谎报（一层未解成且原文过严格校验）→ 按明文处理并剥掉出站 Content-Encoding；
+//   部分谎报（解 ≥1 层后失败）/ 坏数据 → 400 Invalid JSON body；解压输出超 100MB → 413。
+//
+// 档 3b（纯转换）× gzip 已由 ⑧ 的「档3b 转换 × 真压缩体」用例锚定（/cz 指向 Buffer 记录上游），不在此重测。
+//
+// 上游侧字节断言不走 mock 上游：mock 把 body 记成 utf8 串（tools/mock-backend.js），压缩字节过 utf8
+// 有损——本 describe 自建 Buffer 记录上游（仿本文件 startRawRecorder 与 ⑧ 的 startRawUp），
+// 所有「上游收到什么字节/头」的断言对着 records[i].bodyBuf（Buffer）与 rawHeaders 做。
+
+describe('压缩请求体：Content-Encoding 解码/重压/谎报矩阵', () => {
+    let svc = null;
+    let rawUp = null;
+    const records = [];
+
+    // 矩阵夹具：空白/键序非常规的 JSON——档 3a 的 splice「其余字节逐字保留」断言才有判别力
+    const HIT_BODY = '{  "messages" : [ ],\n  "model" :  "m-1"  }';           // model 命中映射 ^m-
+    const HIT_SPLICED = '{  "messages" : [ ],\n  "model" :  "up-mapped"  }';  // splice 产物（仅 model 值替换）
+    const MISS_BODY = '{  "messages" : [ ],\n  "model" :  "plain-other"  }';  // model 未命中映射
+    const splicedBuf = () => Buffer.from(HIT_SPLICED, 'utf8');
+    const COMPRESS = {
+        gzip: b => zlib.gzipSync(b),
+        deflate: b => zlib.deflateSync(b),
+        br: b => zlib.brotliCompressSync(b),
+        zstd: b => zlib.zstdCompressSync(b),
+    };
+    const DECOMPRESS = {
+        gzip: b => zlib.gunzipSync(b),
+        deflate: b => zlib.inflateSync(b),
+        br: b => zlib.brotliDecompressSync(b),
+        zstd: b => zlib.zstdDecompressSync(b),
+    };
+
+    // 原始字节上游：记录 req.url / rawHeaders / bodyBuf: Buffer，回固定 JSON
+    const startRawUp = () => new Promise((resolve) => {
+        const srv = http.createServer((req, res) => {
+            const chunks = [];
+            req.on('data', c => chunks.push(c));
+            req.on('end', () => {
+                records.push({ path: req.url, rawHeaders: req.rawHeaders.slice(), bodyBuf: Buffer.concat(chunks) });
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok: true }));
+            });
+        });
+        srv.listen(0, '127.0.0.1', () => resolve(srv));
+    });
+
+    before(async () => {
+        rawUp = await startRawUp();
+        svc = await h.startService({
+            portBase: PORT_BASE + 30,
+            backends: { raw: { target: `http://127.0.0.1:${rawUp.address().port}`, protocol: 'openai' } },
+            endpoints: [
+                // 快路径：无映射/无转换/无 responseModel → 网关不读 body
+                { path: '/fast', default_backend: 'raw' },
+                // 档 2（mapping 未命中）/ 档 3a（命中改写）
+                { path: '/mp', default_backend: 'raw', mappings: [{ pattern: '^m-', target_backend: 'raw', target_model: 'up-mapped' }] },
+            ],
+        });
+    });
+
+    after(async () => {
+        if (svc) await svc.stop();
+        if (rawUp) await new Promise(resolve => { rawUp.closeIdleConnections?.(); rawUp.close(resolve); });
+    });
+
+    const lastRec = () => records[records.length - 1];
+
+    // 用 node:http 客户端发压缩体（fetch 无法保真头名大小写、对二进制 body 有风险）：
+    // 头名小写入站，出站透传/改写后的头名断言经 headerMap（小写键）做
+    const send = (path, bodyBuf, enc) => h.requestRaw(svc.baseUrl, {
+        method: 'POST', path,
+        headers: Object.assign(
+            { 'content-type': 'application/json', 'content-length': String(bodyBuf.length) },
+            enc ? { 'content-encoding': enc } : {},
+        ),
+        body: bodyBuf,
+    });
+
+    // —— 快路径 × 四编码：内容未改 → 原压缩字节透传（不解压→重压），CE/CL 头不动 ——
+    for (const enc of Object.keys(COMPRESS)) {
+        it(`快路径 × ${enc}：原压缩字节逐字节透传，content-encoding/content-length 头不动`, async () => {
+            const wire = COMPRESS[enc](Buffer.from(HIT_BODY, 'utf8'));
+            const r = await send('/fast/v1/x', wire, enc);
+            assert.equal(r.status, 200, '快路径不读 body，压缩体照常放行');
+            const up = lastRec();
+            assert.equal(up.path, '/fast/v1/x');
+            assert.ok(up.bodyBuf.equals(wire), '上游收到的应是入站原压缩字节（逐字节相等，非解压重压产物）');
+            const upH = headerMap(up.rawHeaders);
+            assert.equal(upH['content-encoding'], enc, 'content-encoding 头原样保留');
+            assert.equal(upH['content-length'], String(wire.length), 'content-length 头不动（仍为线上字节数）');
+        });
+    }
+
+    it('档2 未命中 × gzip：解码仅用于判定，上游收到线上原压缩字节（CE/CL 头不动）', async () => {
+        const wire = COMPRESS.gzip(Buffer.from(MISS_BODY, 'utf8'));
+        const r = await send('/mp/v1/x', wire, 'gzip');
+        assert.equal(r.status, 200);
+        const up = lastRec();
+        assert.ok(up.bodyBuf.equals(wire), '未命中映射不改写：转发的是线上原字节，不是解码缓冲');
+        const upH = headerMap(up.rawHeaders);
+        assert.equal(upH['content-encoding'], 'gzip', '原字节透传时 content-encoding 头不动');
+        assert.equal(upH['content-length'], String(wire.length), 'content-length 头不动');
+    });
+
+    it('档3a × gzip：上游收到按原链重编码的改写体——解压后=splice 产物，CE 保留，CL=出站压缩字节数', async () => {
+        const wire = COMPRESS.gzip(Buffer.from(HIT_BODY, 'utf8'));
+        const r = await send('/mp/v1/x', wire, 'gzip');
+        assert.equal(r.status, 200);
+        const up = lastRec();
+        assert.ok(DECOMPRESS.gzip(up.bodyBuf).equals(splicedBuf()),
+            '解压后应逐字节等于明文 splice 产物：model 改写为 target_model，空白/键序等其余字节保留');
+        assert.ok(!up.bodyBuf.equals(wire), '出站应是改写后重编码的新压缩字节，不是入站原字节');
+        const upH = headerMap(up.rawHeaders);
+        assert.equal(upH['content-encoding'], 'gzip', '真压缩链的 content-encoding 头应保留');
+        assert.equal(upH['content-length'], String(up.bodyBuf.length), 'content-length 应按出站压缩字节数重算');
+    });
+
+    it('档3a × zstd：上游收到按原链重编码的 zstd 改写体——解压后=splice 产物，CE 保留，CL=出站压缩字节数', async () => {
+        const wire = COMPRESS.zstd(Buffer.from(HIT_BODY, 'utf8'));
+        const r = await send('/mp/v1/x', wire, 'zstd');
+        assert.equal(r.status, 200);
+        const up = lastRec();
+        assert.ok(DECOMPRESS.zstd(up.bodyBuf).equals(splicedBuf()),
+            '解压后应逐字节等于明文 splice 产物');
+        assert.ok(!up.bodyBuf.equals(wire), '出站应是改写后重编码的新压缩字节');
+        const upH = headerMap(up.rawHeaders);
+        assert.equal(upH['content-encoding'], 'zstd', '真压缩链的 content-encoding 头应保留');
+        assert.equal(upH['content-length'], String(up.bodyBuf.length), 'content-length 应按出站压缩字节数重算');
+    });
+
+    it('谎报（头声明 gzip 实为明文）× 档3a：按明文 splice、删 Content-Encoding、明文出站', async () => {
+        // brief 此格写作「400」与其括注（严格校验通过、按明文 splice、明文发出）及 plan 契约
+        // （一层未解成且原文过严格校验 → 按明文处理）相矛盾，按 plan 判 200
+        const r = await send('/mp/v1/x', Buffer.from(HIT_BODY, 'utf8'), 'gzip');
+        assert.equal(r.status, 200, '谎报但原文是合法 JSON：按明文处理放行，不 400');
+        const up = lastRec();
+        assert.ok(up.bodyBuf.equals(splicedBuf()), '应按明文 splice：model 改写、其余字节逐字保留，明文出站');
+        const upH = headerMap(up.rawHeaders);
+        assert.equal(upH['content-encoding'], undefined, '谎报链出站必须删 content-encoding（明文不得配压缩头）');
+        assert.equal(upH['content-length'], String(splicedBuf().length), 'content-length 应为明文字节数');
+    });
+
+    it('部分谎报（声明 gzip, br 实际只 br 压缩）× 档2：400 Invalid JSON body，上游零转发', async () => {
+        const before = records.length;
+        const wire = COMPRESS.br(Buffer.from(MISS_BODY, 'utf8'));
+        const r = await send('/mp/v1/x', wire, 'gzip, br'); // 逆序先解 br 得明文，gzip 层已无压缩字节可解
+        assert.equal(r.status, 400, '解一层后失败=声明链不完整，不得剥头转发矛盾报文，直接拒');
+        assert.deepEqual(JSON.parse(r.body), { error: 'Invalid JSON body' });
+        assert.equal(records.length, before, '400 分支不得向上游发请求');
+    });
+
+    it('坏 gzip（魔数对、内容坏）× 档2：400 Invalid JSON body，上游零转发', async () => {
+        const before = records.length;
+        const wire = COMPRESS.gzip(Buffer.from(MISS_BODY, 'utf8'));
+        wire[wire.length - 1] ^= 0xff; // 破坏尾部 CRC32：解压必败、魔数仍对（计入谎报形态）
+        const r = await send('/mp/v1/x', wire, 'gzip');
+        assert.equal(r.status, 400, '解压失败且原文（坏字节）非合法 JSON → 400');
+        assert.deepEqual(JSON.parse(r.body), { error: 'Invalid JSON body' });
+        assert.equal(records.length, before, '400 分支不得向上游发请求');
+    });
+
+    it('gzip 炸弹（解压输出 128MB 超 100MB 上限）× 档2：413 Payload too large（maxOutputLength 生效）', async () => {
+        const before = records.length;
+        // brief 原定 64MB 夹具实测不触发上限（64MB < MAX_BODY_SIZE=100MB，解压成功 → 非法 JSON 400），
+        // 「413/maxOutputLength 生效」这格的夹具须解压输出超上限：128MB 全空格（线上仅 ~127KB）
+        const wire = zlib.gzipSync(Buffer.alloc(128 * 1024 * 1024, 0x20));
+        const r = await send('/mp/v1/x', wire, 'gzip');
+        assert.equal(r.status, 413, '解压输出超 100MB 上限必须被 maxOutputLength 拦为 413，不炸内存');
+        assert.deepEqual(JSON.parse(r.body), { error: 'Payload too large' });
+        assert.equal(records.length, before, '413 分支不得向上游发请求');
+    });
+
+    it('对照：解压输出 64MB（< 100MB 上限）的高压缩体 × 档2 → 解压闸不触发，按非法 JSON 400', async () => {
+        // brief 字面夹具（64MB 空格）的真实行为：解压在限内成功，明文非 JSON → 严格校验 400。
+        // 钉住这条边界：解压闸只拦「解压输出超上限」，不拦「压缩比高」本身
+        const before = records.length;
+        const wire = zlib.gzipSync(Buffer.alloc(64 * 1024 * 1024, 0x20));
+        const r = await send('/mp/v1/x', wire, 'gzip');
+        assert.equal(r.status, 400, '解压输出在限内：64MB 空格非合法 JSON → 400（不是 413）');
+        assert.deepEqual(JSON.parse(r.body), { error: 'Invalid JSON body' });
+        assert.equal(records.length, before, '400 分支不得向上游发请求');
     });
 });
