@@ -4052,7 +4052,7 @@ try {
     }
 
     // UTF-8 实测字节数（前端无 Buffer）：TextEncoder 编码小字符串开销可忽略（服务端
-    // CAPTURE_MAX_BODY 默认 1MB 截断单侧报文）；超 CAP_FULL_HARD 的大串整串编码代价高
+    // CAPTURE_MAX_BODY 设正值时单侧报文会被截断）；超 CAP_FULL_HARD 的大串整串编码代价高
     //（数十 ms 级），且只走下载路径不渲染，退回字符长度近似即可
     function byteLen(s) {
         if (s.length > CAP_FULL_HARD) return s.length;
@@ -4841,8 +4841,8 @@ try {
     // "完整 N，点击查看全文"按钮——JSON ≤10MB（CAP_JSON_PRETTY_MAX）点击接虚拟滚动
     // 查看器（pretty 行数组，行数不受限，只渲染可视窗）；
     // 非 JSON / 已被截断成非法 JSON 的 ≤2MB（CAP_FULL_HARD）→ **原文虚拟滚动视图**
-    // （不再整份进 <pre>：spec §7.5「必须修掉的既有卡顿路径」——默认 CAPTURE_MAX_BODY=1MB
-    // 时任何超限 JSON 被截断后正是非法 JSON，正好落进这条路）；
+    // （不再整份进 <pre>：spec §7.5「必须修掉的既有卡顿路径」——CAPTURE_MAX_BODY 设正值时，
+    // 任何超限 JSON 被截断后正是非法 JSON，正好落进这条路）；
     // >2MB 非 JSON / >10MB 改下载出口（全文不进 DOM）
     function buildJsonBodyPanel(area, full, e, side, totalBytes) {
         var total = full.length;
