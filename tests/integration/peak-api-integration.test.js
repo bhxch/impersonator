@@ -810,7 +810,9 @@ describe('高峰闸门契约：holiday:"cn" 的端到端过滤', () => {
         workSvc = await h.startService({
             ...common,
             // 基址必须与 restSvc 不同：harness 按基址登记占用，同段并发直接报错；
-            // 相距 20 是探测窗口的余量，非硬保证：真撞端口由 findFreePort 跳过占用端口 + EADDRINUSE 重试兜底
+            // 相距 20 正是 harness startService 的 maxAttempts 默认值（tests/helpers/mock-harness.js
+            // 的 opts.portAttempts || 20）：restSvc 绑定失败重试最多向后占 20 个端口，段距 ≥ 20
+            // 才不闯进本段。非硬保证：真撞端口由 findFreePort 跳过占用端口 + EADDRINUSE 重试兜底
             portBase: PORT_BASE + 100,
             env: {
                 ADMIN_PASSWORD: PASSWORD, SUDO_PASSWORD: SUDO_PASS, ENV_FILE: '', ENDPOINTS_FILE: '',
