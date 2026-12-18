@@ -1235,6 +1235,15 @@ function modelValueStart(text, start, end) {
     return (i < end && text[i] === '"') ? i : -1;
 }
 
+// 档3 出站字节（转换与 splice 共用）：编码前明文 → 声明了编码且未谎报时按原链重编码
+// （改写过的正文必须匹配仍保留的 Content-Encoding 头），否则按实际明文出站
+// （encodingLied 时 Content-Encoding 头由调用处删除）
+function encodeOutbound(plainText, encodings, lied) {
+    return (encodings.length && !lied)
+        ? codec.encodeChain(Buffer.from(plainText, 'utf8'), encodings)
+        : Buffer.from(plainText, 'utf8');
+}
+
 // capped tee（旁路分流收集器）：src 继续走原有转发管道，tee 仅旁观收集前 maxBody 字节。
 // 收满后**继续计数、只不再收集内容**（drain 不反压——SSE 长流可远超上限，tee 停读会
 // 卡死转发）；计数与收集必须分开：截断判据是"总字节数 > 上限"，若收满即摘监听，
@@ -1523,7 +1532,7 @@ const server = http.createServer(async (req, res) => {
         anthropicInputTokens = converter.estimateInputTokens(bodyJson);
         bodyJson = converter.convertAnthropicToOpenaiRequest(bodyJson);
         upstreamPlain = JSON.stringify(bodyJson);
-        outboundBody = Buffer.from(upstreamPlain, 'utf8');
+        outboundBody = encodeOutbound(upstreamPlain, clientEncodings, encodingLied);
         if (cfg.log.protocolConvert) console.log(`${logPrefix} 协议转换: Anthropic→OpenAI, 入口: ${endpoint.path}, 后端: ${targetBackendId}${!(endpoint.inboundBearer || endpoint.inboundApiKey) ? `, Token: ${maskToken(authHeader || apiKeyHeader)}` : ''}`);
     } else if (mapping && mapping.target_model && strict && strict.valid
         && strict.modelCount === 1 && strict.model && strict.model.value !== '') {
@@ -1534,9 +1543,7 @@ const server = http.createServer(async (req, res) => {
         if (vStart !== -1) {
             upstreamPlain = bodyText.slice(0, vStart) + JSON.stringify(mapping.target_model) + bodyText.slice(strict.model.end);
             modelFinalOverride = mapping.target_model;
-            outboundBody = (clientEncodings.length && !encodingLied)
-                ? codec.encodeChain(Buffer.from(upstreamPlain, 'utf8'), clientEncodings)
-                : Buffer.from(upstreamPlain, 'utf8');
+            outboundBody = encodeOutbound(upstreamPlain, clientEncodings, encodingLied);
         }
     }
 

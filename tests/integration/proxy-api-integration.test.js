@@ -36,6 +36,7 @@ const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('http');
 const net = require('net');
+const zlib = require('node:zlib');
 const h = require('../helpers/mock-harness');
 
 // 本文件独占端口段:脚手架从 portBase 起探测空闲端口,每个 describe 递增 10 避免自撞
@@ -667,22 +668,50 @@ describe('协议转换接线(转换后 Content-Length / 上游错误转 Anthropi
         usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
     };
 
+    // 原始字节记录上游:mock 上游记录的 body 是 utf8 字符串,对压缩字节有损——
+    // 「上游收到的是压缩字节」这项断言只能对着 Buffer 记录做。
+    // 回 OPENAI_OK 形态,让响应侧转换产出合法 Anthropic message(与 mock 规则同源)。
+    const records = [];
+    let rawUp = null;
+    const startRawUp = () => new Promise((resolve) => {
+        const srv = http.createServer((req, res) => {
+            const chunks = [];
+            req.on('data', c => chunks.push(c));
+            req.on('end', () => {
+                records.push({ path: req.url, rawHeaders: req.rawHeaders.slice(), bodyBuf: Buffer.concat(chunks) });
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify(OPENAI_OK));
+            });
+        });
+        srv.listen(0, '127.0.0.1', () => resolve(srv));
+    });
+
     before(async () => {
         mock = await h.startMockUpstream([
             { pathPrefix: '/cv/v1/chat/completions', status: 200, body: OPENAI_OK },
             { pathPrefix: '/cv/text', status: 200, headers: { 'Content-Type': 'text/plain' }, body: 'not json at all' },
             { pathPrefix: '/cv/err', status: 500, body: { error: { message: 'boom' } } },
         ]);
+        rawUp = await startRawUp();
         svc = await h.startService({
             mock,
             portBase: PORT_BASE + 70,
-            endpoints: [{ path: '/cv', protocol: 'anthropic-compat', default_backend: 'mock' }],
+            backends: {
+                mock: { target: mock.baseUrl, protocol: 'openai' },
+                raw: { target: `http://127.0.0.1:${rawUp.address().port}`, protocol: 'openai' },
+            },
+            endpoints: [
+                { path: '/cv', protocol: 'anthropic-compat', default_backend: 'mock' },
+                // 指向原始字节记录上游:压缩体用例(路径刻意避开 /cv 前缀——startsWith 首个命中会被遮蔽)
+                { path: '/cz', protocol: 'anthropic-compat', default_backend: 'raw' },
+            ],
         });
     });
 
     after(async () => {
         if (svc) await svc.stop();
         if (mock) await mock.close();
+        if (rawUp) await new Promise(resolve => { rawUp.closeIdleConnections?.(); rawUp.close(resolve); });
     });
 
     it('Anthropic 入站 → 上游收到 OpenAI 形态正文,路径 /messages → /chat/completions,Content-Length 重算', async () => {
@@ -741,6 +770,34 @@ describe('协议转换接线(转换后 Content-Length / 上游错误转 Anthropi
         const out = JSON.parse(r.body);
         assert.equal(out.type, 'message', '响应侧无条件转换,客户端仍收到 Anthropic 形态');
         assert.deepEqual(out.content, [{ type: 'text', text: 'hi' }], '响应内容应被转成 Anthropic 形态');
+    });
+
+    it('档3b 转换 × 真压缩体:上游收到重编码 gzip 的转换产物,而非明文+谎报头(F5 回归锚点)', async () => {
+        const beforeN = records.length;
+        const gz = zlib.gzipSync(Buffer.from(JSON.stringify({
+            model: 'claude-x', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }],
+        })));
+        const r = await request(svc.baseUrl, '/cz/v1/messages', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' },
+            body: gz,
+        });
+        // 主链路正常:压缩请求照常解码→转换,客户端拿到 Anthropic 形态响应
+        assert.equal(r.status, 200);
+        assert.equal(JSON.parse(r.body).type, 'message', '压缩请求应照常走转换,客户端收到 Anthropic 形态');
+        // 上游侧(原始字节记录):收到的是「压缩后的转换产物」,不是明文体
+        assert.equal(records.length, beforeN + 1, '上游应恰好收到一次请求');
+        const up = records[records.length - 1];
+        assert.equal(up.path, '/cz/v1/chat/completions', '/messages 应改写为 /chat/completions');
+        assert.equal(up.bodyBuf.subarray(0, 2).toString('hex'), '1f8b', '上游收到的应是 gzip 字节(魔数),不是明文');
+        const sent = JSON.parse(zlib.gunzipSync(up.bodyBuf).toString('utf8'));
+        assert.equal(sent.model, 'claude-x', '解压后应为转换产物的模型名');
+        assert.deepEqual(sent.messages, [{ role: 'user', content: 'hi' }], '解压后应为 OpenAI 形态的转换产物');
+        // 声明头与长度:真压缩(非谎报)→ content-encoding 保留,Content-Length 按压缩字节重算
+        const upHeaders = h.rawHeadersToObject(up.rawHeaders);
+        assert.equal(upHeaders['Content-Encoding'], 'gzip', '真压缩链的 content-encoding 头应保留');
+        const clKey = Object.keys(upHeaders).find(k => k.toLowerCase() === 'content-length');
+        assert.equal(Number(upHeaders[clKey]), up.bodyBuf.length, 'Content-Length 应等于压缩后正文字节数');
     });
 });
 
