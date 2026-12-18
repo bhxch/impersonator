@@ -201,13 +201,13 @@ describe('buildConfig', () => {
         console.warn = (m) => warns.push(String(m));
         let bad;
         try {
-            bad = ['0', '1023', '104857601', '10MB', '1e6']
+            bad = ['0', '1023', '104857601', '10MB', '1e6', '2048abc']
                 .map(v => config.buildConfig({ CAPTURE_MAX_BODY: v }).capture.maxBody);
         } finally {
             console.warn = origWarn;
         }
-        assert.deepEqual(bad, [-1, -1, -1, -1, -1], '非法/越界值回退默认 -1');
-        assert.equal(warns.length, 5, '每个非法值各发一条回退告警');
+        assert.deepEqual(bad, [-1, -1, -1, -1, -1, -1], '非法/越界值回退默认 -1');
+        assert.equal(warns.length, 6, '每个非法值各发一条回退告警');
         assert.ok(warns.every(m => m.includes('CAPTURE_MAX_BODY')), '告警应点名 CAPTURE_MAX_BODY');
     });
     it('敏感键扩充: ENDPOINTS_FILE/SUDO_PASSWORD/CAPTURE_DIR 第二文件即拒', () => {

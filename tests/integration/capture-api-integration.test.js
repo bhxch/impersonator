@@ -924,7 +924,7 @@ describe('归档读取契约：筛选 / 分页 / 索引 state / 搜索顺序 / �
     });
 });
 
-describe('CAPTURE_MAX_BODY=-1：不截断（超旧默认 1MB 的四侧全量收集，截断标记不误报）', () => {
+describe('CAPTURE_MAX_BODY=-1：不截断（直连请求/响应两侧超旧默认 1MB 的全量收集，截断标记不误报）', () => {
     const { tmp, dir } = newCaptureDir('imp-capapi-unlimited-');
     const BIG_KB = 1200;                    // > 旧默认 1MB：旧配置下必被截断
     let mock = null;
