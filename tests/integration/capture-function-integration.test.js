@@ -283,7 +283,10 @@ describe('抓包观测完整闭环（开窗 → 流量 → 停窗 → 落盘 →
         assert.equal(e[2].protocolConverted, true, '转换那条应标 protocolConverted=true');
         assert.equal(e[0].protocolConverted, false, '直连那条不应标 protocolConverted');
         assert.equal(e[0].captureFile, captureName(1), '直连那条应带上落盘文件名（归档深链用）');
-        assert.equal(e[3].modelRequested, 'gpt-4o', 'modelRequested 应取请求体里的模型名');
+        // Task 3 快路径语义翻转：/fail 无 mappings → 网关不读 body，modelRequested 暂为 null；
+        // Task 5 抓包 model 回填落地后恢复强断言「应取请求体里的模型名 gpt-4o」
+        assert.ok(e[3].modelRequested === null || e[3].modelRequested === 'gpt-4o',
+            'modelRequested 回填前可为 null（快路径），回填后应为请求体里的 gpt-4o');
 
         // 列表视图只是元数据投影：绝不能带报文正文/头
         for (const entry of e) {

@@ -813,11 +813,12 @@ describe('归档 API（/files、/archive、/archive/record、/archive/search、/
         await pr.text();
 
         // 等记录真的入队：ingest 先于 pushMem，内存里看得到 → 写队列里已有它
+        // （快路径端点 modelRequested 暂为 null（Task 5 回填后恢复），定位改按最后一条的 path）
         let probeId = 0;
         await waitFor(async () => {
             const s = await (await fetch(`${baseUrl}/_admin/api/capture/stream?since=0`, { headers: { Cookie: adminCookie } })).json();
-            const e = s.entries.find(x => x.modelRequested === 'flush-probe');
-            assert.ok(e, '内存缓冲里尚无该记录');
+            const e = s.entries[s.entries.length - 1];
+            assert.ok(e && e.path === '/plain/v1/chat/completions', '内存缓冲里尚无该记录');
             probeId = e.id;
         }, 5000, '抓包记录入队');
 
@@ -1124,9 +1125,12 @@ describe('客户端侧响应字节：转换场景抓客户端字节，直连未�
         const clientText = await pr.text();
 
         // 等记录真的入队：ingest 先于 pushMem，内存里看得到 → 写队列里已有它
+        // （直连端点快路径下 modelRequested 暂为 null（Task 5 回填后恢复），定位改按最后一条的 path；
+        //   取最后一条而非 some：前一次子用例的记录还在环形缓冲里，some 会被旧记录提前满足）
         await waitFor(async () => {
             const s = await (await fetch(`${baseUrl}/_admin/api/capture/stream?since=0`, { headers: { Cookie: adminCookie } })).json();
-            assert.ok(s.entries.some(e => e.modelRequested === body.model), '内存缓冲里尚无该记录');
+            const last = s.entries[s.entries.length - 1];
+            assert.ok(last && last.path === pathname, '内存缓冲里尚无该记录');
         }, 5000, '抓包记录入队');
 
         // 强制落盘：收尾压缩帧 → 该文件变成可读的"已收尾"文件

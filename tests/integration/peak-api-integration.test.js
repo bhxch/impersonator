@@ -228,7 +228,10 @@ describe('高峰闸门契约：只拦非幂等方法', () => {
             mock,
             portBase: PORT_BASE + 10,
             backends: { up: { target: mock.baseUrl, protocol: 'openai' } },
-            endpoints: [{ path: '/pk-m', default_backend: 'up', peak: { tz: 'UTC', windows: [W.win] } }],
+            // 快路径语义翻转后无 mappings 的端点不再读 body（非法 JSON 不再 400），
+            // 本组契约是「闸门在解析链之后」，故挂一条不命中流量的映射保持端点走解析路径
+            // （pattern 永不命中 → 不改路由/模型名，仅让 hasMappings 为真）
+            endpoints: [{ path: '/pk-m', default_backend: 'up', peak: { tz: 'UTC', windows: [W.win] }, mappings: [{ pattern: '^no-such-model-xyz$', target_backend: 'up' }] }],
             env: { ADMIN_PASSWORD: PASSWORD, SUDO_PASSWORD: SUDO_PASS, ENV_FILE: '', ENDPOINTS_FILE: '' },
         });
     });

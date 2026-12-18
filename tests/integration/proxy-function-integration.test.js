@@ -472,6 +472,8 @@ describe('代理转发主链路 · 请求合法性短路(错误语义与零上�
             },
             endpoints: [
                 { path: '/plain', protocol: 'passthrough', default_backend: 'mock' },
+                // 档2/3 对照端点:有 mappings 需解析,保留 400/413 错误语义(快路径 /plain 不再拦)
+                { path: '/mp', protocol: 'passthrough', default_backend: 'mock', mappings: [{ pattern: '^m-', target_backend: 'mock', target_model: 'up-mapped' }] },
                 { path: '/auth', protocol: 'passthrough', default_backend: 'mock', inboundBearer: 'client-tok-C' },
                 { path: '/keyed', protocol: 'passthrough', default_backend: 'mockKey', inboundApiKey: 'k-client-C' },
                 { path: '/dual', protocol: 'passthrough', default_backend: 'mock', inboundBearer: 'client-tok-C', inboundApiKey: 'k-client-C' },
@@ -506,14 +508,24 @@ describe('代理转发主链路 · 请求合法性短路(错误语义与零上�
         assert.equal(mock.requests().length, before, '鉴权失败不应触达上游');
     });
 
-    it('代理路径上非法 JSON 请求体 → 400 且上游零转发', async () => {
+    it('需解析路径(有 mappings)上非法 JSON 请求体 → 400 且上游零转发', async () => {
         const before = mock.requests().length;
-        const res = await fetch(`${svc.baseUrl}/plain/v1/x`, {
+        const res = await fetch(`${svc.baseUrl}/mp/v1/x`, {
             method: 'POST', headers: { 'content-type': 'application/json' }, body: '{bad',
         });
         assert.equal(res.status, 400);
         assert.deepEqual(await res.json(), { error: 'Invalid JSON body' });
         assert.equal(mock.requests().length, before, '请求体解析失败不应触达上游');
+    });
+
+    it('快路径 /plain 非法 JSON 透传上游 200(网关不读 body,上游说了算)', async () => {
+        const before = mock.requests().length;
+        const res = await fetch(`${svc.baseUrl}/plain/v1/x`, {
+            method: 'POST', headers: { 'content-type': 'application/json' }, body: '{bad',
+        });
+        assert.equal(res.status, 200, '快路径不解析 body,非法 JSON 交上游裁决');
+        assert.equal(mock.requests().length, before + 1, '应原样转发到上游');
+        assert.equal(lastRequest(mock).body, '{bad', '上游收到的正文应与入站逐字节相同');
     });
 
     it('端点未配后端 → 502 "Backend not configured",不发起上游连接', async () => {
@@ -563,13 +575,13 @@ describe('代理转发主链路 · 请求合法性短路(错误语义与零上�
         assert.ok(!Object.values(raw).includes('k-client-C'), '客户端凭据不应出现在出站请求里');
     });
 
-    it('请求体超过 100MB 上限 → 413(且不触达上游)', async () => {
+    it('需解析路径请求体超过 100MB 上限 → 413(且不触达上游;仅仍需解析的路径保留 413,快路径不读 body 不再 413)', async () => {
         const before = mock.requests().length;
         const total = 101 * 1024 * 1024; // MAX_BODY_SIZE=100MB,超 1MB 即触发
         const chunk = Buffer.alloc(1024 * 1024, 0x61);
         const result = await new Promise((resolve, reject) => {
             const req = http.request({
-                host: '127.0.0.1', port: svc.port, method: 'POST', path: '/plain/v1/x',
+                host: '127.0.0.1', port: svc.port, method: 'POST', path: '/mp/v1/x',
                 headers: { 'content-type': 'application/json', 'content-length': String(total) },
             }, (res) => {
                 const chunks = [];

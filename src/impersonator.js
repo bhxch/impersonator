@@ -14,6 +14,9 @@ const store = require('./endpoints-store');
 const capture = require('./capture');
 const archive = require('./capture-archive');
 const peak = require('./peak');
+const codec = require('./body-codec');
+const { MAX_BODY_SIZE } = codec; // readBody 的全量缓冲上限（唯一出处 body-codec）
+const jsonScan = require('./viewer/json-scan'); // 请求侧严格 JSON 校验/顶层 model 扫描（档2/3 判定与 splice 定位）
 const holidays = require('./holidays'); // 中国法定节假日日历(工厂消费:实例由 holidayCal 持有)
 
 // --- 1. 配置加载(快照) ---
@@ -24,7 +27,6 @@ const SUDO_COOKIE = 'admin_sudo';
 // node 单测与页面共用同一份实现。仅白名单文件名，不按路径拼接（无穿越面），
 // 绝不暴露整个 src/（含服务端配置代码）。
 const VIEWER_MODULES = ['json-scan', 'sse-assemble', 'families'];
-const MAX_BODY_SIZE = 100 * 1024 * 1024; // 100MB:全量缓冲+JSON.parse 内存峰值同步升高,属有意取舍
 
 // 配置代数(rev):启动秒级时间戳 + 成功重载计数;reload 失败保旧配置时代数不变,
 // 管理接口以 currentRev() 做乐观并发校验(陈旧 rev 的写入会被拒绝)
@@ -1212,6 +1214,27 @@ const flattenHeaders = (obj) => {
     return out;
 };
 
+// 档3a splice 定位：json-scan 严格扫描给出的 model 区间覆盖整个顶层成员（键的开引号 →
+// 值的闭引号），而改写只能替换值本身——键与冒号两侧空白必须逐字节保留。故从成员起点
+// 扫过键 token（转义感知）与 ws:ws，落在值的开引号。strict.valid 已保证成员结构合法，
+// 结构意外（防御）时返回 -1，调用方放弃 splice 保守退档 2（原字节转发）
+function modelValueStart(text, start, end) {
+    let i = start + 1; // 跳过键的开引号
+    while (i < end) {
+        const c = text[i];
+        if (c === '\\') { i += 2; continue; } // 键内转义对整体跳过
+        if (c === '"') break; // 键的闭引号
+        i += 1;
+    }
+    if (i >= end) return -1;
+    i += 1; // 越过键的闭引号
+    while (i < end && /\s/.test(text[i])) i += 1; // 冒号前空白
+    if (i >= end || text[i] !== ':') return -1;
+    i += 1;
+    while (i < end && /\s/.test(text[i])) i += 1; // 冒号后空白
+    return (i < end && text[i] === '"') ? i : -1;
+}
+
 // capped tee（旁路分流收集器）：src 继续走原有转发管道，tee 仅旁观收集前 maxBody 字节。
 // 收满后**继续计数、只不再收集内容**（drain 不反压——SSE 长流可远超上限，tee 停读会
 // 卡死转发）；计数与收集必须分开：截断判据是"总字节数 > 上限"，若收满即摘监听，
@@ -1260,7 +1283,7 @@ const server = http.createServer(async (req, res) => {
     const cfg = config; // 请求级配置快照:整条请求链路只用 cfg.*,跨 await 不受重载影响
     let needsConversion = false;
     let anthropicInputTokens = 0;
-    let bodyJson = null;
+    let bodyJson = null; // 仅档3b/档3 组合（转换路径）持有解析对象；档1/2/3a 恒 null
     const logPrefix = `[${new Date().toISOString()}] [${req.socket.remoteAddress}]`;
     const url = new URL(req.url, `http://${req.headers.host}`);
     const pathname = url.pathname;
@@ -1337,40 +1360,37 @@ const server = http.createServer(async (req, res) => {
         return;
     }
 
-    // [C] 模型识别与替换
+    // [C] 请求体三档：快路径（不读 body，字节透传）/ 档2（只取 model，原字节转发）/
+    // 档3（改写或转换）。needsBody = JSON POST 且网关确需看 body（映射/取 model/协议转换）；
+    // 快路径语义翻转（决策1）：非法 JSON / 超 100MB 不再由网关拦，交上游裁决
     let targetBackendId = endpoint.default_backend;
-    let bodyData = null;
-    // mapping 作用域提升：仅 JSON POST 解析成功时赋值，非 JSON 路径恒 null，
-    // 供 [C-1.5] 高峰闸门评估 mapping 层候选（解析逻辑本身不变）
-    let mapping = null;
     // requestedModel: 仅认 header/body 来源（不含路径尾段兜底），
     // responseModel=requested 时用于改写响应中的模型名
     let requestedModel = req.headers['x-model-id'] || req.headers['x-model-name'];
     let detectedModel = requestedModel;
+    const isJsonPost = req.method === 'POST' && (req.headers['content-type'] || '').includes('application/json');
+    const hasMappings = Array.isArray(endpoint.mappings) && endpoint.mappings.length > 0;
+    const defaultBackendCfg = Object.hasOwn(cfg.backends, endpoint.default_backend) ? cfg.backends[endpoint.default_backend] : undefined;
+    const defaultConverts = endpoint.protocol === 'anthropic-compat' && defaultBackendCfg?.protocol === 'openai';
+    const wantsModelFromBody = endpoint.responseModel === 'requested' && !requestedModel;
+    const needsBody = isJsonPost && (hasMappings || wantsModelFromBody || defaultConverts);
+    // mapping 作用域提升：仅 needsBody 解析成功时赋值，其余路径恒 null，
+    // 供 [C-1.5] 高峰闸门评估 mapping 层候选（解析逻辑本身不变）
+    let mapping = null;
+    let outboundBody = null;   // 档3 改写后的出站字节（null = 未改）
+    let rawClientBody = null;  // 档2/3 已解码缓冲
+    let rawWire = null;        // 档2/3 的线上原字节（档2 原样转发用）
+    let encodingLied = false;  // Content-Encoding 整链谎报：按明文处理，出站删该头
+    let clientEncodings = [];  // parseEncoding(客户端 Content-Encoding)
+    let bodyText = null;       // 档2/3 解码后明文（档3a splice 基底）
+    let strict = null;         // jsonScan.scanStrict 结果（档3a splice 定位用）
+    let upstreamPlain = null;  // 档3 编码前明文（抓包 upstreamRequestBody）
+    let modelFinalOverride = null; // 档3a splice 成功时 = target_model（上游实际收到的模型名）
 
-    if (req.method === 'POST' && req.headers['content-type']?.includes('application/json')) {
+    if (needsBody) {
+        // —— 档2/3：读线上字节 → 按声明解码 → 严格校验（400/413 错误体与现状一致）——
         try {
-            const rawBody = await readBody(req);
-            if (capCtx) { // 全量缓冲已在手：直接截断引用，不再加 tee（少一次 copy）
-                capCtx.requestBodyTruncated = cfg.capture.maxBody > 0 && rawBody.length > cfg.capture.maxBody;
-                capCtx.requestBody = (capCtx.requestBodyTruncated
-                    ? rawBody.subarray(0, cfg.capture.maxBody)
-                    : rawBody).toString('utf8');
-            }
-            bodyJson = JSON.parse(rawBody.toString('utf8'));
-            if (!detectedModel) detectedModel = bodyJson.model;
-            if (!requestedModel) requestedModel = bodyJson.model;
-
-            mapping = admin.resolveMapping(endpoint, detectedModel);
-            if (mapping) {
-                targetBackendId = mapping.target_backend;
-                if (mapping.target_model) {
-                    if (cfg.log.modelMapping) console.log(`${logPrefix} 模型映射: ${detectedModel} -> ${mapping.target_model}, 入口: ${endpoint.path}, 后端: ${targetBackendId}${!(endpoint.inboundBearer || endpoint.inboundApiKey) ? `, Token: ${maskToken(authHeader || apiKeyHeader)}` : ''}`);
-                    if (bodyJson.model) bodyJson.model = mapping.target_model;
-                }
-            }
-
-            bodyData = bodyJson ? JSON.stringify(bodyJson) : null;
+            rawWire = await readBody(req);
         } catch (e) {
             if (e.message === 'Payload too large') {
                 res.writeHead(413, { 'Content-Type': 'application/json' });
@@ -1381,7 +1401,67 @@ const server = http.createServer(async (req, res) => {
             }
             return;
         }
+        clientEncodings = codec.parseEncoding(req.headers['content-encoding']);
+        const decoded = clientEncodings.length
+            ? codec.decodeChain(rawWire, clientEncodings, MAX_BODY_SIZE)
+            : { ok: true, data: rawWire };
+        if (!decoded.ok) {
+            if (decoded.reason === 'too-large') { // 解压输出超限（线上字节已过 readBody 上限,此处是解压峰值闸）
+                res.writeHead(413, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: "Payload too large" }));
+                return;
+            }
+            if (decoded.lied) {
+                // 整链谎报：原文可能本就是明文——按明文处理的前提是其通过下方严格校验
+                rawClientBody = rawWire;
+                encodingLied = true;
+            } else { // 未知编码/损坏/部分谎报：不外发矛盾报文，直接拒绝
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: "Invalid JSON body" }));
+                return;
+            }
+        } else {
+            rawClientBody = decoded.data;
+        }
+        bodyText = rawClientBody.toString('utf8');
+        strict = jsonScan.scanStrict(bodyText);
+        if (!strict.valid) { // 判据与 JSON.parse 同集合：非法/空/尾随内容一律 400
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: "Invalid JSON body" }));
+            return;
+        }
+        if (capCtx) { // 解码明文已在手：直接截断引用，不再加 tee（少一次 copy）
+            capCtx.requestBodyTruncated = cfg.capture.maxBody > 0 && rawClientBody.length > cfg.capture.maxBody;
+            capCtx.requestBody = (capCtx.requestBodyTruncated
+                ? rawClientBody.subarray(0, cfg.capture.maxBody)
+                : rawClientBody).toString('utf8');
+        }
+        if (defaultConverts && !hasMappings && !wantsModelFromBody) {
+            // 档3b（纯转换端点）：全量解析供转换；model 补齐口径与现状同序
+            try { bodyJson = JSON.parse(bodyText); } catch {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: "Invalid JSON body" }));
+                return;
+            }
+            if (!detectedModel && bodyJson.model) detectedModel = bodyJson.model;
+            if (!requestedModel && bodyJson.model) requestedModel = bodyJson.model;
+        } else if (strict.model) {
+            // 档2/3a：只取顶层 model 字符串值（非字符串值/多键取最后字符串；仅在空时补）
+            if (!detectedModel) detectedModel = strict.model.value;
+            if (!requestedModel) requestedModel = strict.model.value;
+        }
+
+        mapping = admin.resolveMapping(endpoint, detectedModel);
+        if (mapping) {
+            targetBackendId = mapping.target_backend;
+            if (mapping.target_model) {
+                if (cfg.log.modelMapping) console.log(`${logPrefix} 模型映射: ${detectedModel} -> ${mapping.target_model}, 入口: ${endpoint.path}, 后端: ${targetBackendId}${!(endpoint.inboundBearer || endpoint.inboundApiKey) ? `, Token: ${maskToken(authHeader || apiKeyHeader)}` : ''}`);
+                // body.model 替换只发生在档3b（转换路径）；档3a 走 splice 保字节，档2 不改写
+                if (bodyJson && bodyJson.model) bodyJson.model = mapping.target_model;
+            }
+        }
     } else if (!detectedModel) {
+        // 快路径（JSON POST 但网关无需看 body）与非 JSON 一致：路径尾段兜底
         const parts = pathname.split('/').filter(Boolean);
         detectedModel = parts[parts.length - 1];
     }
@@ -1426,13 +1506,38 @@ const server = http.createServer(async (req, res) => {
     // 将响应中的模型名改写回客户端请求名（直连与协议转换均生效）
     const rewriteModel = endpoint.responseModel === 'requested' && !!requestedModel;
 
+    if (needsConversion && needsBody && !bodyJson) {
+        // 档3 组合路径（转换端点带 mappings / responseModel=requested）：严格校验已过，
+        // 此处全量解析供转换（纯档3b 已在 [C] 解析）。先替换 mapping 目标模型再转换，与现状同序
+        try { bodyJson = JSON.parse(bodyText); } catch {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: "Invalid JSON body" }));
+            return;
+        }
+        if (mapping && mapping.target_model && bodyJson.model) bodyJson.model = mapping.target_model;
+    }
+
     if (needsConversion && bodyJson) {
         // 估算 input tokens（纳入 system/messages/tools），仅作 message_start 占位，
         // 真实值随后由 stream_options.include_usage 在 message_delta 回补
         anthropicInputTokens = converter.estimateInputTokens(bodyJson);
         bodyJson = converter.convertAnthropicToOpenaiRequest(bodyJson);
-        bodyData = JSON.stringify(bodyJson);
+        upstreamPlain = JSON.stringify(bodyJson);
+        outboundBody = Buffer.from(upstreamPlain, 'utf8');
         if (cfg.log.protocolConvert) console.log(`${logPrefix} 协议转换: Anthropic→OpenAI, 入口: ${endpoint.path}, 后端: ${targetBackendId}${!(endpoint.inboundBearer || endpoint.inboundApiKey) ? `, Token: ${maskToken(authHeader || apiKeyHeader)}` : ''}`);
+    } else if (mapping && mapping.target_model && strict && strict.valid
+        && strict.modelCount === 1 && strict.model && strict.model.value !== '') {
+        // 档3a mapping 改写：只在解码明文上替换 model 值（splice 语义），其余字节逐字节保留；
+        // 未谎报且带声明编码时按原链重编码出站。条件不满足（model 缺失/非字符串/多键/空串）
+        // → outboundBody 保持 null，走档2 原字节转发
+        const vStart = modelValueStart(bodyText, strict.model.start, strict.model.end);
+        if (vStart !== -1) {
+            upstreamPlain = bodyText.slice(0, vStart) + JSON.stringify(mapping.target_model) + bodyText.slice(strict.model.end);
+            modelFinalOverride = mapping.target_model;
+            outboundBody = (clientEncodings.length && !encodingLied)
+                ? codec.encodeChain(Buffer.from(upstreamPlain, 'utf8'), clientEncodings)
+                : Buffer.from(upstreamPlain, 'utf8');
+        }
     }
 
     // [D] 计算目标路径
@@ -1482,9 +1587,19 @@ const server = http.createServer(async (req, res) => {
         }
     }
 
-    // 更新 Content-Length
-    if (bodyData !== null) {
-        outboundHeaders['Content-Length'] = Buffer.byteLength(bodyData);
+    // 更新 Content-Length（仅档3 改写正文时）：先大小写不敏感删旧再写新——客户端头名
+    // 保留原始大小写，只按标准名赋值会留下重复的同名头
+    if (outboundBody !== null) {
+        for (const k of Object.keys(outboundHeaders)) {
+            if (k.toLowerCase() === 'content-length') delete outboundHeaders[k];
+        }
+        outboundHeaders['Content-Length'] = outboundBody.length;
+    }
+    // 谎报的 Content-Encoding（档2/档3 都是按实际明文出站）：声明的压缩头必须删
+    if (encodingLied) {
+        for (const k of Object.keys(outboundHeaders)) {
+            if (k.toLowerCase() === 'content-encoding') delete outboundHeaders[k];
+        }
     }
 
     // 协议转换或响应模型名改写时不请求压缩编码，避免需要解压/字节检索失效
@@ -1524,7 +1639,9 @@ const server = http.createServer(async (req, res) => {
                     endpoint: endpoint.path,
                     backend: targetBackendId,
                     modelRequested: requestedModel || null,
-                    modelFinal: (bodyJson && typeof bodyJson.model === 'string' && bodyJson.model) || detectedModel || null,
+                    // modelFinal = 上游实际收到的模型名口径：转换/档3b 看 bodyJson.model（已含映射替换），
+                    // 档3a splice 看 modelFinalOverride（bodyJson 为 null），其余（含档2/快路径）退 detectedModel
+                    modelFinal: (bodyJson && typeof bodyJson.model === 'string' && bodyJson.model) || modelFinalOverride || detectedModel || null,
                     status: extra.status !== undefined ? extra.status : (capCtx.proxyRes ? capCtx.proxyRes.statusCode : 0),
                     protocolConverted: needsConversion,
                     stream: capCtx.stream,
@@ -1536,7 +1653,7 @@ const server = http.createServer(async (req, res) => {
                     responseBodyTruncated: capCtx.responseBodyTruncated,
                     requestBodyBytes: Buffer.byteLength(capCtx.requestBody, 'utf8'),
                     responseBodyBytes: Buffer.byteLength(capCtx.responseBody, 'utf8'),
-                    upstreamRequestBodyBytes: (needsConversion && bodyData !== null) ? Buffer.byteLength(bodyData, 'utf8') : 0,
+                    upstreamRequestBodyBytes: upstreamPlain !== null ? Buffer.byteLength(upstreamPlain, 'utf8') : 0,
                     // 客户端侧的字节数与截断标记同属元数据段（字段缺失 = 客户端字节等于上游字节）：
                     // 与另两侧的截断标记对称，归档列表据此标出"客户端侧截断"
                     ...(capCtx.clientResponseBody
@@ -1551,7 +1668,7 @@ const server = http.createServer(async (req, res) => {
                     requestBody: capCtx.requestBody,
                     responseBody: capCtx.responseBody,
                 };
-                if (needsConversion && bodyData !== null) record.upstreamRequestBody = bodyData; // 仅转换时有
+                if (upstreamPlain !== null) record.upstreamRequestBody = upstreamPlain; // 仅档3（转换/改写）有：编码前明文
                 if (capCtx.clientResponseBody) { // 仅转换/改写场景有（直连未改写则整组字段不存在）
                     record.clientResponseBody = capCtx.clientResponseBody;
                 }
@@ -1782,13 +1899,19 @@ const server = http.createServer(async (req, res) => {
         });
     }
 
-    if (bodyData !== null) {
-        proxyReq.write(bodyData);
+    if (outboundBody !== null) {
+        // 档3：改写/转换后的出站字节（带声明编码时已重编码）
+        proxyReq.write(outboundBody);
+        proxyReq.end();
+    } else if (rawWire !== null) {
+        // 档2：原字节透传——转发的是线上原字节，不是解码缓冲 rawClientBody
+        proxyReq.write(rawWire);
         proxyReq.end();
     } else if (capCtx && !capCtx.requestBody) {
-        // 非 JSON/GET 的 pipe 路径：capturing 且请求体未经 readBody 缓冲时加 capped tee
-        // （PassThrough 分流，收满 drain 丢弃）。JSON 请求体（含 'null' 字面量→bodyData=null）
-        // 已被 readBody 消费且原文在 requestBody，再挂 tee 只会拿空缓冲覆盖回填
+        // 快路径与非 JSON/GET 的 pipe 路径：capturing 且请求体未经 readBody 缓冲时加 capped tee
+        // （PassThrough 分流，收满 drain 丢弃）。快路径 JSON 的明文由此旁路收集（model 回填在
+        // finalize）；档2/3 的 JSON 请求体已被 readBody 消费且明文在 requestBody，再挂 tee 只会
+        // 拿空缓冲覆盖回填
         capCtx.reqTee = attachTee(req, cfg.capture.maxBody);
         req.pipe(proxyReq);
     } else {

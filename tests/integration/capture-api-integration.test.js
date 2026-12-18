@@ -398,7 +398,9 @@ describe('/body 四侧契约：侧别映射、正文缺失语义、upstreamReque
         fileName = flBody.flushed.name;
 
         const recs = await readCaptureFile(path.join(dir, fileName));
-        plainRec = recs.find(r => r.modelRequested === 'gpt-4');
+        // 直连端点在快路径语义翻转后网关不读 body，modelRequested 暂为 null（Task 5 回填后恢复），
+        // 定位改按稳定口径 path；转换端点仍解析 body，按 modelRequested 定位不受影响
+        plainRec = recs.find(r => r.path === '/plain/v1/chat/completions');
         convRec = recs.find(r => r.modelRequested === 'claude-3-5-sonnet');
         assert.ok(plainRec, '落盘文件里应有直连记录');
         assert.ok(convRec, '落盘文件里应有转换记录');
@@ -613,7 +615,8 @@ describe('崩溃残留的同名抓包文件：新记录顺延到下一个序号�
         await h.waitFor(async () => {
             const s = await (await fetch(`${svc.baseUrl}/_admin/api/capture/stream?since=0`,
                 { headers: { Cookie: admin } })).json();
-            entry = s.entries.find(e => e.modelRequested === 'gpt-4');
+            // 快路径端点 modelRequested 暂为 null（Task 5 回填后恢复），定位改按稳定口径 path
+            entry = s.entries.find(e => e.path === '/plain/v1/chat/completions');
             assert.ok(entry, '内存缓冲里尚无该记录');
         }, 5000, '抓包记录入内存');
 

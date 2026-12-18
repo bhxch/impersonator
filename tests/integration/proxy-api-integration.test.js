@@ -5,7 +5,7 @@
 // 覆盖范围(全部为 src/impersonator.js 主 server handler 的契约面):
 //   ① 端点匹配与入站鉴权:404 Endpoint not found / 401 Unauthorized(路径存在但凭据不符,
 //      与 404 语义区分)/ inboundApiKey 入站认证 / Bearer+ApiKey 双凭据 OR 语义
-//   ② 请求体解析:400 Invalid JSON body / 413 Payload too large(>100MB)/ 上游零转发
+//   ② 请求体快路径:不读 body 字节级透传(决策1:非法 JSON/超限不再由网关拦,交上游裁决)
 //   ③ 出站请求头构造:hop-by-hop 头剥离、出站 Host 只含主机名、入站凭据键名与方案大小写保真、
 //      x-api-key → Authorization: Bearer 转换、Content-Length 按转换后正文重算、Accept-Encoding 删改
 //   ④ 目标路径拼接:stripPathPrefix、后端 target 的 _basePath、query string 透传、端点前缀按配置顺序命中
@@ -92,34 +92,6 @@ function socketRequest(port, rawText) {
         sock.on('error', reject);
         sock.on('close', () => resolve(buf));
         setTimeout(() => { try { sock.destroy(); } catch {} }, 5000);
-    });
-}
-
-/** 发一个超大 JSON 体(>100MB),用于验证代理路径的 413;服务端回 413 后会主动断链,写侧报错属预期 */
-function sendOversizeJson(baseUrl, pathname, totalBytes) {
-    return new Promise((resolve, reject) => {
-        const u = new URL(pathname, baseUrl);
-        let responded = false;
-        const req = http.request({
-            hostname: u.hostname, port: u.port, path: u.pathname, method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-        }, res => {
-            responded = true;
-            const chunks = [];
-            res.on('data', c => chunks.push(c));
-            res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
-        });
-        req.on('error', e => { if (!responded) reject(e); }); // 响应已到后的写侧 EPIPE 忽略
-        const chunk = Buffer.alloc(1024 * 1024, 0x61); // 1MB 一块,共 101MB
-        let sent = 0;
-        const write = () => {
-            while (sent * chunk.length < totalBytes) {
-                sent++;
-                if (!req.write(chunk)) { req.once('drain', write); return; }
-            }
-            req.end();
-        };
-        write();
     });
 }
 
@@ -210,9 +182,9 @@ describe('端点匹配与入站鉴权(404 / 401 / inboundApiKey / 双凭据 OR)'
     });
 });
 
-// ---------- ② 请求体解析与体积上限 ----------
+// ---------- ② 请求体快路径(不读 body,字节透传) ----------
 
-describe('代理路径请求体解析(400 Invalid JSON body / 413 Payload too large)', () => {
+describe('请求体快路径：不读 body，字节级透传（决策1：非法/超限不再由网关拦）', () => {
     let mock = null;
     let svc = null;
 
@@ -230,38 +202,28 @@ describe('代理路径请求体解析(400 Invalid JSON body / 413 Payload too la
         if (mock) await mock.close();
     });
 
-    it('POST application/json 正文非法 → 400 Invalid JSON body,上游零转发', async () => {
+    it('非法 JSON 透传上游（快路径不读 body，不再 400）', async () => {
         const before = mock.requests().length;
         const r = await fetch(`${svc.baseUrl}/bd/v1/chat/completions`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: '{bad',
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{bad',
         });
-        assert.equal(r.status, 400, '非法 JSON 正文应 400');
-        assert.deepEqual(await r.json(), { error: 'Invalid JSON body' });
-        assert.equal(mock.requests().length, before, 'JSON 解析失败不得向上游发请求');
+        assert.equal(r.status, 200, '快路径不解析 body，上游说了算');
+        assert.equal(mock.requests().length, before + 1, '应原样转发到上游');
+        assert.equal(mock.requests()[mock.requests().length - 1].body, '{bad',
+            '上游收到的正文应与入站逐字节相同（含非法 JSON 本身）');
     });
 
-    it('POST application/json 正文超 100MB → 413 Payload too large,上游零转发', async () => {
+    it('对照:非规范格式 JSON 逐字节透传（E1 请求侧字节保真）', async () => {
         const before = mock.requests().length;
-        const r = await sendOversizeJson(svc.baseUrl, '/bd/v1/chat/completions', 101 * 1024 * 1024);
-        assert.equal(r.status, 413, '超过 MAX_BODY_SIZE(100MB) 应 413');
-        assert.deepEqual(JSON.parse(r.body), { error: 'Payload too large' });
-        assert.equal(mock.requests().length, before, '413 分支不得向上游发请求');
-    });
-
-    it('对照:POST application/json 正文合法 → 200 且上游收到逐字节相同的正文', async () => {
-        const before = mock.requests().length;
-        const body = JSON.stringify({ model: 'm-1', messages: [{ role: 'user', content: 'hi' }] });
+        const body = '{"z":1,  "a" : 2,\n"nested":{"k":"v"}}';
+        // 反向断言：夹具确实会被 JSON.stringify(JSON.parse()) 改写（保证用例有判别力）
+        assert.notEqual(JSON.stringify(JSON.parse(body)), body, '夹具必须是非规范形态');
         const r = await fetch(`${svc.baseUrl}/bd/v1/chat/completions`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body,
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
         });
         assert.equal(r.status, 200);
-        const reqs = mock.requests();
-        assert.equal(reqs.length, before + 1, '合法 JSON 应转发一次');
-        assert.equal(reqs[reqs.length - 1].body, body, '上游收到的正文应与入站逐字节相同');
+        assert.equal(mock.requests()[mock.requests().length - 1].body, body,
+            '上游收到的正文应与入站逐字节相同（空白/键序保真）');
     });
 });
 
@@ -288,6 +250,7 @@ describe('出站请求头构造(hop-by-hop 剥离 / Host / 凭据大小写保真
                 { path: '/hd', default_backend: 'mock' },                                                      // 直连,后端无 apiKey
                 { path: '/hk', default_backend: 'keyed' },                                                    // 直连,后端有 apiKey
                 { path: '/hc', protocol: 'anthropic-compat', default_backend: 'keyed', stripPathPrefix: true }, // 协议转换
+                { path: '/mp', default_backend: 'mock', mappings: [{ pattern: '^m-', target_backend: 'mock', target_model: 'up-mapped' }] }, // 档2/3a:有 mappings 需解析
             ],
         });
     });
@@ -395,6 +358,35 @@ describe('出站请求头构造(hop-by-hop 剥离 / Host / 凭据大小写保真
         await request(svc.baseUrl, '/hc/v1/x', { headers: { 'accept-encoding': 'gzip, deflate' } });
         const conv = headerMap(lastUp().rawHeaders);
         assert.equal(conv['accept-encoding'], undefined, '协议转换端点应删除 accept-encoding(正文需重新序列化)');
+    });
+
+    it('档3a mapping 改写：只替换 model 值，其余字节原样保留（splice 语义）', async () => {
+        const body = '{  "messages" : [ ],\n  "model" :  "m-1"  }';
+        const r = await fetch(`${svc.baseUrl}/mp/v1/x`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
+        });
+        assert.equal(r.status, 200);
+        const up = mock.requests()[mock.requests().length - 1];
+        assert.equal(up.body, '{  "messages" : [ ],\n  "model" :  "up-mapped"  }',
+            '只有 model 值被替换，空白/键序/其余字段逐字节保留');
+    });
+
+    it('档2 mapping 未命中：原字节透传（不做 parse→stringify）', async () => {
+        const body = '{"other":"x"}';
+        const r = await fetch(`${svc.baseUrl}/mp/v1/x`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
+        });
+        assert.equal(r.status, 200);
+        assert.equal(mock.requests()[mock.requests().length - 1].body, body,
+            '未命中映射不产生改写字节，原样转发');
+    });
+
+    it('档2/3 非法 JSON → 400 Invalid JSON body（有 mappings 需要解析）', async () => {
+        const r = await fetch(`${svc.baseUrl}/mp/v1/x`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{bad',
+        });
+        assert.equal(r.status, 400);
+        assert.deepEqual(await r.json(), { error: 'Invalid JSON body' });
     });
 });
 
