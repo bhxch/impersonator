@@ -813,7 +813,8 @@ describe('归档 API（/files、/archive、/archive/record、/archive/search、/
         await pr.text();
 
         // 等记录真的入队：ingest 先于 pushMem，内存里看得到 → 写队列里已有它
-        // （快路径端点 modelRequested 暂为 null（Task 5 回填后恢复），定位改按最后一条的 path）
+        // （定位用「最后一条 + path」是有意为之：环形缓冲跨窗口保留旧记录，按
+        //   modelRequested 匹配会被旧记录提前满足；model 回填已落地，非因缺元数据）
         let probeId = 0;
         await waitFor(async () => {
             const s = await (await fetch(`${baseUrl}/_admin/api/capture/stream?since=0`, { headers: { Cookie: adminCookie } })).json();
@@ -1125,8 +1126,8 @@ describe('客户端侧响应字节：转换场景抓客户端字节，直连未�
         const clientText = await pr.text();
 
         // 等记录真的入队：ingest 先于 pushMem，内存里看得到 → 写队列里已有它
-        // （直连端点快路径下 modelRequested 暂为 null（Task 5 回填后恢复），定位改按最后一条的 path；
-        //   取最后一条而非 some：前一次子用例的记录还在环形缓冲里，some 会被旧记录提前满足）
+        // （取最后一条按 path 校验是有意为之：环形缓冲里前一次子用例的旧记录会让
+        //   some/modelRequested 匹配提前满足；model 回填已落地，此口径与元数据无关）
         await waitFor(async () => {
             const s = await (await fetch(`${baseUrl}/_admin/api/capture/stream?since=0`, { headers: { Cookie: adminCookie } })).json();
             const last = s.entries[s.entries.length - 1];

@@ -254,7 +254,7 @@ describe('出站请求头构造(hop-by-hop 剥离 / Host / 凭据大小写保真
                 { path: '/hd', default_backend: 'mock' },                                                      // 直连,后端无 apiKey
                 { path: '/hk', default_backend: 'keyed' },                                                    // 直连,后端有 apiKey
                 { path: '/hc', protocol: 'anthropic-compat', default_backend: 'keyed', stripPathPrefix: true }, // 协议转换
-                { path: '/mp', default_backend: 'mock', mappings: [{ pattern: '^m-', target_backend: 'mock', target_model: 'up-mapped' }] }, // 档2/3a:有 mappings 需解析
+                { path: '/mp', default_backend: 'mock', mappings: [{ pattern: '^m-', target_backend: 'mock', target_model: 'up-mapped' }, { pattern: '^123$', target_backend: 'mock', target_model: 'up-mapped' }] }, // 档2/3a/回退:有 mappings 需解析
             ],
         });
     });
@@ -404,6 +404,28 @@ describe('出站请求头构造(hop-by-hop 剥离 / Host / 凭据大小写保真
         });
         assert.equal(r.status, 400);
         assert.deepEqual(await r.json(), { error: 'Invalid JSON body' });
+    });
+
+    it('档3 回退（spec §2）：顶层 model 重复键 → 全量 parse 改写重序列化,路由与改写不分裂', async () => {
+        const body = '{"model":"m-1","x":1,"model":"m-2"}';
+        const r = await fetch(`${svc.baseUrl}/mp/v1/x`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
+        });
+        assert.equal(r.status, 200);
+        const up = mock.requests()[mock.requests().length - 1];
+        const sent = JSON.parse(up.body);
+        assert.equal(sent.model, 'up-mapped', '重复键不可 splice,回退全量 parse 改写:上游收到 target_model');
+        assert.deepEqual(sent, { model: 'up-mapped', x: 1 }, '重序列化保留其余字段(x=1)');
+    });
+
+    it('档3 回退（spec §2）：顶层 model 值非字符串(真值) → parse 改写,路由按值的字符串形态匹配', async () => {
+        const r = await fetch(`${svc.baseUrl}/mp/v1/x`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"model":123}',
+        });
+        assert.equal(r.status, 200);
+        const up = mock.requests()[mock.requests().length - 1];
+        assert.deepEqual(JSON.parse(up.body), { model: 'up-mapped' },
+            '真值非字符串 model 与旧口径一致:regex 按值的字符串形态命中并改写为 target_model');
     });
 });
 

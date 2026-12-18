@@ -117,11 +117,11 @@ needsBody        = isJsonPost && (hasMappings || wantsModelFromBody || defaultCo
 
 ### 3. Content-Encoding 解码 / 重编码
 
-- 解析 `Content-Encoding` 头（Node 已合并为字符串；按逗号切分、trim、小写；忽略空段与 `identity`）。支持 `gzip`/`x-gzip`、`deflate`、`br`、`zstd`；其余未知编码：档 2/3 需要解析时按「无法解码」走 400 `Invalid JSON body`（档 1 不解析，原样透传）。
+- 解析 `Content-Encoding` 头（Node 已合并为字符串；按逗号切分、trim、小写；忽略空段与 `identity`）。支持 `gzip`/`x-gzip`、`deflate`、`br`、`zstd`；其余未知编码 token 视为该层解码失败（档 1 不解析，原样透传；档 2/3 的放行口径见下方谎报判定的口径钉死）。
 - **解码**：按声明列表**逆序**逐层解（`Content-Encoding: gzip, br` = 先 gzip 后 br → 解码顺序 br 再 gzip）。每层用 `zlib.*Sync` 便捷方法，`maxOutputLength: MAX_BODY_SIZE`；超限（`ERR_BUFFER_TOO_LARGE`）→ 413 `Payload too large`。
 - **谎报检测（设计裁定：只允许整条链全为谎报；部分不符一律 400）**：
   - 按逆序逐层解码，记已成功解码层数 `layersDecoded`。
-  - `gzip`/`x-gzip` 解码前检魔数 `1f 8b`，`zstd` 检 `28 b5 2f fd`；`br` 无可信魔数直接尝试；未知编码 token 视为该层解码失败。
+  - `gzip`/`x-gzip` 解码前检魔数 `1f 8b`，`zstd` 检 `28 b5 2f fd`；`br` 无可信魔数直接尝试；未知编码 token 视为该层解码失败。**（口径钉死，随实现）** 未知编码 token 使 `layersDecoded` 恒为 0：原始字节通过严格 JSON 校验时同样按整链谎报处理（剥头明文出站）；否则 400 `Invalid JSON body`（如 `Content-Encoding: compress` + 合法明文 JSON → 放行，+ 非法明文 → 400）。
   - 任一层失败时：
     - 若 `layersDecoded === 0` 且**原始字节**能通过档 2/3 的严格 JSON 校验（见 §2）→ 判定整条 `Content-Encoding` 是谎报（`encodingLied=true`），按明文处理并出站删除整个 `Content-Encoding` 头（修复 F5；`Content-Encoding: gzip, br` 而 body 是明文同样走此路）；
     - 否则（已成功解过至少一层后失败，或原始字节不是合法 JSON）→ 400 `Invalid JSON body`（例如 `gzip, br` 实际只有 br 压缩：不剥头、不原样转发出矛盾头，直接拒绝）。

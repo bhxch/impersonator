@@ -1485,9 +1485,20 @@ const server = http.createServer(async (req, res) => {
             if (!detectedModel && bodyJson.model) detectedModel = bodyJson.model;
             if (!requestedModel && bodyJson.model) requestedModel = bodyJson.model;
         } else if (strict.model) {
-            // 档2/3a：只取顶层 model 字符串值（非字符串值/多键取最后字符串；仅在空时补）
+            // 档2/3a：只取顶层 model 字符串值（多键取最后字符串；仅在空时补）
             if (!detectedModel) detectedModel = strict.model.value;
             if (!requestedModel) requestedModel = strict.model.value;
+        } else if (strict.modelCount > 0) {
+            // 顶层有 model 键但值非字符串：扫描不记非字符串区间，回退全量 parse 取值
+            // （旧口径：resolveMapping 的 regex.test 对值做字符串化匹配，如 123 命中 ^123$）；
+            // 解析产物供映射替换与 [C-2] 回退改写复用（strict.valid 已保证可解析）
+            try { bodyJson = JSON.parse(bodyText); } catch {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: "Invalid JSON body" }));
+                return;
+            }
+            if (!detectedModel && bodyJson.model) detectedModel = bodyJson.model;
+            if (!requestedModel && bodyJson.model) requestedModel = bodyJson.model;
         }
 
         mapping = admin.resolveMapping(endpoint, detectedModel);
@@ -1495,7 +1506,8 @@ const server = http.createServer(async (req, res) => {
             targetBackendId = mapping.target_backend;
             if (mapping.target_model) {
                 if (cfg.log.modelMapping) console.log(`${logPrefix} 模型映射: ${detectedModel} -> ${mapping.target_model}, 入口: ${endpoint.path}, 后端: ${targetBackendId}${!(endpoint.inboundBearer || endpoint.inboundApiKey) ? `, Token: ${maskToken(authHeader || apiKeyHeader)}` : ''}`);
-                // body.model 替换只发生在档3b（转换路径）；档3a 走 splice 保字节，档2 不改写
+                // body.model 替换仅当已有解析产物（档3b / 非字符串回退）；档3a 走 splice 保字节，
+                // 重复键（值全为字符串）在 [C-2] 回退改写，档2 不改写
                 if (bodyJson && bodyJson.model) bodyJson.model = mapping.target_model;
             }
         }
@@ -1564,16 +1576,28 @@ const server = http.createServer(async (req, res) => {
         upstreamPlain = JSON.stringify(bodyJson);
         outboundBody = encodeOutbound(upstreamPlain, clientEncodings, encodingLied);
         if (cfg.log.protocolConvert) console.log(`${logPrefix} 协议转换: Anthropic→OpenAI, 入口: ${endpoint.path}, 后端: ${targetBackendId}${!(endpoint.inboundBearer || endpoint.inboundApiKey) ? `, Token: ${maskToken(authHeader || apiKeyHeader)}` : ''}`);
-    } else if (mapping && mapping.target_model && strict && strict.valid
-        && strict.modelCount === 1 && strict.model && strict.model.value !== '') {
-        // 档3a mapping 改写：只在解码明文上替换 model 值（splice 语义），其余字节逐字节保留；
-        // 未谎报且带声明编码时按原链重编码出站。条件不满足（model 缺失/非字符串/多键/空串）
-        // → outboundBody 保持 null，走档2 原字节转发
-        const vStart = modelValueStart(bodyText, strict.model.start, strict.model.end);
-        if (vStart !== -1) {
-            upstreamPlain = bodyText.slice(0, vStart) + JSON.stringify(mapping.target_model) + bodyText.slice(strict.model.end);
-            modelFinalOverride = mapping.target_model;
-            outboundBody = encodeOutbound(upstreamPlain, clientEncodings, encodingLied);
+    } else if (mapping && mapping.target_model && strict && strict.valid) {
+        const spliceable = strict.modelCount === 1 && strict.model && strict.model.value !== '';
+        if (spliceable) {
+            // 档3a mapping 改写：只在解码明文上替换 model 值（splice 语义），其余字节逐字节保留；
+            // 未谎报且带声明编码时按原链重编码出站
+            const vStart = modelValueStart(bodyText, strict.model.start, strict.model.end);
+            if (vStart !== -1) {
+                upstreamPlain = bodyText.slice(0, vStart) + JSON.stringify(mapping.target_model) + bodyText.slice(strict.model.end);
+                modelFinalOverride = mapping.target_model;
+                outboundBody = encodeOutbound(upstreamPlain, clientEncodings, encodingLied);
+            }
+        } else if (bodyJson || strict.modelCount > 1) {
+            // 回退（spec §2）：顶层 model 重复同名键（值为字符串，无法安全 splice）→ 全量
+            // parse 后改写再重序列化（接受重序列化，保持旧 parse→assign→stringify 语义；
+            // 值非字符串的回退已在 [C] 解析并经 mapping 块替换）。值非真值（null/0/''…）按
+            // 「无需改写」走档2 原字节转发（与旧 if (bodyJson.model) 一致）
+            if (!bodyJson) bodyJson = JSON.parse(bodyText); // strict.valid 已保证可解析
+            if (bodyJson.model) {
+                bodyJson.model = mapping.target_model;
+                upstreamPlain = JSON.stringify(bodyJson);
+                outboundBody = encodeOutbound(upstreamPlain, clientEncodings, encodingLied);
+            }
         }
     }
 

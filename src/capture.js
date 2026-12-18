@@ -104,6 +104,10 @@ const makeName = (day, seq) => `capture-${day}-${String(seq).padStart(3, '0')}.z
  *      utf8 并记 decodeError。注意 decodeChain 的 lied 恒等于 layersDecoded===0 且
  *      有声明——单层坏压缩必然 lied=true，「谎报且本就是明文」与「坏压缩」在抓包侧
  *      不作 JSON 裁决（tee 收集可能被截断，文本不可靠），统一按解码失败降级。
+ *   ③ cap>0 且有声明编码时，tee 只收集前 cap 个「压缩」线上字节——截断的压缩流
+ *      必然解不开，按 ② 降级记 DecodeError（记录保留原始字节前缀，不丢记录）；
+ *      cap=-1（默认）时解压上限仅 MAX_BODY_SIZE，同步解压大压缩体可阻塞事件循环
+ *      数百毫秒级（旁路观测的已知代价，量级在此注明）。
  * 返回 { text, truncated, decodeError }；decodeError 仅失败降级时非 undefined。
  * collectedTruncated：tee 出口传 tee.state.truncated（tee 收满后继续计数不存内容，
  * 缓冲长度已不代表总量，截断判据以线上总字节为准）；缓冲出口不传，按长度现算。
