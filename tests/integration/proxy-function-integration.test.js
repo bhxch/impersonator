@@ -932,7 +932,7 @@ describe('代理转发主链路 · 大响应体往返(不被中间层截断)', (
         assert.ok(rec, '应存在大流 SSE 的抓包记录');
         assert.equal(rec.stream, true, '大流响应按流式记录');
         assert.equal(rec.responseBodyTruncated, true, `线上字节远超 CAPTURE_MAX_BODY=${CAP_MAX} 应标记截断`);
-        assert.equal(rec.responseBody.length, CAP_MAX, '抓包响应体恰截断于 CAPTURE_MAX_BODY 字节(无编码即解码后口径)');
+        assert.equal(Buffer.byteLength(rec.responseBody), CAP_MAX, '抓包响应体恰截断于 CAPTURE_MAX_BODY 字节(无编码即解码后口径)');
     });
 });
 

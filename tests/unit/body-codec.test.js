@@ -7,6 +7,7 @@ describe('parseEncoding', () => {
     it('切分/小写/去空段/去 identity/保序', () => {
         assert.deepEqual(codec.parseEncoding('gzip, br'), ['gzip', 'br']);
         assert.deepEqual(codec.parseEncoding('GZIP ,identity, zstd'), ['gzip', 'zstd']);
+        assert.deepEqual(codec.parseEncoding('X-GZIP'), ['x-gzip']);
         assert.deepEqual(codec.parseEncoding('br'), ['br']);
         assert.deepEqual(codec.parseEncoding('identity'), []);
         assert.deepEqual(codec.parseEncoding(''), []);
@@ -25,6 +26,12 @@ describe('decodeChain', () => {
     it('zstd/deflate roundtrip', () => {
         assert.deepEqual(codec.decodeChain(zlib.zstdCompressSync(plain), ['zstd'], 1 << 20), { ok: true, data: plain });
         assert.deepEqual(codec.decodeChain(zlib.deflateSync(plain), ['deflate'], 1 << 20), { ok: true, data: plain });
+    });
+    it('x-gzip 与 gzip 同码书：解 gzip 字节、压出可被 gunzipSync 解回的字节', () => {
+        const g = zlib.gzipSync(plain);
+        assert.deepEqual(codec.decodeChain(g, ['x-gzip'], 1 << 20), { ok: true, data: plain }, 'x-gzip 应按 gzip 码书解码');
+        const out = codec.encodeChain(plain, ['x-gzip']);
+        assert.deepEqual(zlib.gunzipSync(out), plain, 'encodeChain(x-gzip) 产物应可被 zlib.gunzipSync 解回');
     });
     it('谎报：魔数不符 / br 解不出 / 未解任何层 → lied=true', () => {
         const r1 = codec.decodeChain(plain, ['gzip'], 1 << 20);

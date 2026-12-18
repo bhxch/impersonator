@@ -919,7 +919,7 @@ describe('压缩请求体：Content-Encoding 解码/重压/谎报矩阵', () => 
     const HIT_BODY = '{  "messages" : [ ],\n  "model" :  "m-1"  }';           // model 命中映射 ^m-
     const HIT_SPLICED = '{  "messages" : [ ],\n  "model" :  "up-mapped"  }';  // splice 产物（仅 model 值替换）
     const MISS_BODY = '{  "messages" : [ ],\n  "model" :  "plain-other"  }';  // model 未命中映射
-    const splicedBuf = () => Buffer.from(HIT_SPLICED, 'utf8');
+    const SPLICED_BUF = Buffer.from(HIT_SPLICED, 'utf8');
     // 谎报 × 档3b 用例的入站明文（Anthropic 形态，打 /ct 转换端点）；与 ⑧ 压缩转换用例同源
     const CONV_BODY = JSON.stringify({
         model: 'claude-x', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }],
@@ -1022,7 +1022,8 @@ describe('压缩请求体：Content-Encoding 解码/重压/谎报矩阵', () => 
         const r = await send('/mp/v1/x', wire, 'gzip');
         assert.equal(r.status, 200);
         const up = lastRec();
-        assert.ok(DECOMPRESS.gzip(up.bodyBuf).equals(splicedBuf()),
+        assert.equal(up.bodyBuf.subarray(0, 2).toString('hex'), '1f8b', '上游应收到 gzip 压缩体（非明文）');
+        assert.ok(DECOMPRESS.gzip(up.bodyBuf).equals(SPLICED_BUF),
             '解压后应逐字节等于明文 splice 产物：model 改写为 target_model，空白/键序等其余字节保留');
         assert.ok(!up.bodyBuf.equals(wire), '出站应是改写后重编码的新压缩字节，不是入站原字节');
         const upH = headerMap(up.rawHeaders);
@@ -1035,7 +1036,8 @@ describe('压缩请求体：Content-Encoding 解码/重压/谎报矩阵', () => 
         const r = await send('/mp/v1/x', wire, 'zstd');
         assert.equal(r.status, 200);
         const up = lastRec();
-        assert.ok(DECOMPRESS.zstd(up.bodyBuf).equals(splicedBuf()),
+        assert.equal(up.bodyBuf.subarray(0, 4).toString('hex'), '28b52ffd', '上游应收到 zstd 压缩体（非明文）');
+        assert.ok(DECOMPRESS.zstd(up.bodyBuf).equals(SPLICED_BUF),
             '解压后应逐字节等于明文 splice 产物');
         assert.ok(!up.bodyBuf.equals(wire), '出站应是改写后重编码的新压缩字节');
         const upH = headerMap(up.rawHeaders);
@@ -1049,7 +1051,7 @@ describe('压缩请求体：Content-Encoding 解码/重压/谎报矩阵', () => 
         assert.equal(r.status, 200);
         const up = lastRec();
         assert.equal(up.bodyBuf.subarray(0, 1).toString('hex'), '78', '上游应收到 zlib 包装的 deflate 压缩体（CMF=0x78，非明文）');
-        assert.ok(DECOMPRESS.deflate(up.bodyBuf).equals(splicedBuf()),
+        assert.ok(DECOMPRESS.deflate(up.bodyBuf).equals(SPLICED_BUF),
             '解压后应逐字节等于明文 splice 产物：model 改写为 target_model，空白/键序等其余字节保留');
         assert.ok(!up.bodyBuf.equals(wire), '出站应是改写后重编码的新压缩字节');
         const upH = headerMap(up.rawHeaders);
@@ -1063,7 +1065,7 @@ describe('压缩请求体：Content-Encoding 解码/重压/谎报矩阵', () => 
         assert.equal(r.status, 200);
         const up = lastRec();
         assert.notEqual(up.bodyBuf.subarray(0, 1).toString('hex'), '7b', '上游应收到 br 压缩体（首字节非明文 "{"；br 无固定魔数）');
-        assert.ok(DECOMPRESS.br(up.bodyBuf).equals(splicedBuf()),
+        assert.ok(DECOMPRESS.br(up.bodyBuf).equals(SPLICED_BUF),
             '解压后应逐字节等于明文 splice 产物');
         assert.ok(!up.bodyBuf.equals(wire), '出站应是改写后重编码的新压缩字节');
         const upH = headerMap(up.rawHeaders);
@@ -1077,10 +1079,10 @@ describe('压缩请求体：Content-Encoding 解码/重压/谎报矩阵', () => 
         const r = await send('/mp/v1/x', Buffer.from(HIT_BODY, 'utf8'), 'gzip');
         assert.equal(r.status, 200, '谎报但原文是合法 JSON：按明文处理放行，不 400');
         const up = lastRec();
-        assert.ok(up.bodyBuf.equals(splicedBuf()), '应按明文 splice：model 改写、其余字节逐字保留，明文出站');
+        assert.ok(up.bodyBuf.equals(SPLICED_BUF), '应按明文 splice：model 改写、其余字节逐字保留，明文出站');
         const upH = headerMap(up.rawHeaders);
         assert.equal(upH['content-encoding'], undefined, '谎报链出站必须删 content-encoding（明文不得配压缩头）');
-        assert.equal(upH['content-length'], String(splicedBuf().length), 'content-length 应为明文字节数');
+        assert.equal(upH['content-length'], String(SPLICED_BUF.length), 'content-length 应为明文字节数');
     });
 
     it('谎报（头声明 gzip 实为明文）× 档3b 转换：上游收到明文转换产物，content-encoding 头已删、CL=明文字节数', async () => {
