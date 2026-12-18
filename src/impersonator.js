@@ -1486,8 +1486,22 @@ const server = http.createServer(async (req, res) => {
             if (!requestedModel && bodyJson.model) requestedModel = bodyJson.model;
         } else if (strict.model) {
             // 档2/3a：只取顶层 model 字符串值（多键取最后字符串；仅在空时补）
+            const fromScan = !detectedModel; // 头未给 model 时取值来自扫描（下方覆写仅限此情形）
             if (!detectedModel) detectedModel = strict.model.value;
             if (!requestedModel) requestedModel = strict.model.value;
+            if (strict.modelCount > 1 && fromScan) {
+                // 重复键（spec §2 权威口径 = JSON.parse last-key）：扫描只记「最后字符串值」，
+                // 最后一个同名键为非字符串时两者分叉（如 {"model":"m-1","model":123}）——
+                // 先按 parse 值覆写再走下方映射解析，路由/改写/[C-1.5] 高峰闸门同源不分裂。
+                // 头给过 model 时不 parse 不覆写（识别以头为准，与各分支「仅在空时补」同序）
+                try { bodyJson = JSON.parse(bodyText); } catch {
+                    res.writeHead(400, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ error: "Invalid JSON body" }));
+                    return;
+                }
+                if (detectedModel !== bodyJson.model) detectedModel = bodyJson.model;
+                if (requestedModel !== bodyJson.model) requestedModel = bodyJson.model;
+            }
         } else if (strict.modelCount > 0) {
             // 顶层有 model 键但值非字符串：扫描不记非字符串区间，回退全量 parse 取值
             // （旧口径：resolveMapping 的 regex.test 对值做字符串化匹配，如 123 命中 ^123$）；

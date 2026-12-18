@@ -255,6 +255,8 @@ describe('出站请求头构造(hop-by-hop 剥离 / Host / 凭据大小写保真
                 { path: '/hk', default_backend: 'keyed' },                                                    // 直连,后端有 apiKey
                 { path: '/hc', protocol: 'anthropic-compat', default_backend: 'keyed', stripPathPrefix: true }, // 协议转换
                 { path: '/mp', default_backend: 'mock', mappings: [{ pattern: '^m-', target_backend: 'mock', target_model: 'up-mapped' }, { pattern: '^123$', target_backend: 'mock', target_model: 'up-mapped' }] }, // 档2/3a/回退:有 mappings 需解析
+                // 判别端点:两条映射 target_model 不同,「路由用了哪个 model 值」看改写产物即知
+                { path: '/mq', default_backend: 'mock', mappings: [{ pattern: '^123$', target_backend: 'mock', target_model: 'up-numeric' }, { pattern: '^m-', target_backend: 'mock', target_model: 'up-mapped' }] },
             ],
         });
     });
@@ -426,6 +428,18 @@ describe('出站请求头构造(hop-by-hop 剥离 / Host / 凭据大小写保真
         const up = mock.requests()[mock.requests().length - 1];
         assert.deepEqual(JSON.parse(up.body), { model: 'up-mapped' },
             '真值非字符串 model 与旧口径一致:regex 按值的字符串形态命中并改写为 target_model');
+    });
+
+    it('档3 回退（spec §2）：混合类型重复键 → 路由/改写按 parse last-key（最后同名键非字符串时与扫描分叉）', async () => {
+        // 扫描器的「最后字符串值」是首个 model("m-1"),而 JSON.parse last-key 是 123——
+        // spec §2 权威口径为 parse last-key,路由与改写必须同源:123 命中 ^123$ → up-numeric
+        const r = await fetch(`${svc.baseUrl}/mq/v1/x`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"model":"m-1","x":1,"model":123}',
+        });
+        assert.equal(r.status, 200);
+        const up = mock.requests()[mock.requests().length - 1];
+        assert.deepEqual(JSON.parse(up.body), { model: 'up-numeric', x: 1 },
+            '路由按 parse last-key(123)命中 ^123$ → up-numeric,改写与路由同源不分裂');
     });
 });
 
