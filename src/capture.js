@@ -8,6 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 const { maskToken } = require('./admin');
+const codec = require('./body-codec'); // 抓包侧按声明 Content-Encoding 解码（纯函数，零 IO）
 
 // 异步文件操作（清理链路用；落盘主链走流式 API）
 const fsp = fs.promises;
@@ -86,6 +87,48 @@ function fileDateOf(name) {
 
 /** 会话文件命名：capture-${day}-${seq 三位补零}.zst */
 const makeName = (day, seq) => `capture-${day}-${String(seq).padStart(3, '0')}.zst`;
+
+// ---------------------------------------------------------------------------
+// 抓包 body 解码（纯函数）：tee/缓冲出口收集的字节 → 记录侧明文
+// ---------------------------------------------------------------------------
+
+/**
+ * 抓包侧 body 解码：按 Content-Encoding 声明把收集到的字节解成记录用明文
+ * （页面/搜索/组装直接可用，不必再拿解压器）。与代理主链路解码的两处口径差异
+ * （抓包是旁路观测，绝不影响主链路）：
+ *   ① 上限按 spec §5 以**解码后字节**计：CAPTURE_MAX_BODY 正值时先解码、再对解码
+ *      结果按 cap 截断/计数——不是「解码前按原字节切」（那会把 cap 用在压缩字节上，
+ *      记录里的明文照样超限，与「记录存 cap 字节明文」矛盾）；cap 为 -1 时无编码
+ *      不截断、编码体仅套 MAX_BODY_SIZE（防解压炸弹）。
+ *   ② 解码失败（未知编码/损坏/部分谎报/整链谎报）一律降级：存原始采集字节前缀的
+ *      utf8 并记 decodeError。注意 decodeChain 的 lied 恒等于 layersDecoded===0 且
+ *      有声明——单层坏压缩必然 lied=true，「谎报且本就是明文」与「坏压缩」在抓包侧
+ *      不作 JSON 裁决（tee 收集可能被截断，文本不可靠），统一按解码失败降级。
+ * 返回 { text, truncated, decodeError }；decodeError 仅失败降级时非 undefined。
+ * collectedTruncated：tee 出口传 tee.state.truncated（tee 收满后继续计数不存内容，
+ * 缓冲长度已不代表总量，截断判据以线上总字节为准）；缓冲出口不传，按长度现算。
+ */
+function decodeCaptureBody(buf, encodingRaw, cap, collectedTruncated) {
+    const encodings = codec.parseEncoding(encodingRaw);
+    let data = buf;
+    let decodeError;
+    if (encodings.length) {
+        // 解压输出硬上限恒为 MAX_BODY_SIZE：cap 是「解码后字节」的截断口径而非解压
+        // 峰值闸——拿 cap 当 maxOutputLength 会把解压后超 cap 的正常大响应误判成
+        // 解码失败（ERR_BUFFER_TOO_LARGE）；cap 为 -1 时该闸是编码体唯一上限
+        const r = codec.decodeChain(buf, encodings, Math.max(cap, codec.MAX_BODY_SIZE));
+        if (r.ok) {
+            data = r.data; // 解码明文在手：截断按它计
+        } else {
+            decodeError = 'decode failed: ' + r.reason; // 失败降级：data 保持原始采集字节
+        }
+    }
+    // 记录存前 cap 个字节（解码后口径）；截断 = 计数总字节超限，tee 出口以
+    // collectedTruncated 为准（它按线上总字节计数，比缓冲长度更早知道超限）
+    const cut = cap > 0 && data.length > cap;
+    const text = (cut ? data.subarray(0, cap) : data).toString('utf8');
+    return { text, truncated: cut || !!collectedTruncated, decodeError };
+}
 
 // ---------------------------------------------------------------------------
 // 状态机区
@@ -483,6 +526,7 @@ function ingest(state, cfg, record) {
 module.exports = {
     // 纯函数区（resolveCaptureDirPath 供只读侧解析路径，不建目录）
     resolveCaptureDir, resolveCaptureDirPath, maskHeaders, fileDateOf, makeName,
+    decodeCaptureBody,
     // 状态机区（checkExpiry/armTimer 供测试假计时与缩短窗口重挂）
     createState, enable, disable, extend, checkExpiry, armTimer, isEnabled,
     DEFAULT_DURATION_MIN, zstdSupported,

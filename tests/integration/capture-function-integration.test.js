@@ -24,6 +24,7 @@
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
+const http = require('node:http');
 const os = require('os');
 const path = require('path');
 const zlib = require('node:zlib');
@@ -82,6 +83,7 @@ const REQ = {
     sse: { model: 'gpt-4o', stream: true, messages: [{ role: 'user', content: 'hello-sse' }] },
     conv: { model: 'claude-3-5', max_tokens: 16, messages: [{ role: 'user', content: 'hello-conv' }] },
     fail: { model: 'gpt-4o', messages: [{ role: 'user', content: 'hello-fail' }] },
+    gz: { model: 'gpt-4o', messages: [{ role: 'user', content: 'hello-gz' }] },
 };
 
 // 入站凭据：盘上必须是掩码形态，不得留明文（Bearer 前缀按生产口径保留）
@@ -148,12 +150,37 @@ function splitLines(text) {
     return text.split('\n').filter(l => l.length > 0);
 }
 
+// 小型 gzip 上游：mock-backend 规则不支持压缩响应，压缩形态在测试内自建——
+// 回 gzip(PLAIN_RESP) + content-encoding: gzip 头；记录收到的请求供断言（仿 startRawRecorder）
+function startGzipUpstream() {
+    const records = [];
+    const server = http.createServer((req, res) => {
+        const chunks = [];
+        req.on('data', c => chunks.push(c));
+        req.on('end', () => {
+            records.push({ path: req.url, body: Buffer.concat(chunks).toString('utf8') });
+            res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' });
+            res.end(zlib.gzipSync(Buffer.from(JSON.stringify(PLAIN_RESP), 'utf8')));
+        });
+    });
+    return new Promise(resolve => {
+        server.listen(0, '127.0.0.1', () => resolve({
+            baseUrl: `http://127.0.0.1:${server.address().port}`,
+            records: () => records.slice(),
+            close: () => new Promise(done => {
+                if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
+                server.close(done);
+            }),
+        }));
+    });
+}
+
 // 起一套被测环境（mock 上游 + 服务实例 + 登录/提权 cookie）
-async function boot(portBase, { captureDir, env = {}, endpoints = ENDPOINTS } = {}) {
+async function boot(portBase, { captureDir, env = {}, endpoints = ENDPOINTS, extraBackends = {} } = {}) {
     const mock = await h.startMockUpstream(MOCK_RULES);
     const svc = await h.startService({
         mock,
-        backends: { mock: { target: mock.baseUrl, protocol: 'openai' } },
+        backends: { mock: { target: mock.baseUrl, protocol: 'openai' }, ...extraBackends },
         endpoints,
         portBase,
         env: Object.assign({
@@ -187,13 +214,20 @@ describe('抓包观测完整闭环（开窗 → 流量 → 停窗 → 落盘 →
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'imp-capfn-'));
     const captureDir = path.join(tmp, 'impersonator'); // 末段恰为 impersonator → 专属目录
     let env = null;
+    let gzUp = null; // gzip 响应上游（mock 规则不支持压缩 → 自建，/gz 端点指向它）
 
     before(async () => {
-        env = await boot(PORT_BASE, { captureDir });
+        gzUp = await startGzipUpstream();
+        env = await boot(PORT_BASE, {
+            captureDir,
+            endpoints: [...ENDPOINTS, { path: '/gz', default_backend: 'gz' }],
+            extraBackends: { gz: { target: gzUp.baseUrl, protocol: 'openai' } },
+        });
     });
 
     after(async () => {
         if (env) await env.stop();
+        if (gzUp) await gzUp.close();
         fs.rmSync(tmp, { recursive: true, force: true });
     });
 
@@ -250,6 +284,12 @@ describe('抓包观测完整闭环（开窗 → 流量 → 停窗 → 落盘 →
         assert.equal(fail.status, 500, '上游 500 应原样透传给客户端');
         assert.equal(JSON.parse(fail.text).error.message, 'UPSTREAM-FAIL-MARKER', '错误正文应原样透传');
 
+        // gzip 响应上游：客户端拿到的应是解压后的上游 JSON（主链路不因压缩变形）
+        const gz = await proxyPost(env.baseUrl, '/gz/v1/chat/completions', REQ.gz);
+        assert.equal(gz.status, 200, 'gzip 响应请求应 200');
+        assert.equal(JSON.parse(gz.text).choices[0].message.content, 'PLAIN-OK', '客户端应拿到解压后的上游 JSON');
+        assert.equal(gzUp.records().length, 1, 'gzip 上游应恰好收到这条请求');
+
         // 上游侧：四条请求路径各不相同，转换请求的 /messages 已被改写成 /chat/completions
         const up = env.mock.requests();
         assert.equal(up.length, 4, '上游应收到 4 条请求');
@@ -262,31 +302,30 @@ describe('抓包观测完整闭环（开窗 → 流量 → 停窗 → 落盘 →
         assert.match(up[2].body, /"messages"/, '转换请求发往上游的应是 OpenAI 形态');
     });
 
-    it('观测页内存列表：只给元数据投影（不含 headers/body），四条记录可定位', async () => {
-        // 记录组装是异步的：轮询到 4 条记录全部入内存缓冲
+    it('观测页内存列表：只给元数据投影（不含 headers/body），五条记录可定位', async () => {
+        // 记录组装是异步的：轮询到 5 条记录全部入内存缓冲
         const st = await waitValue(async () => {
             const r = await adminReq(env.baseUrl, '/_admin/api/capture/stream?since=0', { cookie: env.adminCookie });
             assert.equal(r.status, 200, 'stream 应 200');
-            assert.equal(r.json.entries.length, 4, '应看到 4 条抓包记录');
+            assert.equal(r.json.entries.length, 5, '应看到 5 条抓包记录');
             return r;
         }, 10000, '抓包记录入内存缓冲');
 
         const e = st.json.entries;
-        assert.deepEqual(e.map(x => x.method), ['POST', 'POST', 'POST', 'POST'], '四条都应是 POST');
+        assert.deepEqual(e.map(x => x.method), ['POST', 'POST', 'POST', 'POST', 'POST'], '五条都应是 POST');
         assert.deepEqual(e.map(x => x.path), [
             '/plain/v1/chat/completions', '/sse/v1/chat/completions',
-            '/conv/v1/messages', '/fail/v1/chat/completions',
+            '/conv/v1/messages', '/fail/v1/chat/completions', '/gz/v1/chat/completions',
         ], '路径应与实际请求一一对应');
-        assert.deepEqual(e.map(x => x.status), [200, 200, 200, 500], '状态码应与上游一致');
+        assert.deepEqual(e.map(x => x.status), [200, 200, 200, 500, 200], '状态码应与上游一致');
         assert.equal(e[1].stream, true, 'SSE 那条应标 stream=true');
         assert.equal(e[0].stream, false, 'JSON 那条不应标 stream');
         assert.equal(e[2].protocolConverted, true, '转换那条应标 protocolConverted=true');
         assert.equal(e[0].protocolConverted, false, '直连那条不应标 protocolConverted');
         assert.equal(e[0].captureFile, captureName(1), '直连那条应带上落盘文件名（归档深链用）');
-        // Task 3 快路径语义翻转：/fail 无 mappings → 网关不读 body，modelRequested 暂为 null；
-        // Task 5 抓包 model 回填落地后恢复强断言「应取请求体里的模型名 gpt-4o」
-        assert.ok(e[3].modelRequested === null || e[3].modelRequested === 'gpt-4o',
-            'modelRequested 回填前可为 null（快路径），回填后应为请求体里的 gpt-4o');
+        // Task 5 快路径抓包 model 回填：/fail 无 mappings 走快路径（网关不读 body），
+        // finalize 时对 tee 收集的请求体扫顶层 model → modelRequested 应取请求体里的 gpt-4o
+        assert.equal(e[3].modelRequested, 'gpt-4o', 'modelRequested 应取请求体里的模型名');
 
         // 列表视图只是元数据投影：绝不能带报文正文/头
         for (const entry of e) {
@@ -303,7 +342,7 @@ describe('抓包观测完整闭环（开窗 → 流量 → 停窗 → 落盘 →
         assert.equal(st.json.activeFile, captureName(1), '窗口开着时应有活动文件');
     });
 
-    it('停窗并落盘：归档文件列表可见，索引出四条记录（含 500 那条）', async () => {
+    it('停窗并落盘：归档文件列表可见，索引出五条记录（含 500 那条）', async () => {
         const stop = await adminReq(env.baseUrl, '/_admin/api/capture', {
             method: 'POST', body: { enabled: false }, cookie: env.both,
         });
@@ -332,15 +371,15 @@ describe('抓包观测完整闭环（开窗 → 流量 → 停窗 → 落盘 →
                 { cookie: env.adminCookie });
             assert.equal(r.status, 200, 'archive 应 200');
             assert.equal(r.json.state, 'ok', '收尾后的文件状态应是 ok');
-            assert.equal(r.json.total, 4, '索引应出 4 条记录');
+            assert.equal(r.json.total, 5, '索引应出 5 条记录');
             return r;
         }, 10000, '归档索引可读');
 
-        assert.equal(arch.json.totalAll, 4, 'totalAll（索引条数）应为 4');
+        assert.equal(arch.json.totalAll, 5, 'totalAll（索引条数）应为 5');
         assert.equal(arch.json.badLines, 0, '不应有坏行');
         assert.equal(arch.json.truncated, false, '不应被截断');
-        assert.deepEqual(arch.json.entries.map(x => x.line), [1, 2, 3, 4], '行号应连续 1..4');
-        assert.deepEqual(arch.json.entries.map(x => x.status), [200, 200, 200, 500], '状态码应与上游一致');
+        assert.deepEqual(arch.json.entries.map(x => x.line), [1, 2, 3, 4, 5], '行号应连续 1..5');
+        assert.deepEqual(arch.json.entries.map(x => x.status), [200, 200, 200, 500, 200], '状态码应与上游一致');
         assert.equal(arch.json.entries[2].protocolConverted, true, '索引条目应带协议转换标记');
         assert.equal(arch.json.entries[1].stream, true, '索引条目应带流式标记');
         // 索引条目是轻量元数据：不带报文正文/头
@@ -358,7 +397,7 @@ describe('抓包观测完整闭环（开窗 → 流量 → 停窗 → 落盘 →
         // 落盘的字节：凭据必须是掩码形态，且各侧正文都在
         const text = await readZstText(path.join(captureDir, captureName(1)));
         const lines = splitLines(text);
-        assert.equal(lines.length, 4, '盘上应有 4 行记录');
+        assert.equal(lines.length, 5, '盘上应有 5 行记录');
         assert.equal(text.includes(RAW_AUTH), false, '盘上不得出现明文凭据');
         const first = JSON.parse(lines[0]);
         assert.equal(headerMap(first.requestHeaders).authorization, MASKED_AUTH, '入站凭据应掩码后落盘');
@@ -367,6 +406,16 @@ describe('抓包观测完整闭环（开窗 → 流量 → 停窗 → 落盘 →
         const convRec = JSON.parse(lines[2]);
         assert.match(convRec.upstreamRequestBody, /"messages"/, '转换记录的转换后请求体应落盘');
         assert.match(convRec.clientResponseBody, /"type":"message"/, '转换记录的客户端侧产物应落盘');
+
+        // gzip 响应那条（按请求体标记定位）：落盘的是解压后明文，不是 gzip 乱码——
+        // 页面/搜索/组装拿到 responseBody 即可直接按文本消费
+        const gzRec = JSON.parse(lines.find(l => l.includes('hello-gz')));
+        assert.doesNotThrow(() => JSON.parse(gzRec.responseBody), 'gzip 响应侧正文应为解压后明文（合法 JSON）');
+        assert.equal(JSON.parse(gzRec.responseBody).choices[0].message.content, 'PLAIN-OK', '解压明文应含上游标记');
+        assert.equal(gzRec.responseBodyTruncated, false, '未超上限不应标截断');
+        assert.equal('responseBodyDecodeError' in gzRec, false, '解码成功不得带 DecodeError 字段');
+        assert.equal(gzRec.responseBodyBytes, Buffer.byteLength(gzRec.responseBody, 'utf8'),
+            '字节数应按解压后明文计');
     });
 
     it('记录详情与四侧正文：/archive/record 给完整记录，/body 按侧取正文并给协议信号头', async () => {
@@ -457,7 +506,7 @@ describe('抓包观测完整闭环（开窗 → 流量 → 停窗 → 落盘 →
         assert.equal(hit.status, 200, 'search 应 200');
         assert.equal(hit.json.total, 1, 'hello-plain 只应命中 1 处');
         assert.equal(hit.json.truncated, false, '未达上限不应报截断');
-        assert.equal(hit.json.scannedLines, 4, '应扫过全部 4 行');
+        assert.equal(hit.json.scannedLines, 5, '应扫过全部 5 行');
         assert.equal(hit.json.hits.length, 1, '命中条目应有 1 条');
         assert.equal(hit.json.hits[0].line, 1, '命中应在第 1 行');
         assert.equal(hit.json.hits[0].side, 'request', '命中侧应是请求侧');

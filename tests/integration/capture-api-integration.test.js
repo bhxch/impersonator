@@ -34,6 +34,7 @@
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
+const http = require('node:http');
 const os = require('os');
 const path = require('path');
 const zlib = require('node:zlib');
@@ -398,9 +399,9 @@ describe('/body 四侧契约：侧别映射、正文缺失语义、upstreamReque
         fileName = flBody.flushed.name;
 
         const recs = await readCaptureFile(path.join(dir, fileName));
-        // 直连端点在快路径语义翻转后网关不读 body，modelRequested 暂为 null（Task 5 回填后恢复），
-        // 定位改按稳定口径 path；转换端点仍解析 body，按 modelRequested 定位不受影响
-        plainRec = recs.find(r => r.path === '/plain/v1/chat/completions');
+        // Task 5 快路径抓包 model 回填落地：直连端点走快路径（网关不读 body），
+        // finalize 时对 tee 收集的请求体扫顶层 model → 按 modelRequested 定位恢复
+        plainRec = recs.find(r => r.modelRequested === 'gpt-4');
         convRec = recs.find(r => r.modelRequested === 'claude-3-5-sonnet');
         assert.ok(plainRec, '落盘文件里应有直连记录');
         assert.ok(convRec, '落盘文件里应有转换记录');
@@ -615,8 +616,8 @@ describe('崩溃残留的同名抓包文件：新记录顺延到下一个序号�
         await h.waitFor(async () => {
             const s = await (await fetch(`${svc.baseUrl}/_admin/api/capture/stream?since=0`,
                 { headers: { Cookie: admin } })).json();
-            // 快路径端点 modelRequested 暂为 null（Task 5 回填后恢复），定位改按稳定口径 path
-            entry = s.entries.find(e => e.path === '/plain/v1/chat/completions');
+            // Task 5 快路径抓包 model 回填落地：按请求体里的 modelRequested 定位恢复
+            entry = s.entries.find(e => e.modelRequested === 'gpt-4');
             assert.ok(entry, '内存缓冲里尚无该记录');
         }, 5000, '抓包记录入内存');
 
@@ -991,5 +992,245 @@ describe('CAPTURE_MAX_BODY=-1：不截断（直连请求/响应两侧超旧默�
         assert.equal(rec.requestBody, bigReq, '请求侧应完整入记录（与入站原文一致）');
         assert.equal(rec.responseBody, resText, '响应侧应完整入记录');
         assert.equal(rec.responseBodyBytes, Buffer.byteLength(resText, 'utf8'), '字节数应与完整响应一致');
+    });
+});
+
+// ===========================================================================
+// 抓包解码：上限与降级
+//
+// 压缩报文按 Content-Encoding 解码后入记录（spec §5 口径）：
+//   - CAPTURE_MAX_BODY 正值按**解码后字节**计上限：先解码，再对解码结果按 cap 截断/计数
+//     （不是「解码前按原字节切」——那会把 cap 用在压缩字节上，记录里的明文照样超限）；
+//   - 解码失败降级：存原始采集字节 utf8 并记 responseBodyDecodeError/requestBodyDecodeError；
+//   - 默认 -1：无编码 body 不截断（编码体仅套 MAX_BODY_SIZE 防解压炸弹）。
+// mock-backend 规则不支持压缩响应 → 压缩形态在测试内自建小上游（仿 startRawRecorder，
+// 按精确路径路由三种形态）。客户端一律走 requestRaw（node:http 不自动解压，拿到的
+// 才是上游真字节；bun fetch 会自动解压 gzip，掩盖主链路语义）。
+// ===========================================================================
+describe('抓包解码：上限与降级', () => {
+    const MAX = 1024;
+    const BIG_PLAIN = JSON.stringify({ huge: 'z'.repeat(4096) }); // 解压后 ≈4.1KB（gzip 线上字节远小于上限）
+    const BAD_BYTES = 'plain-bytes-not-gzip-at-all';              // gzip 头 + 非压缩字节：解码必失败
+    const { tmp, dir } = newCaptureDir('imp-capapi-dec-a-');      // svcA：CAPTURE_MAX_BODY=1024
+    const { tmp: tmpB, dir: dirB } = newCaptureDir('imp-capapi-dec-b-'); // svcB：默认 -1
+    let gzUp = null;   // 自建压缩上游（svcA 用）
+    let mockB = null;  // -1 对照的 mock 上游（__big 夹具）
+    let svcA = null;
+    let svcB = null;
+    let admin = '';
+    let sudo = '';
+    let adminB = '';
+    let sudoB = '';
+    let fileNameA = '';
+    let bigRec = null;
+    let badRec = null;
+    let cvzRec = null;
+    let badRes = null;   // /capz/bad 的客户端直收响应
+    let cvzRes = null;   // /cvz 压缩请求的客户端直收响应
+    let cvzUpBuf = null; // 上游收到的转换请求线上字节（重编码 gzip）
+    let cutRec = null;   // 截断请求体记录（model 字符串被上限切断）
+    let unlimRec = null; // svcB 的 -1 对照记录
+    let unlimRes = null;
+
+    const q = (pathname, params) => {
+        const u = new URL(`${svcA.baseUrl}/_admin/api/capture/${pathname}`);
+        for (const [k, v] of Object.entries(params || {})) u.searchParams.set(k, v);
+        return fetch(u, { headers: { Cookie: `${admin}; ${sudo}` } });
+    };
+    const openWindow = async (svc, cookie) => {
+        const on = await fetch(`${svc.baseUrl}/_admin/api/capture`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: cookie },
+            body: JSON.stringify({ durationMin: 5 }),
+        });
+        assert.equal(on.status, 200, '开窗应 200');
+    };
+    const flush = async (svc, cookie) => {
+        const fl = await fetch(`${svc.baseUrl}/_admin/api/capture/flush`, {
+            method: 'POST', headers: { Cookie: cookie },
+        });
+        assert.equal(fl.status, 200, 'flush 应 200');
+        const { flushed } = await fl.json();
+        assert.ok(flushed && flushed.name, 'flush 应回落盘文件名');
+        return flushed.name;
+    };
+
+    before(async () => {
+        const upRecs = []; // gzip 上游收到的请求（path + 线上字节，断言「记录明文 ≠ 线上压缩字节」用）
+        // 自建压缩上游：mock-backend 规则不支持压缩响应。/big=gzip 大 JSON、
+        // /bad=gzip 头+非压缩字节、/cvz/v1/chat/completions=转换端点的 OpenAI 形态响应
+        gzUp = await new Promise((resolve) => {
+            const server = http.createServer((req, res) => {
+                const chunks = [];
+                req.on('data', c => chunks.push(c));
+                req.on('end', () => {
+                    const p = req.url.split('?')[0];
+                    const bodyBuf = Buffer.concat(chunks);
+                    const reply = (headers, payload) => {
+                        res.writeHead(200, headers);
+                        res.end(payload);
+                    };
+                    // 代理转发的是全路径（端点前缀未剥）：按尾段路由
+                    if (p.endsWith('/big')) {
+                        reply({ 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' },
+                            zlib.gzipSync(Buffer.from(BIG_PLAIN, 'utf8')));
+                    } else if (p.endsWith('/bad')) {
+                        reply({ 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' }, BAD_BYTES);
+                    } else {
+                        upRecs.push({ path: p, bodyBuf });
+                        reply({ 'Content-Type': 'application/json' }, JSON.stringify({
+                            id: 'chatcmpl-cvz', object: 'chat.completion', created: 1, model: 'echo',
+                            choices: [{ index: 0, message: { role: 'assistant', content: 'cvz-ok' }, finish_reason: 'stop' }],
+                        }));
+                    }
+                });
+            });
+            server.listen(0, '127.0.0.1', () => resolve({
+                baseUrl: `http://127.0.0.1:${server.address().port}`,
+                close: () => new Promise((done) => {
+                    if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
+                    server.close(done);
+                }),
+            }));
+        });
+
+        svcA = await h.startService({
+            portBase: PORT_BASE,
+            backends: { capz: { target: gzUp.baseUrl, protocol: 'openai' } },
+            endpoints: [
+                { path: '/capz', default_backend: 'capz', protocol: 'openai' },
+                { path: '/cvz', default_backend: 'capz', protocol: 'anthropic' }, // anthropic-compat → 档3 转换
+            ],
+            env: {
+                CAPTURE_DIR: dir,
+                CAPTURE_MAX_BODY: String(MAX),
+                ADMIN_PASSWORD: PASSWORD,
+                SUDO_PASSWORD: SUDO_PASS,
+            },
+        });
+        admin = await h.login(svcA.baseUrl, PASSWORD);
+        sudo = await h.sudo(svcA.baseUrl, SUDO_PASS);
+        await openWindow(svcA, `${admin}; ${sudo}`);
+
+        // ① gzip 大响应（解压后 > 上限）→ 解码后按 cap 截断
+        const big = await h.requestRaw(svcA.baseUrl, { method: 'POST', path: '/capz/big', body: '{}' });
+        assert.equal(big.status, 200, 'gzip 大响应请求应被转发');
+
+        // ② 坏 gzip 响应（gzip 头 + 非压缩字节）→ 解码失败降级
+        badRes = await h.requestRaw(svcA.baseUrl, { method: 'POST', path: '/capz/bad', body: '{}' });
+        assert.equal(badRes.status, 200, '坏 gzip 响应的代理转发本身应正常');
+
+        // ③ 档3 压缩请求（转换端点）：upstreamRequestBody 应记编码前明文
+        const gzReq = zlib.gzipSync(Buffer.from(JSON.stringify({
+            model: 'claude-x', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }],
+        })));
+        cvzRes = await h.requestRaw(svcA.baseUrl, {
+            method: 'POST', path: '/cvz/v1/messages',
+            headers: { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' },
+            body: gzReq,
+        });
+        assert.equal(cvzRes.status, 200, '压缩请求走转换应 200');
+
+        // ④ 截断请求体：model 字符串被上限从中间切断 → 抓包不回填残值（维持原值口径）
+        const cutBody = JSON.stringify({ model: 'm'.repeat(1500), messages: [] });
+        assert.ok(Buffer.byteLength(cutBody, 'utf8') > MAX, '夹具：请求体应超上限');
+        assert.ok(cutBody.indexOf('"model":"') + 10 + 1500 > MAX, '夹具：model 字符串应跨越上限切点');
+        const cutRes = await h.requestRaw(svcA.baseUrl, { method: 'POST', path: '/capz/bigbody', body: cutBody });
+        assert.equal(cutRes.status, 200, '截断请求体的转发应正常');
+
+        fileNameA = await flush(svcA, `${admin}; ${sudo}`);
+        const recs = await readCaptureFile(path.join(dir, fileNameA));
+        bigRec = recs.find(r => r.path === '/capz/big');
+        badRec = recs.find(r => r.path === '/capz/bad');
+        cvzRec = recs.find(r => r.path === '/cvz/v1/messages');
+        cutRec = recs.find(r => r.path === '/capz/bigbody');
+        assert.ok(bigRec && badRec && cvzRec && cutRec, '四条流量都应落盘');
+        const upHit = upRecs.find(r => r.path === '/cvz/v1/chat/completions');
+        assert.ok(upHit, 'gzip 上游应收到转换后的请求');
+        cvzUpBuf = upHit.bodyBuf;
+
+        // —— svcB：默认 -1 口径对照（显式写 -1：不依赖宿主环境未设该变量）——
+        mockB = await h.startMockUpstream([]);
+        svcB = await h.startService({
+            mock: mockB,
+            portBase: PORT_BASE + 20,
+            backends: { mock: { target: mockB.baseUrl, protocol: 'openai' } },
+            endpoints: [{ path: '/capz', default_backend: 'mock', protocol: 'openai' }],
+            env: {
+                CAPTURE_DIR: dirB,
+                CAPTURE_MAX_BODY: '-1',
+                ADMIN_PASSWORD: PASSWORD,
+                SUDO_PASSWORD: SUDO_PASS,
+            },
+        });
+        adminB = await h.login(svcB.baseUrl, PASSWORD);
+        sudoB = await h.sudo(svcB.baseUrl, SUDO_PASS);
+        await openWindow(svcB, `${adminB}; ${sudoB}`);
+
+        unlimRes = await h.requestRaw(svcB.baseUrl, { method: 'POST', path: '/capz/v1/__big?kb=64', body: '{}' });
+        assert.equal(unlimRes.status, 200, '未压缩大响应请求应被转发');
+        assert.ok(Buffer.byteLength(unlimRes.body, 'utf8') > MAX, '夹具：响应应超过 1024 字节');
+
+        const fileNameB = await flush(svcB, `${adminB}; ${sudoB}`);
+        const recsB = await readCaptureFile(path.join(dirB, fileNameB));
+        unlimRec = recsB.find(r => r.path === '/capz/v1/__big');
+        assert.ok(unlimRec, '落盘文件里应有 -1 对照记录');
+    });
+
+    after(async () => {
+        if (svcA) await svcA.stop();
+        if (svcB) await svcB.stop();
+        if (mockB) await mockB.close();
+        if (gzUp) await gzUp.close();
+        fs.rmSync(tmp, { recursive: true, force: true });
+        fs.rmSync(tmpB, { recursive: true, force: true });
+    });
+
+    it('上限按解码后字节计：gzip 大响应解出 >1KB 明文 → 恰留上限字节并标截断', async () => {
+        assert.equal(bigRec.responseBodyTruncated, true, '解码后明文超上限应标截断');
+        assert.equal(Buffer.byteLength(bigRec.responseBody, 'utf8'), MAX, '解码明文应恰留上限字节');
+        assert.equal(bigRec.responseBody, BIG_PLAIN.slice(0, MAX), '落盘应是解压后明文的前 cap 字节');
+        assert.equal('responseBodyDecodeError' in bigRec, false, '解码成功不得带 DecodeError 字段');
+
+        // /body 路由：截断信号头与正文一致
+        const r = await q('body', { id: String(bigRec.id), file: fileNameA, side: 'response' });
+        assert.equal(r.status, 200, '/body 应 200');
+        assert.equal(r.headers.get('x-capture-truncated'), '1', '/body 应报 X-Capture-Truncated: 1');
+        assert.equal(r.headers.get('x-capture-bytes'), String(MAX), '字节数信号头应按解码明文计');
+        assert.equal(await r.text(), BIG_PLAIN.slice(0, MAX), '/body 正文应是解压明文前缀');
+    });
+
+    it('坏 gzip 降级：存原始采集字节 utf8 并记 responseBodyDecodeError，主链路不受影响', async () => {
+        assert.equal(badRes.body, BAD_BYTES, '客户端应逐字节收到上游原文（主链路不因解码失败变形）');
+        assert.equal(badRec.responseBody, BAD_BYTES, '降级应存原始采集字节的 utf8');
+        assert.ok(typeof badRec.responseBodyDecodeError === 'string'
+            && /^decode failed: /.test(badRec.responseBodyDecodeError),
+            `应带 DecodeError 字段（实得 ${JSON.stringify(badRec.responseBodyDecodeError)}）`);
+        assert.equal(badRec.responseBodyTruncated, false, '原始字节未超上限不应标截断');
+    });
+
+    it('档3 压缩请求：upstreamRequestBody 记编码前明文，上游线上字节仍是重编码 gzip', async () => {
+        assert.equal(JSON.parse(cvzRes.body).type, 'message', '压缩请求应照常走转换，客户端收到 Anthropic 形态');
+        assert.equal(cvzUpBuf.subarray(0, 2).toString('hex'), '1f8b', '上游收到的应是重编码 gzip 字节');
+        assert.doesNotThrow(() => JSON.parse(cvzRec.upstreamRequestBody), 'upstreamRequestBody 应是编码前明文');
+        const sent = JSON.parse(cvzRec.upstreamRequestBody);
+        assert.equal(sent.model, 'claude-x', '明文应是转换产物的模型名');
+        assert.deepEqual(sent.messages, [{ role: 'user', content: 'hi' }], '明文应是 OpenAI 形态的转换产物');
+        assert.equal(cvzRec.upstreamRequestBodyBytes, Buffer.byteLength(cvzRec.upstreamRequestBody, 'utf8'),
+            '字节数应按明文计');
+    });
+
+    it('截断请求体：model 字符串被上限切断 → 不回填残值（维持原值）', async () => {
+        assert.equal(cutRec.requestBodyTruncated, true, '超上限请求体应标截断');
+        assert.equal(cutRec.modelRequested, null, '截断体不得回填被切残的 model 值');
+        assert.equal(cutRec.requestBodyBytes, MAX, '截断体应恰存上限字节');
+        // 上游转发不受抓包截断影响：上游收到的仍是完整请求体（截断只在抓包侧）
+        assert.ok(cutRec.requestBody.startsWith('{"model":"mmm'), '记录应存请求体前缀明文');
+    });
+
+    it('默认 -1 对照：未压缩大响应完整入记录，截断标记不误报', async () => {
+        assert.equal(unlimRec.responseBodyTruncated, false, '-1 时未压缩大响应不得报截断');
+        assert.equal(unlimRec.responseBody, unlimRes.body, '响应侧应完整入记录');
+        assert.equal(unlimRec.responseBodyBytes, Buffer.byteLength(unlimRes.body, 'utf8'), '字节数应为完整响应');
     });
 });

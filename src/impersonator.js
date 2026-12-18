@@ -1244,6 +1244,34 @@ function encodeOutbound(plainText, encodings, lied) {
         : Buffer.from(plainText, 'utf8');
 }
 
+// 快路径抓包的顶层 model 扫描（finalize 时回填 modelRequested/modelFinal）：快路径不读
+// body，请求体未经严格校验（谎报降级体甚至不是合法 JSON），scanStrict 不适用——用 scan
+// 事件流宽松扫：深度 1 的 model 键后的首个事件若为 string 即取值并 it.return() 早停。
+// 仅对未截断的收集体调用（截断体的 model 字符串可能被切出残值，调用方维持原值不回填）；
+// 找不到/值非字符串返回 null（调用方维持原值）
+function scanTopModel(text) {
+    const it = jsonScan.scan(typeof text === 'string' ? text : '');
+    let depth = 0;
+    let pendingModel = false; // 顶层 model 键已见、等它的值（事件流保证键后第一个事件即该键的值）
+    try {
+        let step = it.next();
+        while (!step.done) {
+            const ev = step.value;
+            if (pendingModel && ev.type !== 'key') {
+                if (ev.type === 'string') return ev.value; // 首个顶层字符串 model 即停
+                pendingModel = false; // 值非字符串（容器/其他标量）：该键放弃
+            }
+            if (ev.type === 'beginObject' || ev.type === 'beginArray') depth += 1;
+            else if (ev.type === 'endObject' || ev.type === 'endArray') depth -= 1;
+            else if (ev.type === 'key' && depth === 1 && ev.value === 'model') pendingModel = true;
+            step = it.next();
+        }
+    } finally {
+        it.return(); // 早停/扫完都显式关闭生成器
+    }
+    return null;
+}
+
 // capped tee（旁路分流收集器）：src 继续走原有转发管道，tee 仅旁观收集前 maxBody 字节。
 // 收满后**继续计数、只不再收集内容**（drain 不反压——SSE 长流可远超上限，tee 停读会
 // 卡死转发）；计数与收集必须分开：截断判据是"总字节数 > 上限"，若收满即摘监听，
@@ -1318,6 +1346,8 @@ const server = http.createServer(async (req, res) => {
         resBuffering: false, // 缓冲出口收集进行中（客户端中途断连时兜底组装据此标 truncated）
         requestBody: '', requestBodyTruncated: false,
         responseBody: '', responseBodyTruncated: false,
+        // 声明编码解码失败时的降级说明（仅失败降级时非 undefined，随记录落盘）
+        requestBodyDecodeError: undefined, responseBodyDecodeError: undefined,
         // 客户端侧响应体（仅转换/改写场景有）：直连未改写时客户端字节 == 上游字节，不重复抓
         clientResponseBody: '', clientResponseBodyTruncated: false,
     } : null;
@@ -1626,8 +1656,22 @@ const server = http.createServer(async (req, res) => {
             try {
                 if (capCtx.reqTee) {
                     const buf = await capCtx.reqTee.done;
-                    capCtx.requestBody = buf.toString('utf8');
-                    capCtx.requestBodyTruncated = capCtx.reqTee.state.truncated;
+                    // 快路径请求体按声明编码解码成明文入记录，并回填 model 元数据——
+                    // 快路径网关不读 body（Task 3 语义翻转），modelRequested/modelFinal
+                    // 此前只能退路径尾段兜底，这里以请求体里的顶层 model 为准
+                    const r = capture.decodeCaptureBody(buf, req.headers['content-encoding'], cfg.capture.maxBody, capCtx.reqTee.state.truncated);
+                    capCtx.requestBody = r.text;
+                    capCtx.requestBodyTruncated = r.truncated;
+                    capCtx.requestBodyDecodeError = r.decodeError;
+                    // 回填 model 元数据：仅完整收集的请求体（截断体的 model 字符串可能被
+                    // 切出残值，按 brief 口径维持原值——路径尾段兜底或 null）
+                    if (!requestedModel && !r.truncated && r.text) {
+                        const m = scanTopModel(r.text);
+                        if (m) {
+                            requestedModel = m;
+                            detectedModel = m; // 上游原样收到该 body：modelFinal 同口径
+                        }
+                    }
                 }
                 if (capCtx.resP) await capCtx.resP; // 响应侧 tee 回填完成（缓冲出口为同步回填，无 resP）
                 // 客户端侧 tee 结算晚于上游侧（转换流在代理流之后才结束）→ 必须等它回填，
@@ -1679,6 +1723,10 @@ const server = http.createServer(async (req, res) => {
                 if (capCtx.clientResponseBody) { // 仅转换/改写场景有（直连未改写则整组字段不存在）
                     record.clientResponseBody = capCtx.clientResponseBody;
                 }
+                // 解码失败降级时才出现的字段（body 字段组之后、captureFile 之前——
+                // captureFile 由 ingest 落盘前回填，恒为末键）
+                if (capCtx.requestBodyDecodeError) record.requestBodyDecodeError = capCtx.requestBodyDecodeError;
+                if (capCtx.responseBodyDecodeError) record.responseBodyDecodeError = capCtx.responseBodyDecodeError;
                 if (extra.error) record.error = extra.error; // proxyReq error → status:0 + error
                 capture.ingest(capState, cfg, record);
                 capture.pushMem(capState, record);
@@ -1750,20 +1798,25 @@ const server = http.createServer(async (req, res) => {
             capCtx.stream = stream;
             const tee = attachTee(proxyRes, cfg.capture.maxBody);
             // 回填经 resP 暴露给 finalizeCapture：兜底路径若先触发组装，
-            // 也必须等响应侧收集结算拿到已回填的值，绝不带空值落盘
+            // 也必须等响应侧收集结算拿到已回填的值，绝不带空值落盘。
+            // 按 Content-Encoding 解码成明文入记录；截断口径以解码后字节计
+            // （tee.state.truncated 只反映线上字节，作为 collectedTruncated 传入兜底）
             capCtx.resP = tee.done.then((buf) => {
-                capCtx.responseBody = buf.toString('utf8');
-                capCtx.responseBodyTruncated = tee.state.truncated;
+                const r = capture.decodeCaptureBody(buf, proxyRes.headers['content-encoding'], cfg.capture.maxBody, tee.state.truncated);
+                capCtx.responseBody = r.text;
+                capCtx.responseBodyTruncated = r.truncated;
+                capCtx.responseBodyDecodeError = r.decodeError;
                 finalizeCapture(); // tee 结算即组装（幂等）；兜底 res close 为候补触发
             });
         } : null;
         const captureBufferedBody = capCtx ? (buf) => {
             capCtx.resBuffering = false; // 'end' 兜底落地:收集已完成
             capCtx.stream = false;
-            capCtx.responseBodyTruncated = cfg.capture.maxBody > 0 && buf.length > cfg.capture.maxBody;
-            capCtx.responseBody = (capCtx.responseBodyTruncated
-                ? buf.subarray(0, cfg.capture.maxBody)
-                : buf).toString('utf8');
+            // 原始上游响应体按声明编码解码后入记录（缓冲出口全量在手，截断按解码后字节现算）
+            const r = capture.decodeCaptureBody(buf, proxyRes.headers['content-encoding'], cfg.capture.maxBody);
+            capCtx.responseBody = r.text;
+            capCtx.responseBodyTruncated = r.truncated;
+            capCtx.responseBodyDecodeError = r.decodeError;
             finalizeCapture();
         } : null;
         // 客户端侧响应体采集（仅转换/改写场景）：直连未改写时客户端字节 == 上游字节，
