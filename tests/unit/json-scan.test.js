@@ -5,7 +5,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { scan, scanAll, toLogicalLines, formatScalar } = require('../../src/viewer/json-scan');
+const { scan, scanAll, toLogicalLines, formatScalar, scanStrict } = require('../../src/viewer/json-scan');
 
 test('scan 产出完整事件序列', () => {
     const { events } = scanAll('{"a":[1,true,null],"b":"x\\ny"}');
@@ -457,4 +457,33 @@ test('性能护栏：只扫前 100 行远快于扫完全文', () => {
     assert.ok(full.lines.length > 100, `全扫行数应远多于 100，实际 ${full.lines.length}`);
     assert.ok(fullMs > partMs * 10,
         `全扫 ${fullMs.toFixed(1)}ms 应远大于只扫前 100 行的 ${partMs.toFixed(1)}ms`);
+});
+
+describe('scanStrict:JSON.parse 同判据的严格校验 + 顶层 model 区间', () => {
+    it('合法形态接受:对象/数组/顶层标量/空白包裹', () => {
+        for (const t of ['{"a":1}', ' [] ', '"x"', '42', '-0.5e3', 'true', 'null', '{"model":"gpt-4"}']) {
+            assert.strictEqual(scanStrict(t).valid, true, JSON.stringify(t));
+        }
+    });
+    it('非法形态拒绝:与 JSON.parse 同判据', () => {
+        for (const t of ['', '   ', '{', '{"a":1', '{"a":1}x', '{,}', '[1}', '{"a":1,}', '01', '1.2.3', '+1', '.5', 'tru', '{"a":01}', '{"a":"\\q"}', '{"a":"\\uZZZZ"}', '"a\tb"', '{"a":1}{"b":2}']) {
+            assert.strictEqual(scanStrict(t).valid, false, JSON.stringify(t));
+            assert.throws(() => JSON.parse(t), JSON.stringify(t) + ' 应确为 JSON.parse 拒绝的输入');
+        }
+    });
+    it('model 区间:顶层字符串 model 给出含引号区间,多次出现取最后一个并计数', () => {
+        const one = scanStrict('{"model":"gpt-4","messages":[]}');
+        assert.deepEqual(one, { valid: true, model: { value: 'gpt-4', start: 1, end: 16 }, modelCount: 1 });
+        const two = scanStrict('{"model":"a","x":{"model":"b"},"model":"c"}');
+        assert.equal(two.modelCount, 2, '嵌套对象的 model 不计顶层');
+        assert.equal(two.model.value, 'c');
+        const nonStr = scanStrict('{"model":42}');
+        assert.equal(nonStr.model, null, '非字符串值不给 model');
+        assert.equal(scanStrict('{"nomodel":1}').model, null);
+        assert.equal(scanStrict('[]').modelCount, 0);
+    });
+    it('转义/大文本一致性:合法转义模型值解码正确', () => {
+        const r = scanStrict('{"model":"a\\"b"}');
+        assert.equal(r.model.value, 'a"b');
+    });
 });

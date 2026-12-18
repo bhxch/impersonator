@@ -410,6 +410,116 @@
         return { events, truncated: !!(status && status.truncated) };
     }
 
+    // ---- 严格校验入口（消费者 C：代理请求侧）----
+    //
+    // 宽松扫描器不能当 body 合法性判据：空串/纯空白、前导零数字（01）、1.2.3、
+    // 非法转义（\q、\uZZZZ）、字符串内未转义控制字符都可能 truncated=false。
+    // scanStrict 在 scan 事件流之上补一层严格校验，判据与 JSON.parse 的接受集一致；
+    // 顺带收集顶层 model 成员的区间（代理请求侧要按偏移改写 model 字段）。
+
+    // JSON 数字文法：整数部分禁止前导零，小数/指数可选（01 / 1.2.3 / +1 / .5 都拒）
+    const STRICT_NUMBER_RE = /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/;
+
+    // 合法转义的尾字符：" \ / b f n r t u
+    function isStrictEscapeChar(c) {
+        return c === CH_QUOTE || c === CH_BACKSLASH || c === CH_SLASH
+            || c === CH_B || c === CH_F || c === CH_N || c === CH_R || c === CH_T
+            || c === CH_LOWER_U;
+    }
+
+    /**
+     * 字符串 token 的原文区间复查（[start, end)，end-1 为闭引号；不解码，只查原文）：
+     *   - 非法转义：\ 后不是合法尾字符，或 \u 后不是恰 4 位十六进制
+     *   - 未转义控制字符：码位 <0x20 的裸字符（JSON 只接受转义形式）
+     * 返回 true 表示合法。区间按原文逐字符走，转义序列整体跳过（\uXXXX 不拆开判）。
+     */
+    function isStrictString(text, start, end) {
+        for (let i = start + 1; i < end - 1; i++) {
+            const c = text.charCodeAt(i);
+            if (c === CH_BACKSLASH) {
+                const e = i + 1 < end ? text.charCodeAt(i + 1) : -1;
+                if (!isStrictEscapeChar(e)) return false;
+                if (e === CH_LOWER_U) {
+                    // \u 须恰跟 4 位十六进制（区间不足 4 位即非法，slice 越界返回短串）
+                    if (!/^[0-9a-fA-F]{4}$/.test(text.slice(i + 2, i + 6))) return false;
+                    i += 5; // 跳过 uXXXX（循环自增补上最后一个 X）
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if (c < CH_SPACE) return false;
+        }
+        return true;
+    }
+
+    /**
+     * 严格校验：与 JSON.parse 同判据判定文本是否为合法 JSON（不抛）。
+     * 逐个消费 scan(text) 事件（不建事件数组），校验：
+     *   - truncated 必须为 false（结构坏/未闭合/尾随内容在扫描层已是截断）
+     *   - 顶层必须恰好产出一个完整值（空/纯空白 → false）
+     *   - 每个 number token 须符合 JSON 数字文法
+     *   - 每个 string/key token 的原文区间转义与控制字符合法
+     * 同时收集顶层（深度 1）的 model 成员：
+     *   modelCount —— 顶层 model 键出现次数（值是什么类型都计数，嵌套不计）
+     *   model      —— 最后一个字符串值型成员的 { value, start, end }；
+     *                 区间从键的开引号到值的闭引号（整个成员原文）；值非字符串不记。
+     * 返回 { valid, model, modelCount }。
+     */
+    function scanStrict(text) {
+        const src = typeof text === 'string' ? text : '';
+        const it = scan(src);
+        let depth = 0;
+        let sawTopValue = false;  // 顶层是否产出过一个完整值（容器或标量）
+        let strictOk = true;
+        let model = null;
+        let modelCount = 0;
+        let pendingModelKey = false; // 顶层 model 键已见、等它的值
+        let pendingKeyStart = -1;
+
+        let step = it.next();
+        while (!step.done) {
+            const ev = step.value;
+            // 顶层 model 键后第一个事件就是该键的值（容器或标量，事件流保证先后）
+            if (pendingModelKey && ev.type !== 'key') {
+                pendingModelKey = false;
+                modelCount++;
+                if (ev.type === 'string') {
+                    model = { value: ev.value, start: pendingKeyStart, end: ev.end };
+                }
+            }
+            switch (ev.type) {
+                case 'beginObject':
+                case 'beginArray':
+                    if (depth === 0) sawTopValue = true;
+                    depth++;
+                    break;
+                case 'endObject':
+                case 'endArray':
+                    depth--;
+                    break;
+                case 'string':
+                case 'number':
+                case 'bool':
+                case 'null':
+                case 'key':
+                    if (depth === 0) sawTopValue = true;
+                    if (ev.type === 'number' && !STRICT_NUMBER_RE.test(ev.value)) strictOk = false;
+                    if ((ev.type === 'string' || ev.type === 'key')
+                        && !isStrictString(src, ev.start, ev.end)) strictOk = false;
+                    if (ev.type === 'key' && depth === 1 && ev.value === 'model') {
+                        pendingModelKey = true;
+                        pendingKeyStart = ev.start;
+                    }
+                    break;
+            }
+            step = it.next();
+        }
+        const status = step.value; // 生成器正常结束时的返回值
+        const truncated = !!(status && status.truncated);
+        return { valid: !truncated && sawTopValue && strictOk, model, modelCount };
+    }
+
     // ---- 逻辑行消费者：事件流 → 缩进后的逻辑行 + token 片段 ----
     //
     // 这是扫描器的"消费者 A"：把 SAX 事件流排版成与 JSON.stringify(_, null, 2)
@@ -660,5 +770,5 @@
         return { lines, truncated, partial };
     }
 
-    return { apiVersion: API_VERSION, scan, scanAll, toLogicalLines, formatScalar };
+    return { apiVersion: API_VERSION, scan, scanAll, toLogicalLines, formatScalar, scanStrict };
 });
