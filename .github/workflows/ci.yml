@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.5'
+          bun-version: '1.5.0'
       - name: bun build 全量语法校验
         # --external 挡两样:@playwright/test 是 e2e 工具链(本 job 不装 node_modules);
         # *.e2e-credentials.json 是 e2e 运行时生成、不在仓库里(静态 require 会解析失败)。
@@ -46,7 +46,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.5'
+          bun-version: '1.5.0'
       - name: 单元+集成测试
         run: |
           set -o pipefail
@@ -78,7 +78,7 @@ jobs:
           cache-dependency-path: tests/e2e/package-lock.json
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.5'
+          bun-version: '1.5.0'
       - name: 部署文件完整性自检
         run: |
           test -f public/admin.html || { echo '缺 public/admin.html:管理台不可用'; exit 1; }

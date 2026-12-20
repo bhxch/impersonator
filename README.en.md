@@ -132,7 +132,7 @@ For concrete endpoint and mapping configuration, see `impersonator.env.example`.
 
 ## Deployment
 
-- Runtime: Bun (`deploy/impersonator.service` uses `ExecStart=/usr/local/bin/bun ...`) — production and tests both run on bun ≥ 1.4.5: `bun test` for unit + integration, `bunx playwright test` for e2e
+- Runtime: Bun (`deploy/impersonator.service` uses `ExecStart=/usr/local/bin/bun ...`) — production and tests both run on bun ≥ 1.5.0: `bun test` for unit + integration, `bunx playwright test` for e2e
 - Node compatibility: the code is compatible with Node ≥ 22.15 (archive retrieval uses `zlib.createZstdDecompress()`, an API that only exists from Node 22.15), but **the tests do not run under Node** — measured: on Node 22/23/24 `node --test <directory>` tries to require the directory as a module, while Node 26 onwards supports the directory argument, so the test suite goes through bun
 - Management: systemd (`systemctl restart/stop/status/reload impersonator`; `reload` hot-reloads config without dropping in-flight requests)
 - Logs: `journalctl -u impersonator` (the reload audit log — endpoint add/remove, auth changes — lands here too)
@@ -213,7 +213,7 @@ Note: with `User=` set in the unit, the service user needs read access to **ever
 
 ```bash
 npm start                # run the service locally (bun src/impersonator.js)
-npm test                 # unit + integration tests (bun test, needs bun ≥ 1.4.5)
+npm test                 # unit + integration tests (bun test, needs bun ≥ 1.5.0)
 npm run test:unit        # unit tests only
 npm run test:integration # integration tests only (spawns the real service, needs bun)
 npm run test:e2e         # Playwright end-to-end (cd tests/e2e && bunx playwright test)

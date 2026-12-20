@@ -148,7 +148,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 
 ## 部署信息
 
-- 运行时：Bun（`deploy/impersonator.service` 的 `ExecStart=/usr/local/bin/bun ...`）——生产与测试统一用 bun ≥ 1.4.5：`bun test` 跑单元与集成，`bunx playwright test` 跑 e2e
+- 运行时：Bun（`deploy/impersonator.service` 的 `ExecStart=/usr/local/bin/bun ...`）——生产与测试统一用 bun ≥ 1.5.0：`bun test` 跑单元与集成，`bunx playwright test` 跑 e2e
 - Node 兼容性：代码层面兼容 Node ≥ 22.15（归档检索用到 `zlib.createZstdDecompress()`，该 API 自 Node 22.15 才有），但**测试不在 Node 上跑**——实测：Node 22/23/24 上 `node --test <目录>` 会把目录当模块 require，Node 26 起支持目录参数，所以测试一律走 bun
 - 管理：systemd (`systemctl restart/stop/status/reload impersonator`;`reload` 热重载配置,不中断在途请求)
 - 日志:`journalctl -u impersonator`(重载审计日志——端点增删、鉴权变更——也在这里审查)
@@ -229,7 +229,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 
 ```bash
 npm start                # 本地起服务（bun src/impersonator.js）
-npm test                 # 单元 + 集成测试（bun test，需 bun ≥ 1.4.5）
+npm test                 # 单元 + 集成测试（bun test，需 bun ≥ 1.5.0）
 npm run test:unit        # 仅单元测试
 npm run test:integration # 仅集成测试（spawn 真实服务，需本机装 bun）
 npm run test:e2e         # Playwright 端到端（cd tests/e2e && bunx playwright test）
