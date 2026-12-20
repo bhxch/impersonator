@@ -147,6 +147,7 @@ test('删除映射走确认模态:取消保留/确认删除', async ({ page }) =
     await row.locator('button', { hasText: '删除' }).click();
     await expect(page.locator('#confirm-modal')).toBeVisible();
     await expect(page.locator('#confirm-ok')).toHaveClass(/btn-danger/);
+    await expect(page.locator('#confirm-ok')).toHaveText('确认'); // 主按钮文案可见（曾为空标签只剩红框）
     await page.locator('#confirm-cancel').click();
     await expect(row).toBeVisible();                              // 取消 → 未删
     await row.locator('button', { hasText: '删除' }).click();

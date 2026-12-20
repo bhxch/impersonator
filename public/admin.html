@@ -1881,6 +1881,7 @@ try {
             confirmCancel.addEventListener('click', onCancel);
             setText(confirmTitle, opts.title);
             setText(confirmBody, opts.body);
+            setText(confirmOk, '确认'); // 主按钮文案：HTML 标签为空，文案由 confirmDialog 统一填充
             confirmOk.classList.remove('btn-danger', 'btn-plain'); // 修饰类细化替换，保留 HTML 常驻类
             confirmOk.classList.add(opts.tone === 'danger' ? 'btn-danger' : 'btn-plain');
             openModal(confirmModal, {
