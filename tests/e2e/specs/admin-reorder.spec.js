@@ -1,7 +1,7 @@
 // 端点折叠 / 拖拽排序(端点+映射行)/ 重载配置按钮 Playwright e2e。
 // 与其他 spec 的状态契约:折叠是浏览器侧 localStorage(独立 context 互不影响);
-// 拖拽只动 working 副本,用例末「放弃更改」复位,不落盘;重载用例改 ENDPOINTS_FILE
-// 后必须恢复原内容并再次重载(后续 spec 断言绑定/选项计数依赖初始形态)。
+// 拖拽用例末「放弃更改」复位,不落盘;持久化用例保存后须恢复原文件并重载;
+// 重载用例改 ENDPOINTS_FILE 后必须恢复原内容并再次重载(后续 spec 断言绑定/选项计数依赖初始形态)。
 // 拖拽用 mouse API 走 pointer events(鼠标按下即拖,无长按窗口);触屏长按路径由
 // 手柄 touch-action:none + 250ms 计时实现,浏览器级行为不在 e2e 覆盖范围。
 const { test, expect } = require('@playwright/test');
@@ -177,6 +177,50 @@ test('映射行拖拽(mouse):同端点行序交换,放弃更改恢复', async ({
 
     await discardChanges(page);
     expect(await patOf()).toEqual(['^claude-']); // 复位:新增行随 working 复位消失
+});
+
+test('映射行拖拽(mouse):保存并重载后新顺序持久化', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const original = fs.readFileSync(creds.endpointsFile, 'utf8');
+    const card = cardByPath(page, '/mock/v1');
+    const rows = card.locator('.mappings-table tbody tr');
+    const patOf = () => rows.evaluateAll(els => els.map(e => e.querySelector('.cell-wrap').textContent));
+    try {
+        // 先加第二行映射并落盘,让拖拽前处于干净态(脏徽标断言才有判别力)
+        await card.locator('button', { hasText: '+ 添加映射' }).click();
+        await page.locator('#edit-form input[aria-label="映射 pattern"]').fill('^zz-');
+        await page.locator('#edit-form select').first().selectOption('mock');
+        await page.locator('#edit-form button[type=submit]').click(); // 应用
+        await expect(page.locator('#edit-overlay')).not.toBeVisible();
+        await page.locator('#ep-save').click();
+        await expect(page.locator('#save-ok')).toContainText('已保存', { timeout: 15_000 });
+        await expect(page.locator('#dirty-badge')).toBeHidden();
+        expect(await patOf()).toEqual(['^claude-', '^zz-']);
+
+        const handle = rows.nth(1).locator('.drag-handle');
+        await rows.nth(0).scrollIntoViewIfNeeded();
+        const hb = await handle.boundingBox();
+        await page.mouse.move(hb.x + hb.width / 2, hb.y + hb.height / 2);
+        await page.mouse.down();
+        const firstRow = await rows.nth(0).boundingBox();
+        await page.mouse.move(firstRow.x + firstRow.width / 2, firstRow.y + 2, { steps: 8 });
+        await page.mouse.up();
+
+        expect(await patOf()).toEqual(['^zz-', '^claude-']); // 行序已换
+        await expect(page.locator('#dirty-badge')).toBeVisible(); // 拖拽确实改写 working 副本
+
+        await page.locator('#ep-save').click();
+        await expect(page.locator('#save-ok')).toContainText('已保存', { timeout: 15_000 });
+        await expect(page.locator('#dirty-badge')).toBeHidden();
+        await page.reload(); // 重载后须仍为保存的新序(曾因拖拽只动 DOM 未改 working 而丢失)
+        await expect(cardByPath(page, '/mock/v1')).toBeVisible();
+        expect(await patOf()).toEqual(['^zz-', '^claude-']);
+    } finally {
+        // 恢复原文件并重载(后续 spec 依赖初始映射序)
+        fs.writeFileSync(creds.endpointsFile, original);
+        await page.locator('#ep-reload').click();
+        await expect(page.locator('#save-ok')).toContainText('配置已重载', { timeout: 15_000 });
+    }
 });
 
 test('重载配置(dirty):确认模态先行——取消保留工作副本,确认丢弃后重载', async ({ page }) => {

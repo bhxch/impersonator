@@ -1279,7 +1279,7 @@ try {
         var tbody = document.createElement('tbody');
         rows.forEach(function (m, mi) {
             var tr = document.createElement('tr');
-            tr.setAttribute('data-map-key', i + ':' + mi); // 拖拽提交按 DOM 序映射回映射下标
+            tr.setAttribute('data-map-idx', mi); // 拖拽提交按 DOM 序映射回映射下标（须为纯数字：enableDragReorder 用 Number 取）
             if (rowMatches(m, ft)) tr.classList.add('row-match');
             var tdDrag = el('td', 'cell-drag');
             var rowHandle = el('span', 'drag-handle' + (ft ? ' drag-disabled' : ''), '⠿');
@@ -1287,7 +1287,7 @@ try {
             rowHandle.setAttribute('aria-label', '拖拽排序映射 ' + m.pattern);
             tdDrag.appendChild(rowHandle);
             tr.appendChild(tdDrag);
-            if (!ft) enableDragReorder(rowHandle, tr, tbody, 'map-key', function (order) { reorderMappingsByDom(i, order); });
+            if (!ft) enableDragReorder(rowHandle, tr, tbody, 'map-idx', function (order) { reorderMappingsByDom(i, order); });
             var tdSel = el('td', 'cell-check');
             var cb = document.createElement('input');
             cb.type = 'checkbox';
