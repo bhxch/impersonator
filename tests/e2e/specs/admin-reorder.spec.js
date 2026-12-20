@@ -148,6 +148,42 @@ test('端点拖拽(mouse):交换卡片顺序 + 脏徽标,放弃更改恢复', as
     expect(await relOrder()).toBe(true); // 复位
 });
 
+test('端点拖拽(mouse):保存并重载后新顺序持久化', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const original = fs.readFileSync(creds.endpointsFile, 'utf8');
+    const v1 = cardByPath(page, '/mock/v1');
+    const peak = cardByPath(page, '/mock/peak');
+    const relOrder = () => cards(page).evaluateAll(els => {
+        const paths = els.map(e => e.querySelector('.endpoint-path').textContent);
+        return paths.indexOf('/mock/v1') < paths.indexOf('/mock/peak');
+    });
+    try {
+        expect(await relOrder()).toBe(true); // 初始 v1 在 peak 前
+        const handle = peak.locator('.drag-handle');
+        await fitListInViewport(page);
+        const { hb, tb, vy } = await dropPointAboveTarget(page, handle, v1);
+        await page.mouse.move(hb.x + hb.width / 2, hb.y + hb.height / 2);
+        await page.mouse.down();
+        await page.mouse.move(tb.x + tb.width / 2, vy, { steps: 8 });
+        await page.mouse.up();
+
+        expect(await relOrder()).toBe(false); // DOM 序已换(peak 现于 v1 前)
+        await expect(page.locator('#dirty-badge')).toBeVisible();
+
+        await page.locator('#ep-save').click();
+        await expect(page.locator('#save-ok')).toContainText('已保存', { timeout: 15_000 });
+        await expect(page.locator('#dirty-badge')).toBeHidden();
+        await page.reload(); // 重载后须仍为新序
+        await expect(cardByPath(page, '/mock/v1')).toBeVisible();
+        expect(await relOrder()).toBe(false);
+    } finally {
+        // 恢复原文件并重载(后续 spec 依赖初始端点序)
+        fs.writeFileSync(creds.endpointsFile, original);
+        await page.locator('#ep-reload').click();
+        await expect(page.locator('#save-ok')).toContainText('配置已重载', { timeout: 15_000 });
+    }
+});
+
 test('映射行拖拽(mouse):同端点行序交换,放弃更改恢复', async ({ page }) => {
     await loginAndSudo(page, creds);
     const card = cardByPath(page, '/mock/v1');
