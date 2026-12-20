@@ -1105,8 +1105,9 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                     //   unreadable + error → 文件真坏了 → 500「损坏」
                     //   unreadable（0 字节）→ 同样没落盘 → 404「未收尾」
                     //   可读但索引里没这个 id → 404「未落盘」
-                    // 注意顺序不可换：Node 的 zstd 对未收尾帧抛 Z_BUF_ERROR（scan.hasError 为真），
-                    // 先看错误会把"抓包进行中"误判成"归档文件损坏"（Node 部署尤其明显）。
+                    // 注意顺序不可换：Node 与 bun ≥1.5 的 zstd 对未收尾帧抛 Z_BUF_ERROR
+                    // （scan.hasError 为真；bun ≤1.4.x 静默不报），先看错误会把"抓包进行中"
+                    // 误判成"归档文件损坏"。
                     if (scan.state === 'active' || (scan.state === 'unreadable' && !scan.hasError)) {
                         return adminJson(res, 404, {
                             error: 'record not in memory and file not finalized',

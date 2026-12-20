@@ -327,9 +327,10 @@ async function listCaptureFiles(dir, opts = {}) {
  *
  * stats = { produced, error }：回填解压产出字节数与流错误（自身缺陷不吞，交调用方抛）。
  *
- * 截断检测（运行时无关）：解码器对截断帧的表现因运行时而异（Node 报错，bun 不报错
- * 甚至静默不产出），故不能只靠解码器报错判损坏——本函数另行按「写侧每条记录都以
- * '\n' 结尾」这一不变量检出截断，检出的截断同样经 stats.error 带出去（见函数末尾）。
+ * 截断检测（运行时无关）：解码器对截断帧的表现因运行时而异（bun ≤1.4.x 不报错
+ * 甚至静默不产出；Node 与 bun ≥1.5 报 Z_BUF_ERROR），故不能只靠解码器报错判损坏——
+ * 本函数另行按「写侧每条记录都以 '\n' 结尾」这一不变量检出截断，检出的截断同样经
+ * stats.error 带出去（见函数末尾）。
  */
 async function forEachLine(filePath, stats, onLine, onSlice) {
     const rs = fs.createReadStream(filePath);
@@ -406,8 +407,8 @@ async function forEachLine(filePath, stats, onLine, onSlice) {
             }
         }
         // EOF 仍有残余（末条记录没有换行结尾）→ 文件被截断。
-        // 不能只靠解码器报错判损坏：bun 的 zstd 解码器对截断帧**从不报错**（Node 会），
-        // 且有两种表现（实测）：
+        // 不能只靠解码器报错判损坏：bun ≤1.4.x 的 zstd 解码器对截断帧**从不报错**
+        // （Node 与 bun ≥1.5 会报 Z_BUF_ERROR），且有两种表现（实测）：
         //   - 单块小帧：什么都不吐 → 产出 0 → 靠 stateOf 的 produced===0 兜底判成
         //     unreadable，但没有任何原因，且 searchArchive 不抛错、静默返回空结果；
         //   - 多块/大帧：只吐解得完的那些块 → 产出 > 0 → 才会被判成 ok，坏内容静默通过。
@@ -425,7 +426,7 @@ async function forEachLine(filePath, stats, onLine, onSlice) {
             streamError = new Error('抓包文件末尾不完整：末条记录未收尾（可能被截断，或抓包仍在写入）');
         }
         // 另一种形态：源文件非空，但解压产出为空且解码器没报错。
-        // bun 的 zstd 解码器对截断帧**从不报错**（Node 会报错）：单块小帧时它**什么都不吐**
+        // bun ≤1.4.x 的 zstd 解码器对截断帧**从不报错**：单块小帧时它**什么都不吐**
         // （产出 0、无报错，实测）——本条判据抓的就是这一种；多块/大帧归判据一（EOF 有残余）管。
         // 产出为空 → 帧没解完 → 判坏（stateOf 本就会因 produced===0 判 unreadable，
         // 但没有原因就说不清坏在哪）。
@@ -442,6 +443,11 @@ async function forEachLine(filePath, stats, onLine, onSlice) {
     } catch (e) {
         if (!streamError) throw e;   // 非流错误（自身缺陷）→ 不吞
     } finally {
+        // bun ≥1.5（与 Node 同口径）的 zstd 解码器对空输入也报 Z_BUF_ERROR（bun ≤1.4.x 不报）。
+        // 0 字节源文件是「抓包尚未收尾」的正常形态（压缩器从不 flush），不是损坏：清掉该
+        // 错误，交由 stateOf 的 produced===0 判 unreadable（hasError 保持 false，上层据此
+        // 区分「未收尾」与「可能已损坏」）。非空源的 Z_BUF_ERROR 是帧不完整的真实错误，保留。
+        if (streamError && streamError.code === 'Z_BUF_ERROR' && rs.bytesRead === 0) streamError = null;
         stats.error = streamError;   // 流错误交调用方判定（解压/读盘失败）
         // 提前退出（回调叫停）时关掉流：文件句柄不得泄漏
         rs.destroy();

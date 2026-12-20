@@ -419,7 +419,7 @@ test('截断的 zstd 帧标记为 unreadable 并给出错误原因', async () =>
 
 // 截断判据（运行时无关）：写侧每条记录都以 '\n' 结尾（src/capture.js），故读侧
 // EOF 处仍有残余（末条记录没换行结尾）即判文件被截断——不依赖解码器是否报错
-// （bun 的 zstd 解码器对截断帧不报错，Node 会报错）。
+// （bun ≤1.4.x 的 zstd 解码器对截断帧不报错，Node 与 bun ≥1.5 会报错）。
 // 本用例用「完整帧但内容末尾没有换行」固定住这条判据：帧解得完（解码器不报错），
 // 末条记录却没结尾换行 → 判截断。真实抓包文件由写侧保证每条记录都以 '\n' 结尾，
 // 这种内容只可能来自"末条记录被切在中间"。
@@ -437,13 +437,15 @@ test('末条记录没有换行结尾（EOF 有残余）判截断：unreadable �
 // 判据二的守卫是「源文件非空」（rs.bytesRead > 0）——源文件明明是空的，说它帧被截断
 // 是误导。此断言把守卫钉住：改坏守卫只有本用例能第一时间发现（集成层虽有未收尾用例，
 // 但它只查 state，查不出"归因错了"）。
-test('0 字节文件（未收尾）判 unreadable 但不归因为截断/损坏', async () => {
+// 另钉住运行时差异：bun ≥1.5 / Node 的 zstd 对空输入也报 Z_BUF_ERROR，该错误必须被
+// 清掉（hasError=false、无 error）——否则上层据 hasError 会把"未收尾"报成"可能已损坏"。
+test('0 字节文件（未收尾）判 unreadable 且不视为损坏（hasError=false）', async () => {
     const dir = mkDir();
     fs.writeFileSync(path.join(dir, 'capture-20261206-001.zst'), '');
     const r = await archive.openArchive(dir, 'capture-20261206-001.zst', {});
     assert.strictEqual(r.state, 'unreadable');
-    assert.ok(!r.error || !/截断|损坏/.test(r.error),
-        '空文件不得归因为截断/损坏（须与"帧没解完"区分开）');
+    assert.strictEqual(r.hasError, false, '空文件不是损坏：hasError 必须为 false（上层据此区分未收尾/损坏）');
+    assert.strictEqual(r.error, undefined, '空文件不得带截断/损坏原因');
 });
 
 // 「是否出错」是布尔事实，不能靠错误消息文本的真值判定：消息为空串时（如某些流错误
