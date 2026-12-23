@@ -47,7 +47,10 @@
             usage: { input: 'input_tokens', output: 'output_tokens' },
             stop: 'stop_reason', endEvent: 'message_stop',
             request: { system: 'system', messages: 'messages', tools: 'tools',
-                params: ['temperature', 'max_tokens', 'top_p', 'stream'] },
+                // 真实抓包（/share/iflow/capture）里的 Anthropic 请求恒带 output_config / thinking /
+                // metadata（Claude Code 等客户端）—— 同为顶层参数，进摘要卡，不得静默丢弃
+                params: ['temperature', 'max_tokens', 'top_p', 'stream',
+                    'output_config', 'thinking', 'metadata'] },
             response: { id: 'id', model: 'model', content: 'content', stop: 'stop_reason',
                 usage: ['input_tokens', 'output_tokens'] },
         },
@@ -243,16 +246,27 @@
         for (const t of s.blockTypes) if (ANTHROPIC_BLOCK_TYPES.has(t)) return true;
         // 响应对象：type === 'message' 且 content 是数组
         if (s.topType === 'message' && s.contentIsArray) return true;
+        // 响应对象：Anthropic 错误体 type === 'error' + error 对象（抓包 64 例）
+        if (s.topType === 'error' && s.topKeys.has('error')) return true;
+        // 响应对象：count_tokens 响应仅剩顶层 input_tokens（抓包 7 例）
+        if (s.topKeys.size === 1 && s.topKeys.has('input_tokens')) return true;
         return false;
     }
 
-    function hasChatEvidence(s) {
+    // Chat 的**强**判据（Anthropic 请求里也可能出现 role='system' 的消息，见下）
+    function hasChatStrongEvidence(s) {
         for (const k of TOP_KEYS_CHAT) if (s.topKeys.has(k)) return true;
         if (s.toolHasFunction || s.toolTypeIsFunction) return true;
-        if (s.messageHasSystemRole) return true;
         // 响应对象：object === 'chat.completion' 或 choices[] 里带 message
         if (s.topObject === 'chat.completion' || s.choicesHaveMessage) return true;
         return false;
+    }
+
+    // 完整 Chat 判据：含弱判据 messages[].role==='system'（detectEvidence 的"判据命中"口径）。
+    // 真实抓包里 Anthropic Messages 请求也会带 role='system' 的消息（Claude Code 的
+    // system-reminder 等），故它在与 Anthropic 强证据撞车时让位（见 detectFamily）。
+    function hasChatEvidence(s) {
+        return hasChatStrongEvidence(s) || s.messageHasSystemRole;
     }
 
     /**
@@ -267,10 +281,12 @@
         // 命中即定族 —— 也顺带消解 metadata/stream_options 等共享键造成的假撞车。
         if (hasResponsesEvidence(shape)) return 'openai-responses';
         const anth = hasAnthropicEvidence(shape);
-        const chat = hasChatEvidence(shape);
-        if (anth && chat) return null; // 两族撞车 → 歧义，不自动选
+        const chatStrong = hasChatStrongEvidence(shape);
+        if (anth && chatStrong) return null; // 两族强判据撞车 → 歧义，不自动选
         if (anth) return 'anthropic';
-        if (chat) return 'openai-chat';
+        if (chatStrong) return 'openai-chat';
+        // role='system' 消息是 chat 弱判据：没有 Anthropic 强证据时才定族
+        if (shape.messageHasSystemRole) return 'openai-chat';
         return null;
     }
 
@@ -555,11 +571,15 @@
     //
     // Anthropic 内容块：请求里的 messages[].content[] 与响应里的 content[] 是同一种块
     // （text / thinking / tool_use…）→ 字段白名单与子收集器共用一份。
-    const ANTHROPIC_BLOCK_FIELDS = ['type', 'text', 'thinking', 'id', 'name', 'tool_use_id'];
+    const ANTHROPIC_BLOCK_FIELDS = ['type', 'text', 'thinking', 'signature', 'id', 'name',
+        'tool_use_id', 'is_error'];
     const ANTHROPIC_BLOCK_BLOBS = {
         input: { name: 'input', parseString: true },
         content: { name: 'content', parseString: false },
+        cache_control: { name: 'cacheControl', parseString: false },
     };
+    // 顶层 system[] 块与内容块共用 cache_control 采集口径
+    const ANTHROPIC_CACHE_BLOB = { cache_control: { name: 'cacheControl', parseString: false } };
     const ANTHROPIC_SOURCE_FIELDS = ['media_type', 'type', 'url'];
 
     // usage 摘要用的别名对（input_tokens vs prompt_tokens —— 口径错会让用户读错数据）
@@ -650,6 +670,7 @@
             blobKeys: function (c) {
                 switch (c) {
                     case 'contentBlock': return ANTHROPIC_BLOCK_BLOBS;
+                    case 'systemBlock': return ANTHROPIC_CACHE_BLOB;
                     case 'tool':
                         return { input_schema: { name: 'schema', parseString: true } };
                     default: return {};
@@ -700,7 +721,9 @@
                     const seg = anthropicSegment(frame, env);
                     if (seg) env.emitSegment(frame, seg);
                 } else if (c === 'systemBlock') {
-                    env.emitSegment(frame, { kind: 'text', text: f.text === undefined ? '' : f.text });
+                    const seg = { kind: 'text', text: f.text === undefined ? '' : f.text };
+                    if (b.cacheControl !== undefined) seg.cacheControl = b.cacheControl;
+                    env.emitSegment(frame, seg);
                 } else if (c === 'tool') {
                     env.pushTool({
                         name: f.name === undefined ? '' : f.name,
@@ -992,35 +1015,47 @@
     function anthropicSegment(frame, env) {
         const f = frame.rec.fields;
         const b = frame.rec.blobs;
+        // cache_control 在真实请求里广泛出现（system / text / tool_use / tool_result），
+        // 是 prompt 缓存标记 —— 保留到段上供渲染端标注，不得静默丢
+        const withCache = function (seg) {
+            if (b.cacheControl !== undefined) seg.cacheControl = b.cacheControl;
+            return seg;
+        };
         switch (f.type) {
             case 'text':
-                return { kind: 'text', text: f.text === undefined ? '' : f.text };
-            case 'thinking':
-                return { kind: 'thinking', text: f.thinking === undefined ? '' : f.thinking };
+                return withCache({ kind: 'text', text: f.text === undefined ? '' : f.text });
+            case 'thinking': {
+                const seg = { kind: 'thinking', text: f.thinking === undefined ? '' : f.thinking };
+                // 真实抓包里每个 thinking 块都带 signature（续写校验用）—— 保留供查看
+                if (f.signature !== undefined) seg.signature = f.signature;
+                return withCache(seg);
+            }
             case 'redacted_thinking':
                 env.notice('思考块已被上游脱敏（redacted_thinking）', frame.path);
-                return { kind: 'thinking', text: '' };
+                return withCache({ kind: 'thinking', text: '' });
             case 'tool_use':
-                return {
+                return withCache({
                     kind: 'tool_use',
                     name: f.name === undefined ? '' : f.name,
                     toolUseId: f.id === undefined ? '' : f.id,
                     input: b.input === undefined ? null : b.input,
-                };
+                });
             case 'tool_result':
-                return {
+                return withCache({
                     kind: 'tool_result',
                     toolUseId: f.tool_use_id === undefined ? '' : f.tool_use_id,
                     content: flattenContent(b.content),
-                };
+                    // 工具失败标记（抓包有 314 个 is_error=true）—— 不标出来与成功返回无法区分
+                    isError: f.is_error === true,
+                });
             case 'image':
                 // 只记类型与来源，不渲染二进制：media_type（image/png）或来源形态（url/base64）
                 // + 来源 URL（data URL 可能很长，只留前缀）
-                return {
+                return withCache({
                     kind: 'image',
                     name: f.media_type || f.sourceType || '',
                     url: f.url === undefined ? '' : clipText(f.url, 200),
-                };
+                });
             default:
                 env.notice('未知内容块类型：' + (f.type === undefined ? '(缺 type)' : f.type), frame.path);
                 return null;
@@ -1059,14 +1094,25 @@
                 frame.ctx = 'root';
                 if (frame.kind === 'object') {
                     sawRoot = true;
-                    // 响应侧：根对象本身就是"一段助手输出" → 打开时就建好唯一的块
-                    if (spec.initBlock) frame.blockIdx = spec.initBlock(builder);
+                    // 响应侧：根对象本身就是"一段助手输出" → 打开时建好唯一的块。
+                    // lazyInitBlock（如 Anthropic：只在见到 content 键时才建块）则由
+                    // 首个匹配的顶层键触发，错误体 / count_tokens 响应不留空助手块。
+                    if (spec.initBlock && !spec.lazyInitBlock) frame.blockIdx = spec.initBlock(builder);
                 }
                 return;
             }
             const pctx = parent.ctx;
             if (pctx === null) { frame.ctx = null; return; }
             const key = parent.kind === 'object' ? parent.pendingKey : null;
+
+            // 惰性建块：顶层键命中时才建（见 lazyInitBlock 注释）
+            if (pctx === 'root' && key !== null && spec.lazyInitBlock
+                && spec.lazyInitBlock(key) && parent.blockIdx < 0 && spec.initBlock) {
+                const idx = spec.initBlock(builder);
+                parent.blockIdx = idx;
+                frame.blockIdx = idx;
+                frame.sideIdx = parent.sideIdx;
+            }
 
             // 子收集器：整个容器单独 parse（tool_use.input / input_schema / parameters…）
             const blobs = spec.blobKeys(pctx);
@@ -1195,6 +1241,11 @@
             }
             const key = frame.pendingKey;
             if (key === null) return;
+            // 惰性建块：顶层 content 是标量字符串时也要把块建出来
+            if (frame.ctx === 'root' && frame.blockIdx < 0 && spec.lazyInitBlock
+                && spec.lazyInitBlock(key) && spec.initBlock) {
+                frame.blockIdx = spec.initBlock(builder);
+            }
             const blobs = spec.blobKeys(frame.ctx);
             const bs = blobs[key];
             if (bs) {
@@ -1447,10 +1498,13 @@
     //   Responses —— id / model / status / incomplete_details / usage
     const RESPONSE_SPECS = {
         'anthropic': {
-            // 响应只有一个 assistant 块：根对象打开时就建好，content[] 的块都进它
+            // 响应只有一个 assistant 块：根对象打开时先不建，见到 content 键才建
+            // （抓包里有 64 例错误响应、7 例 count_tokens 响应都没有 content，
+            //   打开就建会留下一个空助手块）
             initBlock: function (builder) {
                 return builder.pushBlock({ role: 'assistant', segments: [], meta: {} });
             },
+            lazyInitBlock: function (key) { return key === 'content'; },
             // 顶层键类型不对时告警（content 不是数组 → 别让内容静默消失）
             rootShape: function (key) {
                 if (key === 'content') return 'array';
@@ -1462,6 +1516,12 @@
                     case 'root':
                         if (key === 'content') return 'contentArray';
                         if (key === 'usage') return 'usage';
+                        if (key === 'error') return 'errorObj';
+                        return null;
+                    case 'usage':
+                        if (key === 'server_tool_use') return 'serverToolUse';
+                        if (key === 'output_tokens_details') return 'outputTokensDetails';
+                        if (key === 'cache_creation') return 'cacheCreation';
                         return null;
                     case 'contentArray': return 'contentBlock';
                     case 'contentBlock': return key === 'source' ? 'sourceObj' : null;
@@ -1472,7 +1532,12 @@
                 switch (c) {
                     case 'contentBlock': return ANTHROPIC_BLOCK_FIELDS;
                     case 'sourceObj': return ANTHROPIC_SOURCE_FIELDS;
-                    case 'usage': return usageAliasKeys('anthropic');
+                    case 'usage': return usageAliasKeys('anthropic').concat([
+                        'cache_read_input_tokens', 'cache_creation_input_tokens', 'service_tier']);
+                    case 'serverToolUse': return ['web_search_requests'];
+                    case 'outputTokensDetails': return ['thinking_tokens'];
+                    case 'cacheCreation': return ['ephemeral_5m_input_tokens', 'ephemeral_1h_input_tokens'];
+                    case 'errorObj': return ['type', 'message', 'code'];
                     default: return [];
                 }
             },
@@ -1480,7 +1545,10 @@
                 if (c === 'contentBlock') return ANTHROPIC_BLOCK_BLOBS;
                 return {};
             },
-            mergeOnClose: function (c) { return c === 'sourceObj'; },
+            mergeOnClose: function (c) {
+                return c === 'sourceObj' || c === 'serverToolUse'
+                    || c === 'outputTokensDetails' || c === 'cacheCreation';
+            },
             // source 的 type（url/base64）与内容块的 type 不是一回事 → 改名再并入
             scalarRename: function (c) {
                 return c === 'sourceObj' ? { type: 'sourceType' } : null;
@@ -1489,6 +1557,12 @@
                 if (frame.ctx !== 'root') return false;
                 if (key === 'id') { env.summary('ID', scalarOf(ev), 'id'); return true; }
                 if (key === 'model') { env.summary('模型', scalarOf(ev), 'model'); return true; }
+                if (key === 'request_id') { env.summary('请求 ID', scalarOf(ev), 'id'); return true; }
+                // count_tokens 响应形如 {"input_tokens": 7695}（抓包 7 例）
+                if (key === 'input_tokens') {
+                    env.summary('输入 Token', scalarOf(ev), 'countTokens');
+                    return true;
+                }
                 if (key === 'stop_reason') {
                     if (ev.type !== 'null') env.summary('结束原因', scalarOf(ev), 'stop');
                     return true;
@@ -1511,6 +1585,13 @@
                     if (seg) env.emitSegment(frame, seg);
                 } else if (c === 'usage') {
                     env.emitUsage(frame.rec.fields, 'anthropic');
+                } else if (c === 'errorObj') {
+                    const f = frame.rec.fields;
+                    if (f.type !== undefined) env.summary('错误类型', f.type, 'error');
+                    if (f.message !== undefined) {
+                        env.summary('错误信息', clipText(String(f.message), 300), 'error');
+                    }
+                    if (f.code !== undefined) env.summary('错误码', f.code, 'error');
                 }
             },
         },
@@ -1735,18 +1816,43 @@
             // 合计 token 单独一条徽标：total 常常 ≠ 输入+输出（缓存命中 /
             // reasoning token 计入 total）→ 混进"输入→输出"会让人读错数据
             const total = u.total ? fields[u.total] : undefined;
-            if (input === undefined && output === undefined) {
-                // 只有合计 token 时（有的厂商只回 total_tokens）也要出合计徽标——
-                // 否则"这次一共花了多少"这条信息整条丢掉
-                if (total !== undefined) {
-                    builder.pushSummary(summaryEntry('Token 合计', usageText(total), 'usageTotal'));
-                }
-                return;
+            if (input !== undefined || output !== undefined) {
+                builder.pushSummary(summaryEntry(
+                    'Token', usageText(input) + ' → ' + usageText(output), 'usage'));
             }
-            builder.pushSummary(summaryEntry(
-                'Token', usageText(input) + ' → ' + usageText(output), 'usage'));
             if (total !== undefined) {
                 builder.pushSummary(summaryEntry('Token 合计', usageText(total), 'usageTotal'));
+            }
+            // Anthropic usage 明细（真实抓包里 message_start / message_delta 常见）：
+            // 缓存读写 / 思考 token / 服务等级 / 服务端工具请求 —— 全都进摘要卡
+            if (fields.cache_read_input_tokens !== undefined) {
+                builder.pushSummary(summaryEntry('缓存读取 Token',
+                    usageText(fields.cache_read_input_tokens), 'usageCacheRead'));
+            }
+            if (fields.cache_creation_input_tokens !== undefined) {
+                builder.pushSummary(summaryEntry('缓存写入 Token',
+                    usageText(fields.cache_creation_input_tokens), 'usageCacheWrite'));
+            }
+            if (fields.ephemeral_5m_input_tokens !== undefined || fields.ephemeral_1h_input_tokens !== undefined) {
+                const parts = [];
+                if (fields.ephemeral_5m_input_tokens !== undefined) {
+                    parts.push('5m ' + usageText(fields.ephemeral_5m_input_tokens));
+                }
+                if (fields.ephemeral_1h_input_tokens !== undefined) {
+                    parts.push('1h ' + usageText(fields.ephemeral_1h_input_tokens));
+                }
+                builder.pushSummary(summaryEntry('缓存写入明细', parts.join(' / '), 'usageCacheWrite'));
+            }
+            if (fields.thinking_tokens !== undefined) {
+                builder.pushSummary(summaryEntry('思考 Token',
+                    usageText(fields.thinking_tokens), 'usageThinking'));
+            }
+            if (fields.service_tier !== undefined) {
+                builder.pushSummary(summaryEntry('服务等级', String(fields.service_tier), 'serviceTier'));
+            }
+            if (fields.web_search_requests !== undefined) {
+                builder.pushSummary(summaryEntry('Web 搜索请求',
+                    usageText(fields.web_search_requests), 'serverToolUse'));
             }
         };
 

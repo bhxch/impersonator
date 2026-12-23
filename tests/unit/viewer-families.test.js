@@ -125,10 +125,12 @@ test('判据真撞车时 detectFamily 返回 null(不猜族)', () => {
 //               (object|type)==='response' 且顶层 output 是数组
 //   Anthropic ：顶层 system / thinking / stop_sequences、tools[].input_schema、
 //               messages[].content[] 的块 type ∈ {thinking,tool_use,tool_result,image}、
-//               顶层 type==='message' 且顶层 content 是数组
+//               顶层 type==='message' 且顶层 content 是数组、
+//               顶层 type==='error' 且带 error 对象、顶层仅 input_tokens（count_tokens 响应）
 //   Chat      ：顶层 response_format / stream_options / parallel_tool_calls /
 //               max_completion_tokens / n / seed、tools[].function、tools[].type==='function'、
-//               messages[].role==='system'、顶层 object==='chat.completion'、choices[].message
+//               messages[].role==='system'（弱判据，Anthropic 强证据在场时让位）、
+//               顶层 object==='chat.completion'、choices[].message
 
 const FAMILY_IDS = ['openai-responses', 'anthropic', 'openai-chat'];
 
@@ -161,6 +163,10 @@ const CRITERION_PROBES = [
         { messages: [{ role: 'user', content: [{ type: 'image' }] }] }],
     ['anthropic', '~type:message+content[]', "响应对象 type==='message' 且顶层 content 是数组",
         { type: 'message', content: [] }],
+    ['anthropic', '~type:error', "响应对象 type==='error' 且带 error 对象",
+        { type: 'error', error: { type: 'rate_limit_error' } }],
+    ['anthropic', '~input_tokens-only', '顶层只有 input_tokens（count_tokens 响应）',
+        { input_tokens: 10 }],
     // ---- Chat ----
     ['openai-chat', 'response_format', '顶层 response_format', { response_format: { type: 'json_object' } }],
     ['openai-chat', 'stream_options', '顶层 stream_options', { stream_options: { include_usage: true } }],
@@ -509,10 +515,14 @@ test('响应侧判据:message / chat.completion / response', () => {
     assert.strictEqual(detectFamily(responsesRes), 'openai-responses');
 });
 
-test('两族判据同时命中 → 歧义返回 null', () => {
-    // 顶层 system(Anthropic 判据) 与 messages[].role==='system'(Chat 判据) 同时命中
-    const both = '{"model":"m","system":"s","messages":[{"role":"system","content":"x"}]}';
-    assert.strictEqual(detectFamily(both), null, '两族判据撞车时不得猜');
+test('两族强判据同时命中 → 歧义返回 null；role=system 是弱 Chat 信号', () => {
+    // 顶层 system(Anthropic 强判据) 与 response_format(Chat 强判据) 同时命中 → 不猜
+    const both = '{"model":"m","system":"s","messages":[{"role":"system","content":"x"}],"response_format":{"type":"json_object"}}';
+    assert.strictEqual(detectFamily(both), null, '两族强判据撞车时不得猜');
+    // 真实抓包实测：Anthropic 请求的 messages 里也会带 role='system' →
+    // 它不能推翻 Anthropic 强证据（顶层 system）
+    const anthWithSystemRole = '{"model":"m","system":"s","messages":[{"role":"system","content":"x"}]}';
+    assert.strictEqual(detectFamily(anthWithSystemRole), 'anthropic');
 });
 
 test('text 块与 max_tokens 不作判据', () => {
@@ -1342,4 +1352,175 @@ test('块数未超限时不得标溢出(不得给无谓的"看全量"入口)', (
     assert.strictEqual(ir.blockOverflow, false);
     assert.strictEqual(ir.segmentOverflow, false);
     assert.deepStrictEqual(ir.overflowNotices, [], '无溢出就没有溢出提示');
+});
+
+// ---- 真实抓包补齐：Anthropic 字段/类型适配（以 /share/iflow/capture 抓包为基准）----
+
+test('抓包形态:Anthropic 请求的 messages 可含 role=system（弱 Chat 信号不推翻强 Anthropic 证据）', () => {
+    const text = JSON.stringify({
+        model: 'claude-sonnet-5-5',
+        max_tokens: 128000,
+        stream: true,
+        system: [{ type: 'text', text: '你是助手', cache_control: { type: 'ephemeral' } }],
+        thinking: { type: 'adaptive' },
+        output_config: { effort: 'max' },
+        metadata: { user_id: 'user_abc' },
+        tools: [{ name: 'Read', description: '读文件', input_schema: { type: 'object' } }],
+        messages: [
+            { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+            { role: 'system', content: '## Bash command sandbox\n...' },
+            { role: 'assistant', content: [{ type: 'thinking', thinking: '想', signature: 'sig' }] },
+        ],
+    });
+    assert.strictEqual(detectFamily(text), 'anthropic', '真实抓包形态应识别为 Anthropic');
+    // 只有 role=system 的 body 仍是 Chat（弱信号在没有 Anthropic 证据时仍可定族）
+    assert.strictEqual(detectFamily('{"model":"m","messages":[{"role":"system","content":"s"}]}'), 'openai-chat');
+});
+
+test('抓包形态:Anthropic 错误响应与 count_tokens 响应的族识别', () => {
+    const err = JSON.stringify({
+        type: 'error',
+        error: { type: 'rate_limit_error', message: '当前已达到 Token Plan 用量上限。', code: 1302 },
+        request_id: 'req_1',
+    });
+    assert.strictEqual(detectFamily(err), 'anthropic', 'type=error + error 对象应识别为 Anthropic');
+    const countTokens = JSON.stringify({ input_tokens: 7695 });
+    assert.strictEqual(detectFamily(countTokens), 'anthropic', '仅 input_tokens 的 count_tokens 响应应识别为 Anthropic');
+});
+
+test('抓包形态:Anthropic 请求顶层 output_config / thinking / metadata 进摘要卡', () => {
+    const ir = parseRequestFamily('anthropic', JSON.stringify({
+        model: 'claude-opus-5-5',
+        max_tokens: 128000,
+        stream: true,
+        output_config: { effort: 'max' },
+        thinking: { type: 'adaptive' },
+        metadata: { user_id: 'u_123' },
+        messages: [{ role: 'user', content: 'hi' }],
+    }));
+    const byLabel = Object.fromEntries(ir.summary.map(s => [s.label, s]));
+    assert.strictEqual(byLabel['模型'].value, 'claude-opus-5-5');
+    assert.strictEqual(byLabel.max_tokens.value, 128000);
+    assert.strictEqual(byLabel.stream.value, true);
+    assert.deepStrictEqual(byLabel.output_config, { label: 'output_config', value: '{"effort":"max"}', kind: 'param' });
+    assert.deepStrictEqual(byLabel.thinking, { label: 'thinking', value: '{"type":"adaptive"}', kind: 'param' });
+    assert.deepStrictEqual(byLabel.metadata, { label: 'metadata', value: '{"user_id":"u_123"}', kind: 'param' });
+});
+
+test('抓包形态:Anthropic 请求块级字段 cache_control / signature / is_error 进 IR', () => {
+    const cache = { type: 'ephemeral' };
+    const ir = parseRequestFamily('anthropic', JSON.stringify({
+        model: 'm',
+        system: [{ type: 'text', text: '规则', cache_control: cache }],
+        messages: [
+            { role: 'user', content: [{ type: 'text', text: '正文', cache_control: cache }] },
+            { role: 'user', content: [
+                { type: 'tool_result', tool_use_id: 'tu1', content: [
+                    { type: 'text', text: '错误内容' },
+                ], is_error: true, cache_control: cache },
+                { type: 'tool_result', tool_use_id: 'tu2', content: 'ok', is_error: false },
+            ] },
+            { role: 'assistant', content: [
+                { type: 'thinking', thinking: '思考', signature: 'sig_abc' },
+                { type: 'tool_use', id: 'tu1', name: 'Bash', input: { command: 'ls' }, cache_control: cache },
+            ] },
+        ],
+    }));
+    assert.deepStrictEqual(ir.blocks[0].segments[0].cacheControl, cache, 'system 块的 cache_control 应保留');
+    assert.deepStrictEqual(ir.blocks[1].segments[0].cacheControl, cache, 'text 块的 cache_control 应保留');
+    const toolRes = ir.blocks[2].segments[0];
+    assert.strictEqual(toolRes.kind, 'tool_result');
+    assert.strictEqual(toolRes.isError, true, 'is_error=true 应保留');
+    assert.strictEqual(toolRes.content, '错误内容');
+    assert.deepStrictEqual(toolRes.cacheControl, cache);
+    assert.strictEqual(ir.blocks[2].segments[1].isError, false, 'is_error=false 应保留为 false');
+    const asst = ir.blocks[3].segments;
+    assert.strictEqual(asst[0].kind, 'thinking');
+    assert.strictEqual(asst[0].signature, 'sig_abc', 'thinking.signature 应保留');
+    assert.deepStrictEqual(asst[1].cacheControl, cache, 'tool_use 的 cache_control 应保留');
+});
+
+test('抓包形态:Anthropic 错误响应解析出错误摘要且不造空助手块', () => {
+    const ir = parseResponseFamily('anthropic', JSON.stringify({
+        type: 'error',
+        error: { type: 'rate_limit_error', message: '当前已达到 Token Plan 用量上限。', code: 1302 },
+        request_id: 'req_1',
+    }));
+    assert.deepStrictEqual(ir.blocks, [], '错误响应不应造空的 assistant 块');
+    const byLabel = Object.fromEntries(ir.summary.map(s => [s.label, s]));
+    assert.deepStrictEqual(byLabel['错误类型'], { label: '错误类型', value: 'rate_limit_error', kind: 'error' });
+    assert.strictEqual(byLabel['错误信息'].value, '当前已达到 Token Plan 用量上限。');
+    assert.strictEqual(byLabel['错误信息'].kind, 'error');
+    assert.strictEqual(byLabel['错误码'].value, '1302');
+    assert.strictEqual(byLabel['请求 ID'].value, 'req_1');
+    assert.strictEqual(byLabel['请求 ID'].kind, 'id');
+
+    // 无 code 的错误响应（抓包中 23/64 如此）不产错误码徽标
+    const noCode = parseResponseFamily('anthropic', JSON.stringify({
+        type: 'error', error: { type: 'rate_limit_error', message: '限流' }, request_id: 'req_2',
+    }));
+    assert.ok(!noCode.summary.some(s => s.label === '错误码'));
+});
+
+test('抓包形态:count_tokens 响应解析出输入 Token 摘要且不造空助手块', () => {
+    const ir = parseResponseFamily('anthropic', JSON.stringify({ input_tokens: 7695 }));
+    assert.deepStrictEqual(ir.blocks, []);
+    assert.deepStrictEqual(ir.summary, [{ label: '输入 Token', value: 7695, kind: 'countTokens' }]);
+});
+
+test('抓包形态:Anthropic usage 明细字段(cache_read/server_tool_use/service_tier/output_tokens_details)', () => {
+    const ir = parseResponseFamily('anthropic', JSON.stringify({
+        id: 'msg_1', type: 'message', role: 'assistant', model: 'claude',
+        content: [{ type: 'text', text: '答' }],
+        stop_reason: 'end_turn',
+        usage: {
+            input_tokens: 776, output_tokens: 342,
+            cache_read_input_tokens: 128,
+            service_tier: 'standard',
+            server_tool_use: { web_search_requests: 0 },
+            output_tokens_details: { thinking_tokens: 99 },
+        },
+    }));
+    const byLabel = Object.fromEntries(ir.summary.map(s => [s.label, s]));
+    assert.strictEqual(byLabel.Token.value, '776 → 342');
+    assert.deepStrictEqual(byLabel['缓存读取 Token'], { label: '缓存读取 Token', value: '128', kind: 'usageCacheRead' });
+    assert.deepStrictEqual(byLabel['服务等级'], { label: '服务等级', value: 'standard', kind: 'serviceTier' });
+    assert.deepStrictEqual(byLabel['Web 搜索请求'], { label: 'Web 搜索请求', value: '0', kind: 'serverToolUse' });
+    assert.deepStrictEqual(byLabel['思考 Token'], { label: '思考 Token', value: '99', kind: 'usageThinking' });
+});
+
+test('抓包形态:Anthropic 响应 thinking 块保留 signature', () => {
+    const ir = parseResponseFamily('anthropic', JSON.stringify({
+        id: 'msg_1', type: 'message', role: 'assistant', model: 'claude',
+        content: [{ type: 'thinking', thinking: '想', signature: 'sig_resp' }],
+    }));
+    assert.strictEqual(ir.blocks[0].segments[0].signature, 'sig_resp');
+});
+
+
+test('抓包形态:Anthropic 响应 content 为字符串时仍建助手块并出正文段', () => {
+    const ir = parseResponseFamily('anthropic', JSON.stringify({
+        id: 'msg_1', type: 'message', role: 'assistant', model: 'claude',
+        content: '直接文本',
+    }));
+    assert.strictEqual(ir.blocks.length, 1);
+    assert.strictEqual(ir.blocks[0].role, 'assistant');
+    assert.deepStrictEqual(ir.blocks[0].segments, [{ kind: 'text', text: '直接文本' }]);
+});
+
+test('Anthropic usage:cache_creation_input_tokens 与 cache_creation 明细进摘要卡', () => {
+    const ir = parseResponseFamily('anthropic', JSON.stringify({
+        id: 'msg_1', type: 'message', role: 'assistant', model: 'claude',
+        content: [{ type: 'text', text: '答' }],
+        usage: {
+            input_tokens: 1, output_tokens: 2,
+            cache_creation_input_tokens: 30,
+            cache_creation: { ephemeral_5m_input_tokens: 10, ephemeral_1h_input_tokens: 20 },
+        },
+    }));
+    const byLabel = Object.fromEntries(ir.summary.map(s => [s.label, s]));
+    assert.strictEqual(byLabel['缓存写入 Token'].value, '30');
+    assert.strictEqual(byLabel['缓存写入 Token'].kind, 'usageCacheWrite');
+    assert.strictEqual(byLabel['缓存写入明细'].value, '5m 10 / 1h 20');
+    assert.strictEqual(byLabel['缓存写入明细'].kind, 'usageCacheWrite');
 });
