@@ -262,22 +262,22 @@
                     break;
                 }
                 case 'content_block_start': {
-                    const cb = shallowCopy(j.content_block);
-                    const block = { type: cb.type };
-                    if (cb.type === 'text') {
-                        block.text = typeof cb.text === 'string' ? cb.text : '';
-                    } else if (cb.type === 'thinking') {
-                        block.thinking = typeof cb.thinking === 'string' ? cb.thinking : '';
-                    } else if (cb.type === 'tool_use') {
-                        block.id = cb.id;
-                        block.name = cb.name;
-                        block.input = {};
-                    } else {
+                    // 起始块自带的字段全部保留（thinking.signature / tool_use.input /
+                    // cache_control 等都可能是非空初值 —— 只为已知类型重建字段会静默丢掉它们）
+                    const block = shallowCopy(j.content_block);
+                    if (block.type === 'text') {
+                        if (typeof block.text !== 'string') block.text = '';
+                    } else if (block.type === 'thinking') {
+                        if (typeof block.thinking !== 'string') block.thinking = '';
+                        // signature 初值（抓包里通常为空串，但非空时不得丢）
+                        if (typeof block.signature !== 'string') delete block.signature;
+                    } else if (block.type === 'tool_use') {
+                        block.id = block.id;
+                        block.name = block.name;
+                        if (block.input === undefined) block.input = {};
+                    } else if (!ANTHROPIC_KNOWN_BLOCKS.has(block.type)) {
                         // 未列出的块类型：原样保留，不丢字段
-                        Object.assign(block, cb);
-                        if (!ANTHROPIC_KNOWN_BLOCKS.has(cb.type)) {
-                            pushWarning(warnings, i, ev, '未识别的内容块类型，按原样保留');
-                        }
+                        pushWarning(warnings, i, ev, '未识别的内容块类型，按原样保留');
                     }
                     const key = blockKey(j.index);
                     lastKey = key;

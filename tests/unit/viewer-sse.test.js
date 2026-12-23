@@ -387,3 +387,27 @@ test('浏览器分支:挂到全局 ViewerSse 并能组装', () => {
     const r = api.assembleSse('data: {"choices":[{"delta":{"content":"x"}}]}\n\n', {});
     assert.strictEqual(r.family, 'openai-chat');
 });
+
+// ---- 真实抓包补齐：Anthropic 起始块字段不得被丢弃 ----
+
+test('Anthropic thinking 块:content_block_start 自带的 signature 保留并与 signature_delta 累加', () => {
+    const text = [
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":"AB"}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"CD"}}\n\n',
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+    ].join('');
+    const r = assembleSse(text, {});
+    assert.strictEqual(r.result.content[0].signature, 'ABCD');
+});
+
+test('Anthropic tool_use 块:content_block_start 自带的 input 保留(无增量时)', () => {
+    const text = 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"f","input":{"a":1}}}\n\n';
+    const r = assembleSse(text, {});
+    assert.deepStrictEqual(r.result.content[0].input, { a: 1 });
+});
+
+test('Anthropic 起始块的其他字段(cache_control 等)原样保留', () => {
+    const text = 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"","cache_control":{"type":"ephemeral"}}}\n\n';
+    const r = assembleSse(text, {});
+    assert.deepStrictEqual(r.result.content[0].cache_control, { type: 'ephemeral' });
+});
