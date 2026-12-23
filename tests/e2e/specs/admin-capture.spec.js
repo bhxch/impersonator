@@ -605,3 +605,83 @@ test('① 档行数超限时不物化 pretty 串(不白付一次全量 pretty)',
     await page.locator('#capture-stop').click();
     await expect(page.locator('#capture-status')).toContainText('已停止', { timeout: 10_000 });
 });
+
+// 结构化时间线的抓包补齐字段渲染（以真实抓包为基准）：
+// 缓存标记 / 错误标记 / thinking 签名 / usage 明细 / 错误响应摘要。
+// 走页面测试钩子直调 DOM 层函数，不依赖抓包链路。
+test('结构化时间线:缓存/错误/签名/usage 明细/错误响应摘要的渲染', async ({ page }) => {
+    await page.goto('/_admin/capture');
+    const out = await page.evaluate(() => {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const ir = {
+            family: 'anthropic', title: 'Anthropic Messages', truncated: false,
+            summary: [
+                { label: '错误类型', value: 'rate_limit_error', kind: 'error' },
+                { label: '错误信息', value: '限流说明', kind: 'error' },
+                { label: '缓存读取 Token', value: '128', kind: 'usageCacheRead' },
+                { label: '思考 Token', value: '99', kind: 'usageThinking' },
+                { label: '服务等级', value: 'standard', kind: 'serviceTier' },
+                { label: 'Web 搜索请求', value: '0', kind: 'serverToolUse' },
+                { label: '输入 Token', value: 7695, kind: 'countTokens' },
+            ],
+            blocks: [
+                { role: 'system', segments: [
+                    { kind: 'text', text: '规则', cacheControl: { type: 'ephemeral' } },
+                ] },
+                { role: 'assistant', segments: [
+                    { kind: 'thinking', text: '想想', signature: 'sig_xx' },
+                    { kind: 'tool_use', name: 'Bash', toolUseId: 'tu1', input: { command: 'ls' },
+                        cacheControl: { type: 'ephemeral' } },
+                ] },
+                { role: 'user', segments: [
+                    { kind: 'tool_result', toolUseId: 'tu1', content: '失败了', isError: true,
+                        cacheControl: { type: 'ephemeral' } },
+                ] },
+            ],
+            tools: [], notices: [], overflowNotices: [],
+        };
+        window.__captureViewer.renderFamilyTimeline(host, ir, {});
+        const errHost = document.createElement('div');
+        document.body.appendChild(errHost);
+        window.__captureViewer.renderFamilyTimeline(errHost, {
+            family: 'anthropic', title: 'Anthropic Messages', truncated: false,
+            summary: [{ label: '错误类型', value: 'rate_limit_error', kind: 'error' }],
+            blocks: [], tools: [], notices: [], overflowNotices: [],
+        }, {});
+        // 长 metadata 摘要徽标在窄屏内必须换行（真实抓包里 metadata.user_id 可达 200 字符）
+        const wrapHost = document.createElement('div');
+        wrapHost.style.width = '200px';
+        wrapHost.style.overflow = 'hidden';
+        document.body.appendChild(wrapHost);
+        window.__captureViewer.renderFamilyTimeline(wrapHost, {
+            family: 'anthropic', title: 'Anthropic Messages', truncated: false,
+            summary: [{ label: 'metadata', value: '{"user_id":"' + 'x'.repeat(180) + '"}', kind: 'param' }],
+            blocks: [], tools: [], notices: [], overflowNotices: [],
+        }, {});
+        return {
+            text: host.textContent,
+            cacheTags: host.querySelectorAll('.fam-cache-tag').length,
+            dangerBadges: host.querySelectorAll('.badge-danger').length,
+            errTags: host.querySelectorAll('.fam-seg-error').length,
+            signatureVisible: [...host.querySelectorAll('summary')].some(s => s.textContent.indexOf('签名') >= 0),
+            errEmptyNote: errHost.textContent,
+            wrapOverflow: wrapHost.scrollWidth > wrapHost.clientWidth + 1,
+        };
+    });
+    expect(out.cacheTags, 'system 文本 / tool_use / tool_result 的 cache_control 都应标注').toBe(3);
+    expect(out.dangerBadges, '错误类型与错误信息走危险徽标').toBe(2);
+    expect(out.errTags, 'is_error=true 的工具返回应有错误标记').toBe(1);
+    expect(out.text).toContain('缓存：ephemeral');
+    expect(out.text).toContain('工具返回');
+    expect(out.text).toContain('失败');
+    expect(out.text).toContain('错误');
+    expect(out.signatureVisible, 'thinking 签名应可见（折叠区标题）').toBe(true);
+    expect(out.text).toContain('缓存读取 Token：128');
+    expect(out.text).toContain('思考 Token：99');
+    expect(out.text).toContain('服务等级：standard');
+    expect(out.text).toContain('Web 搜索请求：0');
+    expect(out.text).toContain('输入 Token：7695');
+    expect(out.errEmptyNote).not.toContain('未解析出消息块');
+    expect(out.wrapOverflow, '长摘要徽标不得把窄容器撑出横向滚动').toBe(false);
+});

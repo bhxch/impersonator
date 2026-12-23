@@ -160,6 +160,7 @@ body:not([data-mode="config"]) #link-log, body:not([data-mode="config"]) #link-c
 .badge-ok { background: var(--ok-bg); color: var(--ok-fg); }
 .badge-warn { background: var(--warn-bg); color: var(--warn-fg); }
 .badge-accent { background: var(--accent-bg); color: var(--accent-fg); }
+.badge-danger { background: var(--warn-bg); color: var(--danger-fg); }
 .error-line, .warn-line { color: var(--danger-fg); font-size: 13px; margin: 10px 0 0; }
 .table-card { padding: 6px 10px; }
 .table-wrap { overflow-x: auto; }
@@ -452,7 +453,7 @@ body[data-mode="archive"] .container { max-width: 1400px; }
 /* 族专用时间线（IR → DOM） */
 .fam-timeline { font-size: 13px; }
 .fam-summary { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
-.fam-summary .badge { font-weight: 500; }
+.fam-summary .badge { font-weight: 500; white-space: normal; word-break: break-word; overflow-wrap: anywhere; max-width: 100%; }
 .fam-block { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px; overflow: hidden; }
 .fam-role {
     display: inline-block; padding: 2px 10px; font-size: 12px; font-weight: 600;
@@ -489,6 +490,8 @@ details.fam-fold > summary:hover { color: var(--accent-fg); }
 .fam-tool-name { font-size: 12px; font-weight: 600; margin-right: 6px; }
 .fam-tool-desc { font-size: 12px; color: var(--muted); }
 .fam-tool-id { font-size: 11px; color: var(--muted); margin-left: 6px; word-break: break-all; }
+.fam-cache-tag { font-size: 11px; color: var(--muted); border: 1px dashed var(--border); border-radius: 4px; padding: 0 4px; margin-left: 6px; }
+.fam-seg-error { font-size: 11px; color: var(--danger-fg); font-weight: 600; margin-left: 6px; }
 .fam-events { margin-top: 8px; font-size: 12px; }
 .fam-event { border-bottom: 1px dashed var(--border); padding: 2px 0; }
 .fam-event-name { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
@@ -5301,9 +5304,12 @@ try {
             var sum = el('div', 'fam-summary');
             ir.summary.forEach(function (s) {
                 var cls = 'badge';
-                if (s.kind === 'usage' || s.kind === 'usageTotal') cls += ' badge-ok';
+                if (s.kind === 'usage' || s.kind === 'usageTotal' || s.kind === 'usageCacheRead'
+                    || s.kind === 'usageCacheWrite' || s.kind === 'usageThinking'
+                    || s.kind === 'countTokens') cls += ' badge-ok';
                 else if (s.kind === 'model') cls += ' badge-accent';
                 else if (s.kind === 'stop') cls += ' badge-warn';
+                else if (s.kind === 'error') cls += ' badge-danger';
                 // unparsed —— 值没解析出来（不是"值就是 null"）：显示「未解析」，
                 // 否则与 API 真的传了 null 的参数在摘要卡上长得一模一样
                 sum.appendChild(el('span', cls, s.label + '：' + (s.unparsed ? '未解析' : s.value)));
@@ -5320,7 +5326,11 @@ try {
             card.appendChild(segs);
             wrap.appendChild(card);
         });
-        if (!blocks.length) {
+        // 错误响应 / count_tokens 响应本来就没有消息块，不显示"未解析出消息块"的噪音
+        var noBlockNote = !(ir.summary && ir.summary.some(function (s) {
+            return s.kind === 'error' || s.kind === 'countTokens';
+        }));
+        if (!blocks.length && noBlockNote) {
             wrap.appendChild(el('p', 'empty-note', '该报文未解析出消息块'));
         }
         // 工具清单：折叠区（函数名 + 描述摘要；schema 折叠高亮）
@@ -5374,17 +5384,47 @@ try {
         container.appendChild(wrap);
     }
 
+    // 缓存标记（Anthropic cache_control）：抓包里的 system / text / tool_use / tool_result 都可能带
+    function renderCacheTag(sg) {
+        var cc = sg && sg.cacheControl;
+        if (!cc || typeof cc !== 'object') return null;
+        var extra = [];
+        Object.keys(cc).forEach(function (k) {
+            if (k !== 'type') extra.push(k + '=' + String(cc[k]));
+        });
+        var text = '缓存' + (cc.type ? '：' + String(cc.type) : '')
+            + (extra.length ? '（' + extra.join(', ') + '）' : '');
+        return el('span', 'fam-cache-tag', text);
+    }
+
     // 消息段：text 直出；thinking/reasoning 默认折叠；tool_use / tool_result 成卡；image 出来源
     function renderFamilySegment(sg) {
         var kind = (sg && sg.kind) || 'text';
         if (kind === 'text') {
-            return el('div', 'fam-seg fam-seg-text', sg && sg.text !== undefined ? String(sg.text) : '');
+            var textVal = sg && sg.text !== undefined ? String(sg.text) : '';
+            var textTag = renderCacheTag(sg);
+            if (!textTag) return el('div', 'fam-seg fam-seg-text', textVal);
+            var tw = el('div', 'fam-seg');
+            tw.appendChild(textTag);
+            tw.appendChild(el('div', 'fam-seg-text', textVal));
+            return tw;
         }
         if (kind === 'thinking' || kind === 'reasoning') {
             var d = el('details', 'fam-fold');
             var n = sg && sg.text ? String(sg.text).length : 0;
-            d.appendChild(el('summary', '', (kind === 'thinking' ? '思考过程' : '推理过程') + '（' + n + ' 字）'));
+            var sig = sg && sg.signature ? String(sg.signature) : '';
+            var sum = el('summary', '', (kind === 'thinking' ? '思考过程' : '推理过程') + '（' + n + ' 字）'
+                + (sig ? ' · 已签名（' + sig.length + ' 字符）' : ''));
+            var cacheTag = renderCacheTag(sg);
+            if (cacheTag) sum.appendChild(cacheTag);
+            d.appendChild(sum);
             d.appendChild(el('div', 'fam-seg-text', sg && sg.text ? String(sg.text) : ''));
+            if (sig) {
+                var sd = el('details', 'fam-fold fam-sig');
+                sd.appendChild(el('summary', '', '签名（' + sig.length + ' 字符）'));
+                sd.appendChild(el('div', 'fam-seg-text', sig));
+                d.appendChild(sd);
+            }
             return d;
         }
         if (kind === 'tool_use') {
@@ -5392,6 +5432,8 @@ try {
             c.appendChild(el('span', 'fam-seg-label', '工具调用'));
             c.appendChild(el('code', 'fam-tool-name', (sg && sg.name) || ''));
             if (sg && sg.toolUseId) c.appendChild(el('span', 'fam-tool-id', sg.toolUseId));
+            var tuTag = renderCacheTag(sg);
+            if (tuTag) c.appendChild(tuTag);
             if (sg && sg.input !== undefined && sg.input !== null) {
                 var d2 = el('details', 'fam-fold');
                 d2.appendChild(el('summary', '', '参数'));
@@ -5403,7 +5445,10 @@ try {
         if (kind === 'tool_result') {
             var c2 = el('div', 'fam-seg fam-tool');
             c2.appendChild(el('span', 'fam-seg-label', '工具返回'));
+            if (sg && sg.isError) c2.appendChild(el('span', 'fam-seg-error', '错误'));
             if (sg && sg.toolUseId) c2.appendChild(el('span', 'fam-tool-id', sg.toolUseId));
+            var trTag = renderCacheTag(sg);
+            if (trTag) c2.appendChild(trTag);
             var content = sg && sg.content !== undefined && sg.content !== null ? sg.content : '';
             if (typeof content === 'string') {
                 if (content.length > 200) {
@@ -5423,6 +5468,8 @@ try {
             var c3 = el('div', 'fam-seg fam-tool');
             c3.appendChild(el('span', 'fam-seg-label', '图片'));
             if (sg && sg.name) c3.appendChild(el('span', 'fam-tool-id', sg.name));
+            var imgTag = renderCacheTag(sg);
+            if (imgTag) c3.appendChild(imgTag);
             if (sg && sg.url) c3.appendChild(el('div', 'fam-seg-text', String(sg.url)));
             return c3;
         }
@@ -7316,6 +7363,7 @@ try {
     window.__captureViewer = Object.assign(window.__captureViewer || {}, {
         buildHighlightedPre: buildHighlightedPre,
         mountVirtualText: mountVirtualText,
+        renderFamilyTimeline: renderFamilyTimeline,
     });
 
     if (ADMIN_MODE === 'config') {
