@@ -50,7 +50,7 @@
                 // 真实抓包（/share/iflow/capture）里的 Anthropic 请求恒带 output_config / thinking /
                 // metadata（Claude Code 等客户端）—— 同为顶层参数，进摘要卡，不得静默丢弃
                 params: ['temperature', 'max_tokens', 'top_p', 'stream',
-                    'output_config', 'thinking', 'metadata'] },
+                    'output_config', 'thinking', 'metadata', 'context_management'] },
             response: { id: 'id', model: 'model', content: 'content', stop: 'stop_reason',
                 usage: ['input_tokens', 'output_tokens'] },
         },
@@ -62,7 +62,7 @@
             usage: { input: 'prompt_tokens', output: 'completion_tokens', total: 'total_tokens' },
             stop: 'finish_reason', endEvent: '[DONE]',
             request: { messages: 'messages', tools: 'tools',
-                params: ['temperature', 'max_tokens', 'stream', 'response_format'] },
+                params: ['temperature', 'max_tokens', 'stream', 'response_format', 'stream_options'] },
             response: { id: 'id', model: 'model', choices: 'choices', stop: 'finish_reason',
                 usage: ['prompt_tokens', 'completion_tokens', 'total_tokens'] },
         },
@@ -259,6 +259,8 @@
         if (s.toolHasFunction || s.toolTypeIsFunction) return true;
         // 响应对象：object === 'chat.completion' 或 choices[] 里带 message
         if (s.topObject === 'chat.completion' || s.choicesHaveMessage) return true;
+        // OpenAI 错误体：顶层只有 error 对象（Anthropic 错误体还带 type/request_id，不会命中）
+        if (s.topKeys.size === 1 && s.topKeys.has('error')) return true;
         return false;
     }
 
@@ -377,6 +379,10 @@
             for (const x of v) {
                 if (typeof x === 'string') { parts.push(x); continue; }
                 if (x && typeof x === 'object') {
+                    if (x.type === 'tool_reference') {
+                        parts.push('[tool_reference]' + (x.tool_name ? ' ' + x.tool_name : ''));
+                        continue;
+                    }
                     if (typeof x.text === 'string') { parts.push(x.text); continue; }
                     parts.push('[' + (x.type || '内容') + ']');
                     continue;
@@ -663,7 +669,7 @@
                     case 'contentBlock': return ANTHROPIC_BLOCK_FIELDS;
                     case 'systemBlock': return ['type', 'text'];
                     case 'sourceObj': return ANTHROPIC_SOURCE_FIELDS;
-                    case 'tool': return ['name', 'description'];
+                    case 'tool': return ['name', 'description', 'defer_loading'];
                     default: return [];
                 }
             },
@@ -671,6 +677,9 @@
                 switch (c) {
                     case 'contentBlock': return ANTHROPIC_BLOCK_BLOBS;
                     case 'systemBlock': return ANTHROPIC_CACHE_BLOB;
+                    case 'message':
+                        // 真实抓包（wsl）：role=system 消息上带 output_config（与顶层同形）
+                        return { output_config: { name: 'outputConfig', parseString: false } };
                     case 'tool':
                         return { input_schema: { name: 'schema', parseString: true } };
                     default: return {};
@@ -725,11 +734,18 @@
                     if (b.cacheControl !== undefined) seg.cacheControl = b.cacheControl;
                     env.emitSegment(frame, seg);
                 } else if (c === 'tool') {
-                    env.pushTool({
+                    const tool = {
                         name: f.name === undefined ? '' : f.name,
                         description: f.description === undefined ? '' : f.description,
                         schema: b.schema === undefined ? null : b.schema,
-                    });
+                    };
+                    if (f.defer_loading !== undefined) tool.deferLoading = f.defer_loading === true;
+                    env.pushTool(tool);
+                } else if (c === 'message') {
+                    if (b.outputConfig !== undefined) {
+                        const blk = env.blockOf(frame);
+                        if (blk) blk.meta.outputConfig = b.outputConfig;
+                    }
                 }
             },
         },
@@ -1611,9 +1627,14 @@
                     case 'root':
                         if (key === 'choices') return 'choicesArray';
                         if (key === 'usage') return 'usage';
+                        if (key === 'error') return 'errorObj';
                         return null;
                     case 'choicesArray': return 'choice';
                     case 'choice': return key === 'message' ? 'choiceMessage' : null;
+                    case 'usage':
+                        if (key === 'prompt_tokens_details') return 'promptTokensDetails';
+                        if (key === 'completion_tokens_details') return 'completionTokensDetails';
+                        return null;
                     default: return chatItemCtx(parent, key);
                 }
             },
@@ -1625,7 +1646,11 @@
                     case 'contentBlock': return ['type', 'text', 'refusal'];
                     case 'toolCall': return ['id', 'type'];
                     case 'functionObj': return ['name', 'description'];
-                    case 'usage': return usageAliasKeys('openai-chat');
+                    case 'usage': return usageAliasKeys('openai-chat').concat([
+                        'prompt_cache_hit_tokens', 'prompt_cache_miss_tokens']);
+                    case 'promptTokensDetails': return ['cached_tokens', 'image_tokens', 'text_tokens'];
+                    case 'completionTokensDetails': return ['reasoning_tokens', 'text_tokens'];
+                    case 'errorObj': return ['type', 'message', 'param', 'code'];
                     default: return [];
                 }
             },
@@ -1636,7 +1661,19 @@
                 }
                 return {};
             },
-            mergeOnClose: function (c) { return c === 'functionObj'; },
+            mergeOnClose: function (c) {
+                return c === 'functionObj' || c === 'promptTokensDetails' || c === 'completionTokensDetails';
+            },
+            // 嵌套 usage 明细字段合并进 usage 后可能重名（prompt/completion 都有 text_tokens）
+            scalarRename: function (c) {
+                if (c === 'promptTokensDetails') {
+                    return { cached_tokens: 'prompt_cached_tokens', image_tokens: 'prompt_image_tokens', text_tokens: 'prompt_text_tokens' };
+                }
+                if (c === 'completionTokensDetails') {
+                    return { reasoning_tokens: 'reasoning_tokens', text_tokens: 'completion_text_tokens' };
+                }
+                return null;
+            },
             onScalar: function (env, frame, key, ev) {
                 const c = frame.ctx;
                 if (c === 'root') {
@@ -1692,6 +1729,13 @@
                     });
                 } else if (c === 'usage') {
                     env.emitUsage(f, 'openai-chat');
+                } else if (c === 'errorObj') {
+                    if (f.type !== undefined && f.type !== '') env.summary('错误类型', f.type, 'error');
+                    if (f.message !== undefined) {
+                        env.summary('错误信息', clipText(String(f.message), 300), 'error');
+                    }
+                    if (f.param !== undefined && f.param !== '') env.summary('参数', f.param, 'error');
+                    if (f.code !== undefined && f.code !== '') env.summary('错误码', f.code, 'error');
                 }
             },
         },
@@ -1853,6 +1897,33 @@
             if (fields.web_search_requests !== undefined) {
                 builder.pushSummary(summaryEntry('Web 搜索请求',
                     usageText(fields.web_search_requests), 'serverToolUse'));
+            }
+            // OpenAI Chat usage 明细（wsl 抓包里的 DeepSeek/newAPI 形态）：缓存命中/未命中、
+            // 推理 token、文本输入/输出 token、图片输入 token —— 同 Anthropic 明细一并成徽标
+            if (fields.prompt_cached_tokens !== undefined || fields.prompt_cache_hit_tokens !== undefined) {
+                const cached = fields.prompt_cached_tokens !== undefined
+                    ? fields.prompt_cached_tokens : fields.prompt_cache_hit_tokens;
+                builder.pushSummary(summaryEntry('缓存命中 Token', usageText(cached), 'usageCacheRead'));
+            }
+            if (fields.prompt_cache_miss_tokens !== undefined) {
+                builder.pushSummary(summaryEntry('缓存未命中 Token',
+                    usageText(fields.prompt_cache_miss_tokens), 'usageCacheMiss'));
+            }
+            if (fields.reasoning_tokens !== undefined) {
+                builder.pushSummary(summaryEntry('推理 Token',
+                    usageText(fields.reasoning_tokens), 'usageThinking'));
+            }
+            if (fields.completion_text_tokens !== undefined) {
+                builder.pushSummary(summaryEntry('文本输出 Token',
+                    usageText(fields.completion_text_tokens), 'usageText'));
+            }
+            if (fields.prompt_text_tokens !== undefined) {
+                builder.pushSummary(summaryEntry('文本输入 Token',
+                    usageText(fields.prompt_text_tokens), 'usageText'));
+            }
+            if (fields.prompt_image_tokens !== undefined) {
+                builder.pushSummary(summaryEntry('图片输入 Token',
+                    usageText(fields.prompt_image_tokens), 'usageImage'));
             }
         };
 

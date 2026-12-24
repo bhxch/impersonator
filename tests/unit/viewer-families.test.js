@@ -1524,3 +1524,110 @@ test('Anthropic usage:cache_creation_input_tokens 与 cache_creation 明细进�
     assert.strictEqual(byLabel['缓存写入明细'].value, '5m 10 / 1h 20');
     assert.strictEqual(byLabel['缓存写入明细'].kind, 'usageCacheWrite');
 });
+
+// ---- wsl 真实抓包补齐：Anthropic/Chat 两侧新字段 ----
+
+test('wsl 形态:Anthropic 请求 context_management / defer_loading / 消息级 output_config / tool_reference', () => {
+    const ir = parseRequestFamily('anthropic', JSON.stringify({
+        model: 'claude-opus-5-5',
+        max_tokens: 128000,
+        context_management: { edits: [{ type: 'clear_thinking_20251015', keep: 'all' }] },
+        tools: [
+            { name: 'ToolSearch', description: 'search tools', input_schema: { type: 'object' }, defer_loading: true },
+            { name: 'Bash', description: 'run', input_schema: { type: 'object' } },
+        ],
+        messages: [
+            {
+                role: 'system',
+                content: 'The following deferred tools are now available...',
+                output_config: { effort: 'max' },
+            },
+            {
+                role: 'user',
+                content: [{
+                    type: 'tool_result',
+                    tool_use_id: 'call_1',
+                    content: [
+                        { type: 'tool_reference', tool_name: 'mcp__alibaba_cloud_observability__sls_execute_sql' },
+                        { type: 'tool_reference', tool_name: 'mcp__cc-tools__cc_sls_log_query' },
+                    ],
+                }],
+            },
+        ],
+    }));
+    const byLabel = Object.fromEntries(ir.summary.map(s => [s.label, s]));
+    assert.deepStrictEqual(byLabel.context_management, {
+        label: 'context_management',
+        value: '{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]}',
+        kind: 'param',
+    });
+    assert.strictEqual(ir.tools[0].deferLoading, true);
+    assert.ok(!('deferLoading' in ir.tools[1]), '未带 defer_loading 的工具不产生该键');
+    assert.deepStrictEqual(ir.blocks[0].meta.outputConfig, { effort: 'max' });
+    const toolRes = ir.blocks[1].segments[0];
+    assert.match(toolRes.content, /\[tool_reference\] mcp__alibaba_cloud_observability__sls_execute_sql/);
+    assert.match(toolRes.content, /\[tool_reference\] mcp__cc-tools__cc_sls_log_query/);
+});
+
+test('wsl 形态:OpenAI Chat 请求 stream_options 进摘要卡', () => {
+    const ir = parseRequestFamily('openai-chat', JSON.stringify({
+        model: 'deepseek-v4.1-flash',
+        stream: true,
+        stream_options: { include_usage: true },
+        messages: [{ role: 'user', content: 'hi' }],
+    }));
+    const byLabel = Object.fromEntries(ir.summary.map(s => [s.label, s]));
+    assert.deepStrictEqual(byLabel.stream_options, {
+        label: 'stream_options',
+        value: '{"include_usage":true}',
+        kind: 'param',
+    });
+});
+
+test('wsl 形态:OpenAI Chat 响应 usage 嵌套明细进摘要卡', () => {
+    const ir = parseResponseFamily('openai-chat', JSON.stringify({
+        id: 'c1', model: 'deepseek', object: 'chat.completion',
+        choices: [{ index: 0, message: { role: 'assistant', content: '答' }, finish_reason: 'stop' }],
+        usage: {
+            prompt_tokens: 139194,
+            completion_tokens: 1664,
+            total_tokens: 140858,
+            prompt_cache_hit_tokens: 138496,
+            prompt_cache_miss_tokens: 698,
+            prompt_tokens_details: { cached_tokens: 138496, image_tokens: 0, text_tokens: 139194 },
+            completion_tokens_details: { reasoning_tokens: 1212, text_tokens: 452 },
+        },
+    }));
+    const byLabel = Object.fromEntries(ir.summary.map(s => [s.label, s]));
+    assert.strictEqual(byLabel.Token.value, '139194 → 1664');
+    assert.strictEqual(byLabel['Token 合计'].value, '140858');
+    assert.strictEqual(byLabel['缓存命中 Token'].value, '138496');
+    assert.strictEqual(byLabel['缓存命中 Token'].kind, 'usageCacheRead');
+    assert.strictEqual(byLabel['缓存未命中 Token'].value, '698');
+    assert.strictEqual(byLabel['缓存未命中 Token'].kind, 'usageCacheMiss');
+    assert.strictEqual(byLabel['推理 Token'].value, '1212');
+    assert.strictEqual(byLabel['推理 Token'].kind, 'usageThinking');
+    assert.strictEqual(byLabel['文本输出 Token'].value, '452');
+    assert.strictEqual(byLabel['文本输出 Token'].kind, 'usageText');
+    assert.strictEqual(byLabel['文本输入 Token'].value, '139194');
+    assert.strictEqual(byLabel['图片输入 Token'].value, '0');
+});
+
+test('wsl 形态:OpenAI Chat 错误响应体可识别并解析出错误摘要', () => {
+    const errText = JSON.stringify({
+        error: {
+            message: 'Invalid URL (POST /v1/messages/count_tokens)',
+            type: 'invalid_request_error',
+            param: '',
+            code: '',
+        },
+    });
+    assert.strictEqual(detectFamily(errText), 'openai-chat');
+    const ir = parseResponseFamily('openai-chat', errText);
+    assert.deepStrictEqual(ir.blocks, []);
+    const byLabel = Object.fromEntries(ir.summary.map(s => [s.label, s]));
+    assert.deepStrictEqual(byLabel['错误类型'], { label: '错误类型', value: 'invalid_request_error', kind: 'error' });
+    assert.strictEqual(byLabel['错误信息'].value, 'Invalid URL (POST /v1/messages/count_tokens)');
+    assert.ok(!('错误码' in byLabel), '空字符串 code 不出错误码徽标');
+    assert.ok(!('参数' in byLabel), '空字符串 param 不出参数徽标');
+});
