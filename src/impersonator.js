@@ -1583,6 +1583,16 @@ const server = http.createServer(async (req, res) => {
         if (mapping && mapping.target_model && bodyJson.model) bodyJson.model = mapping.target_model;
     }
 
+    // count_tokens 在转换端点没有 OpenAI 等价端点：本地按 message_start 占位同口径估算
+    // 并返回 Anthropic count_tokens 形状（wsl 抓包实测原实现会把 /messages/count_tokens
+    // 原样发给 OpenAI 上游吃 404）
+    if (needsConversion && pathname.endsWith('/messages/count_tokens')) {
+        const inputTokens = converter.estimateInputTokens(bodyJson || {});
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ input_tokens: inputTokens }));
+        return;
+    }
+
     if (needsConversion && bodyJson) {
         // 估算 input tokens（纳入 system/messages/tools），仅作 message_start 占位，
         // 真实值随后由 stream_options.include_usage 在 message_delta 回补

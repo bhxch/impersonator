@@ -214,6 +214,27 @@ describe('代理转发主链路 · 协议转换端到端(客户端 Anthropic ⇄
         })), 'Content-Length 不应等于原始 Anthropic 正文长度');
     });
 
+    it('count_tokens:转换端点本地估算响应,不转发上游(不再 404)', async () => {
+        const beforeCount = mockJson.requests().length;
+        const body = {
+            model: 'claude-x',
+            messages: [{ role: 'user', content: [{ type: 'text', text: 'hello count_tokens' }] }],
+            tools: [{ name: 't', description: 'd', input_schema: { type: 'object' } }],
+        };
+        const res = await fetch(`${svc.baseUrl}/ai/v1/messages/count_tokens`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+        });
+        assert.equal(res.status, 200, '转换端点应本地响应 count_tokens,而非把路径发给 OpenAI 上游吃 404');
+        assert.match(res.headers.get('content-type') || '', /^application\/json/);
+        const out = await res.json();
+        assert.deepEqual(Object.keys(out), ['input_tokens'], 'Anthropic count_tokens 响应形状');
+        assert.equal(out.input_tokens, require('../../src/converter').estimateInputTokens(body),
+            '输入 token 采用与 message_start 占位同口径的估算');
+        assert.equal(mockJson.requests().length, beforeCount, '不应向上游转发 count_tokens 请求');
+    });
+
     it('流式全链:客户端收到 Anthropic 形态事件流,不含上游 OpenAI 原始 chunk', async () => {
         const beforeCount = mockSse.requests().length;
 
