@@ -1407,3 +1407,106 @@ describe('createAnthropicStreamTransformer — 并行 tool_calls index 隔离', 
         assert.equal(argsByIndex[idxB], '{"y":2}', 'call_b 的参数不得混入 call_a 的片段');
     });
 });
+
+describe('借鉴 APISIX：thinking/effort、metadata.user_id、output_config.format', () => {
+    const { convertAnthropicToOpenaiRequest, buildAnthropicUsage } = converter;
+
+    it('thinking.type=adaptive 时把 output_config.effort 原样映射为 reasoning_effort', () => {
+        const out = convertAnthropicToOpenaiRequest({
+            model: 'claude-x',
+            thinking: { type: 'adaptive', display: 'updates' },
+            output_config: { effort: 'max' },
+            messages: [{ role: 'user', content: 'hi' }],
+        });
+        assert.equal(out.reasoning_effort, 'max');
+    });
+
+    it('thinking.type=adaptive 且缺 effort 时默认 reasoning_effort=medium', () => {
+        const out = convertAnthropicToOpenaiRequest({
+            model: 'claude-x',
+            thinking: { type: 'adaptive' },
+            messages: [{ role: 'user', content: 'hi' }],
+        });
+        assert.equal(out.reasoning_effort, 'medium');
+    });
+
+    it('thinking.type=enabled 按 budget_tokens 分档（与 APISIX 一致）', () => {
+        const cases = [[5000, 'high'], [2048, 'medium'], [1024, 'low'], [500, 'minimal']];
+        for (const [budget, expected] of cases) {
+            const out = convertAnthropicToOpenaiRequest({
+                model: 'claude-x',
+                thinking: { type: 'enabled', budget_tokens: budget },
+                messages: [{ role: 'user', content: 'hi' }],
+            });
+            assert.equal(out.reasoning_effort, expected, `budget ${budget}`);
+        }
+        const disabled = convertAnthropicToOpenaiRequest({
+            model: 'claude-x',
+            thinking: { type: 'disabled' },
+            output_config: { effort: 'max' },
+            messages: [{ role: 'user', content: 'hi' }],
+        });
+        assert.ok(!('reasoning_effort' in disabled), 'disabled 不输出 reasoning_effort');
+    });
+
+    it('metadata.user_id 映射为 OpenAI 顶层 user', () => {
+        const out = convertAnthropicToOpenaiRequest({
+            model: 'claude-x',
+            metadata: { user_id: 'user-abc-123', other: 'ignored' },
+            messages: [{ role: 'user', content: 'hi' }],
+        });
+        assert.equal(out.user, 'user-abc-123');
+        assert.ok(!('metadata' in out));
+    });
+
+    it('output_config.format(json_schema) 映射为 response_format，并规范化 strict schema', () => {
+        const out = convertAnthropicToOpenaiRequest({
+            model: 'claude-x',
+            output_config: {
+                effort: 'high',
+                format: {
+                    type: 'json_schema',
+                    schema: {
+                        type: 'object',
+                        properties: {
+                            zeta: { type: 'object', properties: { b: { type: 'string' }, a: { type: 'number' } } },
+                            alpha: { type: 'string' },
+                        },
+                    },
+                },
+            },
+            messages: [{ role: 'user', content: 'hi' }],
+        });
+        assert.equal(out.response_format.type, 'json_schema');
+        assert.equal(out.response_format.json_schema.name, 'structured_output');
+        assert.equal(out.response_format.json_schema.strict, true);
+        const schema = out.response_format.json_schema.schema;
+        assert.equal(schema.additionalProperties, false);
+        assert.deepEqual(schema.required, ['alpha', 'zeta']);
+        assert.equal(schema.properties.zeta.additionalProperties, false);
+        assert.deepEqual(schema.properties.zeta.required, ['a', 'b']);
+    });
+
+    it('顶层 output_format(beta) 优先于 output_config.format', () => {
+        const out = convertAnthropicToOpenaiRequest({
+            model: 'claude-x',
+            output_format: { type: 'json_schema', schema: { type: 'object', properties: { beta: { type: 'string' } } } },
+            output_config: { format: { type: 'json_schema', schema: { type: 'object', properties: { gamma: { type: 'string' } } } } },
+            messages: [{ role: 'user', content: 'hi' }],
+        });
+        assert.deepEqual(out.response_format.json_schema.schema.required, ['beta']);
+    });
+
+    it('usage 缓存字段兼容 DeepSeek prompt_cache_hit_tokens 与多种 cache_creation 别名', () => {
+        assert.deepEqual(buildAnthropicUsage({
+            prompt_tokens: 100, completion_tokens: 7,
+            prompt_cache_hit_tokens: 80,
+            prompt_tokens_details: { cache_write_tokens: 15 },
+        }), {
+            input_tokens: 5,
+            cache_creation_input_tokens: 15,
+            cache_read_input_tokens: 80,
+            output_tokens: 7,
+        });
+    });
+});

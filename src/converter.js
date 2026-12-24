@@ -227,13 +227,42 @@ const STATUS_ERROR_MAP = {
  * Naively assigning prompt_tokens -> input_tokens double-counts the cache part.
  * Ref: https://github.com/QuantumNous/new-api/issues/4395
  */
+// 借鉴 APISIX openai-chat 的缓存口径：Details 优先，兼容 DeepSeek 的
+// prompt_cache_hit_tokens，以及多种厂商的 cache_creation 别名。
+const CACHE_CREATION_DETAIL_KEYS = [
+    'cache_creation_tokens', 'cache_write_tokens', 'cache_creation_input_tokens'
+];
+
+function cacheReadTokens(oaiUsage) {
+    if (!oaiUsage || typeof oaiUsage !== 'object') return 0;
+    const details = oaiUsage.prompt_tokens_details;
+    if (details && typeof details === 'object' && typeof details.cached_tokens === 'number') {
+        return details.cached_tokens;
+    }
+    if (typeof oaiUsage.prompt_cache_hit_tokens === 'number') {
+        return oaiUsage.prompt_cache_hit_tokens;
+    }
+    return 0;
+}
+
+function cacheCreationTokens(oaiUsage) {
+    if (!oaiUsage || typeof oaiUsage !== 'object') return 0;
+    const top = oaiUsage.cache_creation_input_tokens;
+    if (typeof top === 'number' && top > 0) return top;
+    const details = oaiUsage.prompt_tokens_details;
+    if (details && typeof details === 'object') {
+        for (const key of CACHE_CREATION_DETAIL_KEYS) {
+            const v = details[key];
+            if (typeof v === 'number' && v > 0) return v;
+        }
+    }
+    return 0;
+}
+
 function buildAnthropicUsage(oaiUsage) {
     const promptTokens = oaiUsage?.prompt_tokens || 0;
-    const details = oaiUsage?.prompt_tokens_details || {};
-    const cacheRead = details.cached_tokens || 0;
-    // cache_creation may live under prompt_tokens_details (OpenAI) or at top-level
-    // (some compatible upstreams), tolerate both.
-    const cacheCreation = details.cache_creation_input_tokens || oaiUsage?.cache_creation_input_tokens || 0;
+    const cacheRead = cacheReadTokens(oaiUsage);
+    const cacheCreation = cacheCreationTokens(oaiUsage);
     return {
         input_tokens: Math.max(0, promptTokens - cacheRead - cacheCreation),
         cache_creation_input_tokens: cacheCreation,
@@ -617,6 +646,56 @@ function convertOpenaiErrorToAnthropic(openaiError, statusCode) {
     return { type: 'error', error: { type: errorType, message } };
 }
 
+// 借鉴 APISIX：thinking → OpenAI reasoning_effort
+// adaptive 的深度由 output_config.effort 决定（原样转发；缺省 medium）；
+// enabled 按 budget_tokens 分档；disabled/其它不出字段。
+const ADAPTIVE_DEFAULT_EFFORT = 'medium';
+const EFFORT_LOW_BUDGET = 1024;
+const EFFORT_MEDIUM_BUDGET = 2048;
+const EFFORT_HIGH_BUDGET = 4096;
+
+function convertThinkingConfig(thinking, outputConfig) {
+    if (!thinking || typeof thinking !== 'object' || Array.isArray(thinking)) return null;
+    if (thinking.type === 'adaptive') {
+        if (outputConfig && typeof outputConfig === 'object'
+                && typeof outputConfig.effort === 'string' && outputConfig.effort !== '') {
+            return outputConfig.effort;
+        }
+        return ADAPTIVE_DEFAULT_EFFORT;
+    }
+    if (thinking.type !== 'enabled') return null;
+    const budget = typeof thinking.budget_tokens === 'number' ? thinking.budget_tokens : 0;
+    if (budget >= EFFORT_HIGH_BUDGET) return 'high';
+    if (budget >= EFFORT_MEDIUM_BUDGET) return 'medium';
+    if (budget >= EFFORT_LOW_BUDGET) return 'low';
+    return 'minimal';
+}
+
+// 借鉴 APISIX：structured outputs 映射为 OpenAI response_format(json_schema, strict)
+// OpenAI strict 模式要求每个 object 的 additionalProperties=false 且所有属性
+// 都列进 required（递归处理 items / anyOf / oneOf / allOf / $defs / definitions）。
+function normalizeStrictSchema(schema) {
+    if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return;
+    if (schema.type === 'object' && schema.properties && typeof schema.properties === 'object'
+            && !Array.isArray(schema.properties)) {
+        schema.additionalProperties = false;
+        const names = Object.keys(schema.properties).sort();
+        for (const name of names) normalizeStrictSchema(schema.properties[name]);
+        schema.required = names;
+    }
+    normalizeStrictSchema(schema.items);
+    for (const key of ['anyOf', 'oneOf', 'allOf']) {
+        if (Array.isArray(schema[key])) {
+            for (const sub of schema[key]) normalizeStrictSchema(sub);
+        }
+    }
+    for (const key of ['$defs', 'definitions']) {
+        if (schema[key] && typeof schema[key] === 'object' && !Array.isArray(schema[key])) {
+            for (const name of Object.keys(schema[key])) normalizeStrictSchema(schema[key][name]);
+        }
+    }
+}
+
 /**
  * Convert a full Anthropic API request body to OpenAI format.
  */
@@ -634,10 +713,10 @@ function convertAnthropicToOpenaiRequest(anthropicBody) {
     messages.push(...convertedMessages);
 
     // Build OpenAI request body
-    // 取舍：thinking / cache_control / context_management / metadata / tools[].defer_loading /
-    // output_config.effort 等 Anthropic 专属字段没有可靠的 OpenAI Chat 等价字段，不转发
-    // （部分 OpenAI 兼容后端会拒绝未知参数；强行映射 reasoning_effort 也有 400 风险）。
-    // defer_loading 的工具定义本身仍完整转成 OpenAI function tools；渲染端仍展示原值。
+    // 取舍：cache_control / context_management / metadata（除 user_id）/ tools[].defer_loading
+    // 等 Anthropic 专属字段没有可靠的 OpenAI Chat 等价字段，不转发。
+    // 借鉴 APISIX：thinking(+output_config.effort) → reasoning_effort；
+    // metadata.user_id → user；output_format / output_config.format → response_format。
     const openaiBody = { model: anthropicBody.model, messages };
 
     if (anthropicBody.max_tokens !== undefined) openaiBody.max_tokens = anthropicBody.max_tokens;
@@ -647,6 +726,40 @@ function convertAnthropicToOpenaiRequest(anthropicBody) {
     // 流式请求要求上游在末尾 chunk 返回真实 usage，供 message_delta 回补
     if (anthropicBody.stream) openaiBody.stream_options = { include_usage: true };
     if (anthropicBody.stop_sequences) openaiBody.stop = anthropicBody.stop_sequences;
+
+    // thinking → reasoning_effort（adaptive 取 output_config.effort，enabled 按 budget 分档）
+    if (anthropicBody.thinking) {
+        const effort = convertThinkingConfig(anthropicBody.thinking, anthropicBody.output_config);
+        if (effort) openaiBody.reasoning_effort = effort;
+    }
+
+    // structured outputs：output_format(beta) 优先于 output_config.format
+    let outputFormat = anthropicBody.output_format;
+    if (!outputFormat || typeof outputFormat !== 'object' || Array.isArray(outputFormat)
+            || Object.keys(outputFormat).length === 0) {
+        outputFormat = anthropicBody.output_config && typeof anthropicBody.output_config === 'object'
+            ? anthropicBody.output_config.format : undefined;
+    }
+    if (outputFormat && typeof outputFormat === 'object' && outputFormat.type === 'json_schema'
+            && outputFormat.schema && typeof outputFormat.schema === 'object'
+            && Object.keys(outputFormat.schema).length > 0) {
+        const schema = JSON.parse(JSON.stringify(outputFormat.schema));
+        normalizeStrictSchema(schema);
+        openaiBody.response_format = {
+            type: 'json_schema',
+            json_schema: {
+                name: 'structured_output',
+                schema,
+                strict: true
+            }
+        };
+    }
+
+    // metadata.user_id → user（APISIX 同口径；其余 metadata 字段不转发）
+    if (anthropicBody.metadata && typeof anthropicBody.metadata === 'object'
+            && typeof anthropicBody.metadata.user_id === 'string') {
+        openaiBody.user = anthropicBody.metadata.user_id;
+    }
 
     const tools = convertAnthropicTools(anthropicBody.tools);
     if (tools) openaiBody.tools = tools;
