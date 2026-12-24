@@ -1275,3 +1275,135 @@ describe('createModelRewriteStream', () => {
         assert.equal(parsed.content, filler);
     });
 });
+
+describe('wsl 真实抓包补齐：请求转换保真', () => {
+    const { convertAnthropicMessages, convertAnthropicToOpenaiRequest } = converter;
+
+    it('messages 里的 role=system 消息不得丢弃（按原位置转成 system 消息）', () => {
+        const result = convertAnthropicMessages([
+            { role: 'system', content: 'SessionStart hook context' },
+            { role: 'user', content: 'hi' },
+            { role: 'system', content: [{ type: 'text', text: '规则一' }, { type: 'text', text: '规则二' }] },
+        ]);
+        assert.deepEqual(result, [
+            { role: 'system', content: 'SessionStart hook context' },
+            { role: 'user', content: 'hi' },
+            { role: 'system', content: '规则一\n规则二' },
+        ]);
+    });
+
+    it('完整请求：顶层 system 与 messages 里的 system 消息都在', () => {
+        const out = convertAnthropicToOpenaiRequest({
+            model: 'claude-x',
+            system: [{ type: 'text', text: '顶层规则' }],
+            messages: [
+                { role: 'system', content: 'SessionStart 注入' },
+                { role: 'user', content: 'hello' },
+            ],
+        });
+        assert.deepEqual(out.messages.map(m => m.role), ['system', 'system', 'user']);
+        assert.deepEqual(out.messages.map(m => m.content), ['顶层规则', 'SessionStart 注入', 'hello']);
+    });
+
+    it('tool_result.content 里的 tool_reference 块保留工具名（不再变成空串）', () => {
+        const result = convertAnthropicMessages([
+            {
+                role: 'user',
+                content: [{
+                    type: 'tool_result',
+                    tool_use_id: 'call_1',
+                    content: [
+                        { type: 'tool_reference', tool_name: 'mcp__a__one' },
+                        { type: 'tool_reference', tool_name: 'mcp__b__two' },
+                    ],
+                }],
+            },
+        ]);
+        assert.equal(result[0].role, 'tool');
+        assert.equal(result[0].content, '[tool_reference] mcp__a__one\n[tool_reference] mcp__b__two');
+    });
+
+    it('tool_result.content 混合 text 与 tool_reference 时保持原顺序', () => {
+        const result = convertAnthropicMessages([
+            {
+                role: 'user',
+                content: [{
+                    type: 'tool_result',
+                    tool_use_id: 'call_2',
+                    content: [
+                        { type: 'text', text: 'Found tools:' },
+                        { type: 'tool_reference', tool_name: 'mcp__a__one' },
+                    ],
+                }],
+            },
+        ]);
+        assert.equal(result[0].content, 'Found tools:\n[tool_reference] mcp__a__one');
+    });
+
+    it('tool_result.is_error=true 在发给上游的内容中保留错误标记', () => {
+        const result = convertAnthropicMessages([
+            {
+                role: 'user',
+                content: [
+                    { type: 'tool_result', tool_use_id: 'c1', is_error: true, content: 'Exit code 1\nboom' },
+                    { type: 'tool_result', tool_use_id: 'c2', is_error: false, content: 'ok' },
+                ],
+            },
+        ]);
+        assert.equal(result[0].content, '[tool_error]\nExit code 1\nboom');
+        assert.equal(result[1].content, 'ok');
+    });
+});
+
+describe('createAnthropicStreamTransformer — 并行 tool_calls index 隔离', () => {
+    const { Readable } = require('stream');
+
+    async function collectStream(readable) {
+        const chunks = [];
+        for await (const chunk of readable) chunks.push(chunk.toString());
+        return chunks.join('');
+    }
+
+    function parseSSEEvents(raw) {
+        const events = [];
+        for (const block of raw.split('\n\n').filter(b => b.trim())) {
+            let eventType = 'message', data = '';
+            for (const line of block.split('\n')) {
+                if (line.startsWith('event: ')) eventType = line.slice(7);
+                if (line.startsWith('data: ')) data = line.slice(6);
+            }
+            if (data) events.push({ event: eventType, data: JSON.parse(data) });
+        }
+        return events;
+    }
+
+    const makeSSE = d => `data: ${JSON.stringify(d)}\n\n`;
+
+    it('上游按 index 交错发两个 tool_call 的参数时，各自归到对应的 content block', async () => {
+        const chunks = [
+            { choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_a', type: 'function', function: { name: 'fa', arguments: '{"x":' } }] } }] },
+            { choices: [{ delta: { tool_calls: [{ index: 1, id: 'call_b', type: 'function', function: { name: 'fb', arguments: '{"y":' } }] } }] },
+            { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '1}' } }] } }] },
+            { choices: [{ delta: { tool_calls: [{ index: 1, function: { arguments: '2}' } }] } }] },
+            { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+        ];
+        const input = Readable.from(chunks.map(makeSSE));
+        const output = await collectStream(input.pipe(converter.createAnthropicStreamTransformer('gpt-4', 10)));
+        const events = parseSSEEvents(output);
+
+        const starts = events.filter(e => e.event === 'content_block_start' && e.data.content_block.type === 'tool_use');
+        assert.equal(starts.length, 2, '两个工具调用应各开一个 content block');
+        assert.deepEqual(starts.map(s => s.data.content_block.name), ['fa', 'fb']);
+
+        const argsByIndex = {};
+        for (const e of events) {
+            if (e.event !== 'content_block_delta') continue;
+            if (e.data.delta.type !== 'input_json_delta') continue;
+            argsByIndex[e.data.index] = (argsByIndex[e.data.index] || '') + e.data.delta.partial_json;
+        }
+        const idxA = starts[0].data.index;
+        const idxB = starts[1].data.index;
+        assert.equal(argsByIndex[idxA], '{"x":1}', 'call_a 的参数不得混入 call_b 的片段');
+        assert.equal(argsByIndex[idxB], '{"y":2}', 'call_b 的参数不得混入 call_a 的片段');
+    });
+});

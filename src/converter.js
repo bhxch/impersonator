@@ -74,16 +74,53 @@ function convertAssistantContent(content) {
 
 /**
  * Extract text from tool_result content (string or content blocks).
+ * 非 text 块不得静默丢弃：tool_reference 带工具名（Claude Code deferred tools /
+ * ToolSearch 的真实形态），见 wsl 抓包；其它未知块给类型占位。
  */
 function extractToolResultContent(content) {
     if (typeof content === 'string') return content;
     if (Array.isArray(content)) {
-        return content
-            .filter(b => b.type === 'text')
-            .map(b => b.text)
-            .join('');
+        const parts = [];
+        for (const b of content) {
+            if (typeof b === 'string') { parts.push(b); continue; }
+            if (b && typeof b === 'object') {
+                if (b.type === 'text' && typeof b.text === 'string') { parts.push(b.text); continue; }
+                if (b.type === 'tool_reference') {
+                    parts.push('[tool_reference]' + (b.tool_name ? ' ' + b.tool_name : ''));
+                    continue;
+                }
+                if (typeof b.text === 'string') { parts.push(b.text); continue; }
+                parts.push('[' + (b.type || '内容') + ']');
+                continue;
+            }
+            parts.push(String(b));
+        }
+        return parts.join('\n');
     }
     return String(content);
+}
+
+/**
+ * 系统提示内容（顶层 system 或 messages[] 里的 role=system 消息）→ 纯文本。
+ * 真实抓包（wsl）里 Anthropic 请求的 messages[] 含 role=system 消息，内容通常为
+ * 字符串或 text 块数组；OpenAI Chat 支持 role=system 消息，不能丢。
+ */
+function anthropicSystemText(content) {
+    if (typeof content === 'string') return content;
+    if (Array.isArray(content)) {
+        return content
+            .filter(b => b && b.type === 'text')
+            .map(b => (typeof b.text === 'string' ? b.text : ''))
+            .join('\n');
+    }
+    if (content === null || content === undefined) return '';
+    return String(content);
+}
+
+function toolResultContentForUpstream(tr) {
+    const content = extractToolResultContent(tr.content);
+    // OpenAI tool 消息没有 is_error 字段：用前缀保留错误语义（抓包有 1603 个 is_error=true）
+    return tr.is_error === true ? '[tool_error]\n' + content : content;
 }
 
 /**
@@ -106,7 +143,7 @@ function convertAnthropicMessages(messages) {
                     result.push({
                         role: 'tool',
                         tool_call_id: tr.tool_use_id,
-                        content: extractToolResultContent(tr.content)
+                        content: toolResultContentForUpstream(tr)
                     });
                 }
 
@@ -123,6 +160,10 @@ function convertAnthropicMessages(messages) {
             const openaiMsg = { role: 'assistant', content: text };
             if (tool_calls) openaiMsg.tool_calls = tool_calls;
             result.push(openaiMsg);
+        } else if (msg.role === 'system') {
+            // Anthropic 的 messages[] 在真实流量里也会带 role=system（Claude Code 的
+            // SessionStart 注入 / system-reminder 等）→ 按原位置保留为 OpenAI system 消息
+            result.push({ role: 'system', content: anthropicSystemText(msg.content) });
         }
     }
     return result;
@@ -274,16 +315,36 @@ function createAnthropicStreamTransformer(model, inputTokens) {
     let pendingStopReason = null;  // finish_reason 暂存，延迟到 usage chunk/[DONE]/flush 再结束
     let tail = EMPTY_BUF;
 
-    // 结束流：发 content_block_stop(若有未关闭块) + message_delta(真实 usage) + message_stop。
+    // 并行 tool_calls 按上游 tc.index 隔离（真实抓包 255 条流多 tool_calls；上游通常
+    // 逐个连续发送，但按 index 交错发参数时不能串块）：tc.index → { blockIndex, args }
+    const toolBlocks = new Map();
+    const openBlocks = new Set(); // 尚未发 content_block_stop 的 Anthropic 内容块下标
+
+    function closeBlock(stream, index) {
+        if (!openBlocks.delete(index)) return;
+        stream.push(formatSSE('content_block_stop', { type: 'content_block_stop', index }));
+    }
+
+    function closeAllOpenBlocks(stream) {
+        const idxs = Array.from(openBlocks).sort((a, b) => a - b);
+        for (const idx of idxs) closeBlock(stream, idx);
+        openBlocks.clear();
+        currentBlockType = null;
+    }
+
+    function toolArgsComplete(raw) {
+        if (!raw) return true; // 无参数（或空串）视为已完成
+        try { JSON.parse(raw); return true; } catch { return false; }
+    }
+
+    // 结束流：发 content_block_stop(所有未关闭块) + message_delta(真实 usage) + message_stop。
     // 刻意延迟到此处(而非 finish_reason 时)是为了纳入 OpenAI stream_options.include_usage
     // 在末尾 chunk 返回的真实 usage(prompt_tokens / completion_tokens / cached_tokens)，
     // 让官方 SDK 能在 message_delta 拿到准确的 input/output tokens。
     function finalize(stream, stopReason) {
         if (streamDone) return;
         streamDone = true;
-        if (contentBlockIndex >= 0) {
-            stream.push(formatSSE('content_block_stop', { type: 'content_block_stop', index: contentBlockIndex }));
-        }
+        closeAllOpenBlocks(stream);
         // 有真实 usage 则用(并扣除缓存)，否则退回到 delta 块计数累加值
         const usage = upstreamUsage ? buildAnthropicUsage(upstreamUsage) : { output_tokens: outputTokens };
         stream.push(formatSSE('message_delta', {
@@ -342,11 +403,10 @@ function createAnthropicStreamTransformer(model, inputTokens) {
             const reasoningText = delta.reasoning_content || delta.reasoning;
             if (reasoningText) {
                 if (currentBlockType !== 'thinking') {
-                    if (contentBlockIndex >= 0) {
-                        stream.push(formatSSE('content_block_stop', { type: 'content_block_stop', index: contentBlockIndex }));
-                    }
+                    closeAllOpenBlocks(stream);
                     contentBlockIndex++;
                     currentBlockType = 'thinking';
+                    openBlocks.add(contentBlockIndex);
                     stream.push(formatSSE('content_block_start', {
                         type: 'content_block_start', index: contentBlockIndex,
                         content_block: { type: 'thinking', thinking: '' }
@@ -361,11 +421,10 @@ function createAnthropicStreamTransformer(model, inputTokens) {
 
             if (delta.content != null && delta.content !== '') {
                 if (currentBlockType !== 'text') {
-                    if (contentBlockIndex >= 0) {
-                        stream.push(formatSSE('content_block_stop', { type: 'content_block_stop', index: contentBlockIndex }));
-                    }
+                    closeAllOpenBlocks(stream);
                     contentBlockIndex++;
                     currentBlockType = 'text';
+                    openBlocks.add(contentBlockIndex);
                     stream.push(formatSSE('content_block_start', {
                         type: 'content_block_start', index: contentBlockIndex,
                         content_block: { type: 'text', text: '' }
@@ -380,20 +439,47 @@ function createAnthropicStreamTransformer(model, inputTokens) {
 
             if (delta.tool_calls) {
                 for (const tc of delta.tool_calls) {
+                    const tcIdx = typeof tc.index === 'number' ? tc.index : 0;
+                    let tb = toolBlocks.get(tcIdx);
                     if (tc.function?.name) {
-                        if (contentBlockIndex >= 0) {
-                            stream.push(formatSSE('content_block_stop', { type: 'content_block_stop', index: contentBlockIndex }));
+                        if (!tb) {
+                            // 顺序多工具：前一个工具参数已完整 → 先关掉旧块（与旧行为一致）；
+                            // 交错并行：前一个参数还不完整 → 保留其块打开，新工具另开一块
+                            const hasIncomplete = Array.from(toolBlocks.values())
+                                .some(b => openBlocks.has(b.blockIndex) && !toolArgsComplete(b.args));
+                            if (!hasIncomplete || currentBlockType !== 'tool_use') closeAllOpenBlocks(stream);
+                            contentBlockIndex++;
+                            currentBlockType = 'tool_use';
+                            openBlocks.add(contentBlockIndex);
+                            stream.push(formatSSE('content_block_start', {
+                                type: 'content_block_start', index: contentBlockIndex,
+                                content_block: { type: 'tool_use', id: tc.id || '', name: tc.function.name, input: {} }
+                            }));
+                            tb = { blockIndex: contentBlockIndex, args: '' };
+                            toolBlocks.set(tcIdx, tb);
                         }
-                        contentBlockIndex++;
-                        currentBlockType = 'tool_use';
-                        stream.push(formatSSE('content_block_start', {
-                            type: 'content_block_start', index: contentBlockIndex,
-                            content_block: { type: 'tool_use', id: tc.id || '', name: tc.function.name, input: {} }
-                        }));
                     }
                     if (tc.function?.arguments) {
+                        if (!tb) {
+                            // 没见到 name/index 前导的参数分片：归到最近打开的 tool 块（旧行为兜底）
+                            const openTool = Array.from(toolBlocks.values()).find(b => openBlocks.has(b.blockIndex));
+                            if (openTool) {
+                                tb = openTool;
+                            } else {
+                                contentBlockIndex++;
+                                currentBlockType = 'tool_use';
+                                openBlocks.add(contentBlockIndex);
+                                stream.push(formatSSE('content_block_start', {
+                                    type: 'content_block_start', index: contentBlockIndex,
+                                    content_block: { type: 'tool_use', id: tc.id || '', name: '', input: {} }
+                                }));
+                                tb = { blockIndex: contentBlockIndex, args: '' };
+                                toolBlocks.set(tcIdx, tb);
+                            }
+                        }
+                        tb.args += tc.function.arguments;
                         stream.push(formatSSE('content_block_delta', {
-                            type: 'content_block_delta', index: contentBlockIndex,
+                            type: 'content_block_delta', index: tb.blockIndex,
                             delta: { type: 'input_json_delta', partial_json: tc.function.arguments }
                         }));
                     }
@@ -539,15 +625,7 @@ function convertAnthropicToOpenaiRequest(anthropicBody) {
 
     // System prompt handling
     if (anthropicBody.system) {
-        let systemContent;
-        if (typeof anthropicBody.system === 'string') {
-            systemContent = anthropicBody.system;
-        } else if (Array.isArray(anthropicBody.system)) {
-            systemContent = anthropicBody.system
-                .filter(b => b.type === 'text')
-                .map(b => b.text)
-                .join('\n');
-        }
+        const systemContent = anthropicSystemText(anthropicBody.system);
         if (systemContent) messages.push({ role: 'system', content: systemContent });
     }
 
@@ -556,6 +634,10 @@ function convertAnthropicToOpenaiRequest(anthropicBody) {
     messages.push(...convertedMessages);
 
     // Build OpenAI request body
+    // 取舍：thinking / cache_control / context_management / metadata / tools[].defer_loading /
+    // output_config.effort 等 Anthropic 专属字段没有可靠的 OpenAI Chat 等价字段，不转发
+    // （部分 OpenAI 兼容后端会拒绝未知参数；强行映射 reasoning_effort 也有 400 风险）。
+    // defer_loading 的工具定义本身仍完整转成 OpenAI function tools；渲染端仍展示原值。
     const openaiBody = { model: anthropicBody.model, messages };
 
     if (anthropicBody.max_tokens !== undefined) openaiBody.max_tokens = anthropicBody.max_tokens;
