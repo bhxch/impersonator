@@ -411,3 +411,24 @@ test('Anthropic 起始块的其他字段(cache_control 等)原样保留', () => 
     const r = assembleSse(text, {});
     assert.deepStrictEqual(r.result.content[0].cache_control, { type: 'ephemeral' });
 });
+
+// ---- wsl 真实抓包补齐：Chat 流 [DONE] 后不得继续消费 ----
+
+test('OpenAI Chat 流:[DONE] 之后的事件忽略并记告警（不把两段流拼在一起）', () => {
+    const text = [
+        'data: {"id":"a","model":"m","choices":[{"index":0,"delta":{"content":"第一段"}}]}\n\n',
+        'data: {"id":"a","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+        'data: {"id":"a","model":"m","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}\n\n',
+        'data: [DONE]\n\n',
+        'data: {"id":"b","model":"m","choices":[{"index":0,"delta":{"content":"第二段"}}]}\n\n',
+        'data: {"id":"b","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+        'data: [DONE]\n\n',
+    ].join('');
+    const r = assembleSse(text, {});
+    assert.strictEqual(r.family, 'openai-chat');
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(r.result.id, 'a');
+    assert.strictEqual(r.result.choices[0].message.content, '第一段');
+    assert.deepStrictEqual(r.result.usage, { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 });
+    assert.ok(r.warnings.some(w => /\[DONE\] 之后/.test(w)), 'DONE 之后的事件应记告警');
+});

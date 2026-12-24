@@ -455,11 +455,22 @@
             return c;
         }
 
+        // 上游真实抓包里出现过同一次响应内两段完整流（第一段 [DONE] 后又来一段，
+        // 见 wsl 记录 504/505）：[DONE] 是流结束标记，之后的事件不得再拼进组装结果
+        let afterDone = false;
         for (let i = 0; i < events.length; i++) {
             const ev = events[i];
             const j = ev.json;
+            if (ev.data === DONE) {
+                afterDone = true;
+                continue;
+            }
+            if (afterDone) {
+                pushWarning(warnings, i, ev, '[DONE] 之后的事件未纳入组装');
+                continue;
+            }
             if (!j) {
-                if (ev.data !== DONE) pushWarning(warnings, i, ev, '数据不是合法 JSON');
+                pushWarning(warnings, i, ev, '数据不是合法 JSON');
                 continue;
             }
             if (j.id !== undefined && skeleton.id === undefined) skeleton.id = j.id;
