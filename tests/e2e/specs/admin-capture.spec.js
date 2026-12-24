@@ -624,9 +624,12 @@ test('结构化时间线:缓存/错误/签名/usage 明细/错误响应摘要的
                 { label: '服务等级', value: 'standard', kind: 'serviceTier' },
                 { label: 'Web 搜索请求', value: '0', kind: 'serverToolUse' },
                 { label: '输入 Token', value: 7695, kind: 'countTokens' },
+                { label: '缓存未命中 Token', value: '698', kind: 'usageCacheMiss' },
+                { label: '文本输出 Token', value: '452', kind: 'usageText' },
+                { label: '图片输入 Token', value: '0', kind: 'usageImage' },
             ],
             blocks: [
-                { role: 'system', segments: [
+                { role: 'system', meta: { outputConfig: { effort: 'max' } }, segments: [
                     { kind: 'text', text: '规则', cacheControl: { type: 'ephemeral' } },
                 ] },
                 { role: 'assistant', segments: [
@@ -639,7 +642,8 @@ test('结构化时间线:缓存/错误/签名/usage 明细/错误响应摘要的
                         cacheControl: { type: 'ephemeral' } },
                 ] },
             ],
-            tools: [], notices: [], overflowNotices: [],
+            tools: [{ name: 'ToolSearch', description: 'search tools', schema: { type: 'object' }, deferLoading: true }],
+            notices: [], overflowNotices: [],
         };
         window.__captureViewer.renderFamilyTimeline(host, ir, {});
         const errHost = document.createElement('div');
@@ -667,6 +671,10 @@ test('结构化时间线:缓存/错误/签名/usage 明细/错误响应摘要的
             signatureVisible: [...host.querySelectorAll('summary')].some(s => s.textContent.indexOf('签名') >= 0),
             errEmptyNote: errHost.textContent,
             wrapOverflow: wrapHost.scrollWidth > wrapHost.clientWidth + 1,
+            badges: [...host.querySelectorAll('.fam-summary .badge')].map(b => ({ t: b.textContent, c: b.className })),
+            toolListVisible: !!host.querySelector('.fam-tools'),
+            toolDeferVisible: [...host.querySelectorAll('.fam-tool-item')].some(i => i.textContent.indexOf('defer_loading') >= 0),
+            metaVisible: host.textContent.indexOf('output_config') >= 0,
         };
     });
     expect(out.cacheTags, 'system 文本 / tool_use / tool_result 的 cache_control 都应标注').toBe(3);
@@ -684,4 +692,12 @@ test('结构化时间线:缓存/错误/签名/usage 明细/错误响应摘要的
     expect(out.text).toContain('输入 Token：7695');
     expect(out.errEmptyNote).not.toContain('未解析出消息块');
     expect(out.wrapOverflow, '长摘要徽标不得把窄容器撑出横向滚动').toBe(false);
+    for (const label of ['缓存未命中 Token：698', '文本输出 Token：452', '图片输入 Token：0']) {
+        const b = out.badges.find(x => x.t === label);
+        expect(b, `应有摘要徽标 ${label}`).toBeTruthy();
+        expect(b.c, `${label} 应使用 usage 绿色徽标`).toContain('badge-ok');
+    }
+    expect(out.toolListVisible, '工具清单应渲染').toBe(true);
+    expect(out.toolDeferVisible, 'defer_loading 工具应标注').toBe(true);
+    expect(out.metaVisible, '消息级 output_config 应显示').toBe(true);
 });

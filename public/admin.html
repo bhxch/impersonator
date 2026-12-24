@@ -5305,8 +5305,9 @@ try {
             ir.summary.forEach(function (s) {
                 var cls = 'badge';
                 if (s.kind === 'usage' || s.kind === 'usageTotal' || s.kind === 'usageCacheRead'
-                    || s.kind === 'usageCacheWrite' || s.kind === 'usageThinking'
-                    || s.kind === 'countTokens') cls += ' badge-ok';
+                    || s.kind === 'usageCacheWrite' || s.kind === 'usageCacheMiss'
+                    || s.kind === 'usageThinking' || s.kind === 'usageText'
+                    || s.kind === 'usageImage' || s.kind === 'countTokens') cls += ' badge-ok';
                 else if (s.kind === 'model') cls += ' badge-accent';
                 else if (s.kind === 'stop') cls += ' badge-warn';
                 else if (s.kind === 'error') cls += ' badge-danger';
@@ -5321,6 +5322,13 @@ try {
         blocks.forEach(function (b) {
             var card = el('div', 'fam-block');
             card.appendChild(el('span', 'fam-role fam-role-' + String(b.role || 'user'), String(b.role || 'user')));
+            // 消息级 output_config（wsl 抓包：role=system 消息上带 output_config）
+            if (b.meta && b.meta.outputConfig !== undefined) {
+                var oc = b.meta.outputConfig;
+                var ocText;
+                try { ocText = JSON.stringify(oc); } catch (e) { ocText = String(oc); }
+                card.appendChild(el('span', 'fam-seg-label', 'output_config：' + ocText));
+            }
             var segs = el('div', 'fam-segs');
             (b.segments || []).forEach(function (sg) { segs.appendChild(renderFamilySegment(sg)); });
             card.appendChild(segs);
@@ -5340,6 +5348,7 @@ try {
             ir.tools.forEach(function (t) {
                 var item = el('div', 'fam-tool-item');
                 item.appendChild(el('code', 'fam-tool-name', t.name || ''));
+                if (t.deferLoading) item.appendChild(el('span', 'fam-tool-id', 'defer_loading'));
                 if (t.description) item.appendChild(el('span', 'fam-tool-desc', t.description));
                 if (t.schema) {
                     var sd = el('details', 'fam-fold');
