@@ -1,9 +1,11 @@
 // converters/responses.js — Anthropic ↔ OpenAI Responses 协议转换
+const { Transform } = require('stream');
 const {
     sanitizeToolName,
     convertThinkingConfig,
     normalizeStrictSchema,
     mapServiceTier,
+    formatSSE,
     newMessageId,
     newToolUseId,
     restoreToolName,
@@ -398,7 +400,530 @@ function convertResponsesToAnthropicResponse(resp, model, ctx) {
     };
 }
 
+const EMPTY_BUF = Buffer.alloc(0);
+
+/**
+ * reasoning item 的流式文本：优先 content[].text（`\n` 连接），
+ * 否则 summary[].text（多段 summary 以 `\n\n` 连接）。
+ */
+function streamReasoningText(item) {
+    const joinParts = (parts, sep) => {
+        if (!Array.isArray(parts)) return '';
+        return parts
+            .filter(p => isPlainObject(p) && typeof p.text === 'string')
+            .map(p => p.text)
+            .join(sep);
+    };
+    return joinParts(item.content, '\n') || joinParts(item.summary, '\n\n');
+}
+
+/**
+ * Create a Transform stream that converts OpenAI Responses SSE chunks to
+ * Anthropic SSE events.
+ *
+ * Uses Buffer-based accumulation to correctly handle UTF-8 multi-byte characters
+ * split across chunk boundaries; frames are split on `\n\n` like the Chat transformer.
+ *
+ * `model`: 固定写到 message_start 的模型名；传 null 则跟随上游事件中的响应模型名。
+ * `ctx` 可选：携带请求侧记录的工具名映射（ctx.toolNameMap），用于还原清洗后的工具原名。
+ */
+function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
+    const msgId = newMessageId();
+    let sentStart = false;
+    let streamDone = false;
+    let upstreamModel = null;
+    let upstreamUsage = null;
+    let sawToolUse = false;
+    let nextIndex = 0;
+    let tail = EMPTY_BUF;
+
+    // 内容块记录按 item 维护：item_id 优先，缺失退回 output_index，两者皆缺退化单块。
+    // 同一 item 的多个 content part 以 (item_key, content_index) 细分 text 块；
+    // reasoning / function_call 每个 item 各只有一个块。
+    const itemsById = new Map();
+    const itemsByOutputIndex = new Map();
+    const blocks = new Map();
+    const openBlocks = new Set();
+    const blocksByIndex = new Map();
+
+    function captureModel(json) {
+        if (model != null || upstreamModel) return;
+        const resp = isPlainObject(json.response) ? json.response : null;
+        const name = (resp && typeof resp.model === 'string' && resp.model)
+            || (typeof json.model === 'string' && json.model);
+        if (name) upstreamModel = name;
+    }
+
+    function recordUsage(json) {
+        const resp = isPlainObject(json.response) ? json.response : null;
+        if (resp && isPlainObject(resp.usage)) upstreamUsage = resp.usage;
+        else if (isPlainObject(json.usage)) upstreamUsage = json.usage;
+    }
+
+    function ensureStart(stream) {
+        if (sentStart) return;
+        sentStart = true;
+        stream.push(formatSSE('message_start', {
+            type: 'message_start',
+            message: {
+                id: msgId,
+                type: 'message',
+                role: 'assistant',
+                content: [],
+                model: model != null ? model : (upstreamModel || 'unknown'),
+                stop_reason: null,
+                stop_sequence: null,
+                usage: { input_tokens: inputTokens || 0, output_tokens: 1 }
+            }
+        }));
+    }
+
+    function resolveItem(event, { create = true } = {}) {
+        const eventItem = isPlainObject(event.item) ? event.item : null;
+        const itemId = (typeof event.item_id === 'string' && event.item_id)
+            || (eventItem && typeof eventItem.id === 'string' && eventItem.id)
+            || null;
+        const outIdx = typeof event.output_index === 'number' ? event.output_index : null;
+
+        let rec = null;
+        if (itemId) rec = itemsById.get(itemId) || null;
+        if (!rec && outIdx !== null) rec = itemsByOutputIndex.get(outIdx) || null;
+        if (!rec && !create) return null;
+        if (!rec) {
+            const key = itemId ? 'id:' + itemId
+                : outIdx !== null ? 'idx:' + outIdx : 'single';
+            rec = {
+                key,
+                itemId: null,
+                outputIndex: null,
+                type: null,
+                callId: null,
+                name: null,
+                added: false,
+                done: false,
+                blockKeys: new Set(),
+                pendingArgs: ''
+            };
+        }
+        if (itemId && !rec.itemId) rec.itemId = itemId;
+        if (outIdx !== null && rec.outputIndex === null) rec.outputIndex = outIdx;
+        if (itemId && !itemsById.has(itemId)) itemsById.set(itemId, rec);
+        if (outIdx !== null && !itemsByOutputIndex.has(outIdx)) itemsByOutputIndex.set(outIdx, rec);
+        return rec;
+    }
+
+    function mergeItemMeta(rec, item) {
+        if (!isPlainObject(item)) return;
+        if (typeof item.id === 'string' && item.id) {
+            if (!rec.itemId) rec.itemId = item.id;
+            if (!itemsById.has(item.id)) itemsById.set(item.id, rec);
+        }
+        if (typeof item.type === 'string' && item.type) rec.type = item.type;
+        if (typeof item.call_id === 'string' && item.call_id) {
+            if (!rec.callId) rec.callId = item.call_id;
+            if (!itemsById.has(item.call_id)) itemsById.set(item.call_id, rec);
+        }
+        if (typeof item.name === 'string' && rec.name == null) rec.name = item.name;
+    }
+
+    function createBlock(key, rec, kind) {
+        const block = {
+            key,
+            itemKey: rec.key,
+            kind,
+            index: null,
+            opened: false,
+            closed: false,
+            emittedText: '',
+            emittedArgs: '',
+            toolId: null,
+            toolName: null
+        };
+        blocks.set(key, block);
+        rec.blockKeys.add(key);
+        return block;
+    }
+
+    function ensureTextBlock(rec, contentIndex) {
+        const key = `text:${rec.key}:${contentIndex}`;
+        return blocks.get(key) || createBlock(key, rec, 'text');
+    }
+
+    function ensureThinkingBlock(rec) {
+        const key = 'thinking:' + rec.key;
+        return blocks.get(key) || createBlock(key, rec, 'thinking');
+    }
+
+    function ensureToolBlock(rec, item) {
+        const key = 'tool:' + rec.key;
+        const existing = blocks.get(key);
+        if (existing) return existing;
+        mergeItemMeta(rec, item);
+        const block = createBlock(key, rec, 'tool_use');
+        block.toolId = rec.callId || rec.itemId || newToolUseId();
+        block.toolName = restoreToolName(rec.name || '', ctx);
+        return block;
+    }
+
+    function openBlock(stream, block, contentBlock) {
+        if (block.opened) return;
+        block.index = nextIndex++;
+        block.opened = true;
+        openBlocks.add(block.index);
+        blocksByIndex.set(block.index, block);
+        stream.push(formatSSE('content_block_start', {
+            type: 'content_block_start',
+            index: block.index,
+            content_block: contentBlock
+        }));
+    }
+
+    function openTextBlock(stream, block) {
+        openBlock(stream, block, { type: 'text', text: '' });
+    }
+
+    function openThinkingBlock(stream, block) {
+        openBlock(stream, block, { type: 'thinking', thinking: '', signature: '' });
+    }
+
+    function openToolBlock(stream, block) {
+        if (block.opened) return;
+        openBlock(stream, block, {
+            type: 'tool_use',
+            id: block.toolId,
+            name: block.toolName,
+            input: {}
+        });
+        sawToolUse = true;
+    }
+
+    function emitBlockDelta(stream, block, value) {
+        if (typeof value !== 'string' || value === '') return;
+        let delta;
+        if (block.kind === 'text') {
+            delta = { type: 'text_delta', text: value };
+            block.emittedText += value;
+        } else if (block.kind === 'thinking') {
+            delta = { type: 'thinking_delta', thinking: value };
+            block.emittedText += value;
+        } else {
+            delta = { type: 'input_json_delta', partial_json: value };
+            block.emittedArgs += value;
+        }
+        stream.push(formatSSE('content_block_delta', {
+            type: 'content_block_delta',
+            index: block.index,
+            delta
+        }));
+    }
+
+    // done/completed 兜底补齐：已发内容是 final 值前缀时只补缺失后缀，避免重复
+    function emitMissing(stream, block, finalValue) {
+        if (typeof finalValue !== 'string' || finalValue === '') return;
+        const emitted = block.kind === 'tool_use' ? block.emittedArgs : block.emittedText;
+        if (emitted === '') {
+            emitBlockDelta(stream, block, finalValue);
+        } else if (finalValue.startsWith(emitted) && finalValue.length > emitted.length) {
+            emitBlockDelta(stream, block, finalValue.slice(emitted.length));
+        }
+    }
+
+    function flushPendingArgs(stream, rec, block) {
+        if (!rec.pendingArgs) return;
+        const pending = rec.pendingArgs;
+        rec.pendingArgs = '';
+        emitBlockDelta(stream, block, pending);
+    }
+
+    function closeBlock(stream, block) {
+        if (!block || !block.opened || block.closed) return;
+        block.closed = true;
+        openBlocks.delete(block.index);
+        blocksByIndex.delete(block.index);
+        stream.push(formatSSE('content_block_stop', {
+            type: 'content_block_stop',
+            index: block.index
+        }));
+    }
+
+    function closeItemBlocks(stream, rec) {
+        const list = Array.from(rec.blockKeys)
+            .map(key => blocks.get(key))
+            .filter(block => block && block.opened && !block.closed)
+            .sort((a, b) => a.index - b.index);
+        for (const block of list) closeBlock(stream, block);
+    }
+
+    function closeAllOpenBlocks(stream) {
+        const indices = Array.from(openBlocks).sort((a, b) => a - b);
+        for (const index of indices) {
+            const block = blocksByIndex.get(index);
+            if (block) closeBlock(stream, block);
+            else openBlocks.delete(index);
+        }
+    }
+
+    function handleItemAdded(stream, json) {
+        ensureStart(stream);
+        const item = isPlainObject(json.item) ? json.item : {};
+        const rec = resolveItem(json);
+        mergeItemMeta(rec, item);
+        rec.added = true;
+        if (item.type === 'function_call' || rec.type === 'function_call') {
+            if (item.type === 'function_call') rec.type = 'function_call';
+            const block = ensureToolBlock(rec, item);
+            openToolBlock(stream, block);
+            flushPendingArgs(stream, rec, block);
+        }
+    }
+
+    function handleContentPartAdded(stream, json) {
+        ensureStart(stream);
+        const part = isPlainObject(json.part) ? json.part : {};
+        if (part.type !== 'output_text' && part.type !== 'refusal') return;
+        const rec = resolveItem(json);
+        if (!rec.type) rec.type = 'message';
+        const contentIndex = typeof json.content_index === 'number' ? json.content_index : 0;
+        const block = ensureTextBlock(rec, contentIndex);
+        openTextBlock(stream, block);
+    }
+
+    function handleTextDelta(stream, json) {
+        ensureStart(stream);
+        const rec = resolveItem(json);
+        if (!rec.type) rec.type = 'message';
+        const contentIndex = typeof json.content_index === 'number' ? json.content_index : 0;
+        const block = ensureTextBlock(rec, contentIndex);
+        openTextBlock(stream, block);
+        emitBlockDelta(stream, block, json.delta);
+    }
+
+    function handleReasoningDelta(stream, json) {
+        ensureStart(stream);
+        const rec = resolveItem(json);
+        if (!rec.type) rec.type = 'reasoning';
+        const block = ensureThinkingBlock(rec);
+        openThinkingBlock(stream, block);
+        emitBlockDelta(stream, block, json.delta);
+    }
+
+    function handleArgsDelta(stream, json) {
+        ensureStart(stream);
+        const rec = resolveItem(json);
+        if (!rec.type) rec.type = 'function_call';
+        const delta = typeof json.delta === 'string' ? json.delta : '';
+        if (!delta) return;
+        const block = blocks.get('tool:' + rec.key);
+        if (!block || !block.opened) {
+            // item 元数据（output_item.added）未到：暂存，开块时 flush
+            rec.pendingArgs += delta;
+            return;
+        }
+        emitBlockDelta(stream, block, delta);
+    }
+
+    function handleItemDone(stream, json) {
+        ensureStart(stream);
+        const item = isPlainObject(json.item) ? json.item : {};
+        const rec = resolveItem(json);
+        mergeItemMeta(rec, item);
+        closeItemBlocks(stream, rec);
+        rec.done = true;
+    }
+
+    function findRecordForOutputItem(item, index) {
+        const id = typeof item.id === 'string' && item.id ? item.id : null;
+        const callId = typeof item.call_id === 'string' && item.call_id ? item.call_id : null;
+        let rec = null;
+        if (id) rec = itemsById.get(id) || null;
+        if (!rec && itemsByOutputIndex.has(index)) rec = itemsByOutputIndex.get(index);
+        if (!rec && callId) rec = itemsById.get(callId) || null;
+        if (!rec) rec = resolveItem({ item_id: id || undefined, output_index: index, item });
+        if (rec.outputIndex === null) {
+            rec.outputIndex = index;
+            if (!itemsByOutputIndex.has(index)) itemsByOutputIndex.set(index, rec);
+        }
+        mergeItemMeta(rec, item);
+        return rec;
+    }
+
+    function finalizeFunctionCallItem(stream, rec, item) {
+        const block = ensureToolBlock(rec, item);
+        openToolBlock(stream, block);
+        flushPendingArgs(stream, rec, block);
+        emitMissing(stream, block, typeof item.arguments === 'string' ? item.arguments : '');
+    }
+
+    function finalizeMessageItem(stream, rec, item) {
+        const parts = Array.isArray(item.content) ? item.content : [];
+        for (let index = 0; index < parts.length; index++) {
+            const part = parts[index];
+            if (!isPlainObject(part)) continue;
+            let text;
+            if (part.type === 'output_text') {
+                text = typeof part.text === 'string' ? part.text : '';
+            } else if (part.type === 'refusal') {
+                text = typeof part.refusal === 'string'
+                    ? part.refusal
+                    : (typeof part.text === 'string' ? part.text : '');
+            } else {
+                continue;
+            }
+            const block = ensureTextBlock(rec, index);
+            openTextBlock(stream, block);
+            emitMissing(stream, block, text);
+        }
+    }
+
+    function finalizeReasoningItem(stream, rec, item) {
+        const text = streamReasoningText(item);
+        let block = blocks.get('thinking:' + rec.key);
+        if (!block) {
+            // 空 reasoning 不产空 thinking 块（与非流式「空则跳过」一致）
+            if (!text) return;
+            block = ensureThinkingBlock(rec);
+        }
+        openThinkingBlock(stream, block);
+        emitMissing(stream, block, text);
+    }
+
+    function finalizeOutputItem(stream, rec, item) {
+        const itemType = (typeof item.type === 'string' && item.type) || rec.type || '';
+        if (itemType === 'function_call') {
+            finalizeFunctionCallItem(stream, rec, item);
+        } else if (itemType === 'message') {
+            finalizeMessageItem(stream, rec, item);
+        } else if (itemType === 'reasoning') {
+            finalizeReasoningItem(stream, rec, item);
+        }
+        closeItemBlocks(stream, rec);
+        rec.done = true;
+    }
+
+    function handleResponseFinished(stream, json, type) {
+        const resp = isPlainObject(json.response) ? json.response : {};
+        recordUsage(json);
+        ensureStart(stream);
+
+        const output = Array.isArray(resp.output) ? resp.output : [];
+        for (let index = 0; index < output.length; index++) {
+            const item = output[index];
+            if (!isPlainObject(item)) continue;
+            const rec = findRecordForOutputItem(item, index);
+            // 已经由 output_item.done 收尾的 item 直接跳过，避免 completed 自带完整 output 时重复
+            if (rec.done) continue;
+            finalizeOutputItem(stream, rec, item);
+        }
+        closeAllOpenBlocks(stream);
+
+        const effectiveResp = type === 'response.incomplete' && !resp.status
+            ? { ...resp, status: 'incomplete' }
+            : resp;
+        const stopReason = mapResponsesStopReason(effectiveResp, sawToolUse);
+        const usage = isPlainObject(resp.usage)
+            ? buildResponsesAnthropicUsage(resp.usage)
+            : (upstreamUsage ? buildResponsesAnthropicUsage(upstreamUsage) : { output_tokens: 0 });
+
+        stream.push(formatSSE('message_delta', {
+            type: 'message_delta',
+            delta: { stop_reason: stopReason, stop_sequence: null },
+            usage
+        }));
+        stream.push(formatSSE('message_stop', { type: 'message_stop' }));
+        streamDone = true;
+    }
+
+    function handleEvent(stream, json, eventName) {
+        if (streamDone) return;
+        const type = (typeof json.type === 'string' && json.type) || eventName || '';
+        captureModel(json);
+        switch (type) {
+            case 'response.created':
+            case 'response.in_progress':
+                recordUsage(json);
+                ensureStart(stream);
+                return;
+            case 'response.output_item.added':
+                handleItemAdded(stream, json);
+                return;
+            case 'response.content_part.added':
+                handleContentPartAdded(stream, json);
+                return;
+            case 'response.output_text.delta':
+            case 'response.refusal.delta':
+                handleTextDelta(stream, json);
+                return;
+            case 'response.reasoning_summary_text.delta':
+            case 'response.reasoning_text.delta':
+                handleReasoningDelta(stream, json);
+                return;
+            case 'response.function_call_arguments.delta':
+                handleArgsDelta(stream, json);
+                return;
+            case 'response.output_item.done':
+                handleItemDone(stream, json);
+                return;
+            case 'response.completed':
+            case 'response.incomplete':
+            case 'response.done':
+                handleResponseFinished(stream, json, type);
+                return;
+            default:
+                return;
+        }
+    }
+
+    function processSSEBlock(block, stream) {
+        if (streamDone) return;
+        const lines = block.split('\n');
+        let eventName = '';
+        const dataLines = [];
+        for (const line of lines) {
+            if (line.startsWith('event:')) {
+                const name = line.slice(6).trim();
+                if (name) eventName = name;
+            } else if (line.startsWith('data:')) {
+                let value = line.slice(5);
+                if (value.startsWith(' ')) value = value.slice(1);
+                dataLines.push(value);
+            }
+        }
+        if (dataLines.length === 0) return;
+        const payload = dataLines.join('\n').trim();
+        if (!payload) return;
+        let parsed;
+        try { parsed = JSON.parse(payload); } catch { return; }
+        if (!isPlainObject(parsed)) return;
+        handleEvent(stream, parsed, eventName);
+    }
+
+    return new Transform({
+        transform(chunk, enc, cb) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, enc || 'utf8');
+            const data = tail.length > 0 ? Buffer.concat([tail, buf]) : buf;
+            tail = EMPTY_BUF;
+
+            let offset = 0;
+            while (!streamDone) {
+                const sep = data.indexOf('\n\n', offset);
+                if (sep === -1) {
+                    tail = offset > 0 ? Buffer.from(data.subarray(offset)) : data;
+                    break;
+                }
+                const block = data.subarray(offset, sep).toString('utf8');
+                offset = sep + 2;
+                processSSEBlock(block, this);
+            }
+            if (streamDone && offset < data.length) {
+                tail = Buffer.from(data.subarray(offset));
+            }
+            cb();
+        }
+    });
+}
+
 module.exports = {
     convertAnthropicToResponsesRequest,
-    convertResponsesToAnthropicResponse
+    convertResponsesToAnthropicResponse,
+    createAnthropicResponsesStreamTransformer
 };

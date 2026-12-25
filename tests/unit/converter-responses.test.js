@@ -926,3 +926,453 @@ describe('convertResponsesToAnthropicResponse', () => {
         assert.equal(fallback.model, 'upstream-model');
     });
 });
+
+describe('createAnthropicResponsesStreamTransformer', () => {
+    const { createAnthropicResponsesStreamTransformer } = converter;
+    const { Readable } = require('stream');
+
+    async function collectStream(readable) {
+        const chunks = [];
+        for await (const chunk of readable) chunks.push(chunk.toString());
+        return chunks.join('');
+    }
+
+    function parseSSEEvents(raw) {
+        const events = [];
+        const blocks = raw.split('\n\n').filter(b => b.trim());
+        for (const block of blocks) {
+            let event = 'message';
+            let data = '';
+            for (const line of block.split('\n')) {
+                if (line.startsWith('event: ')) event = line.slice(7);
+                else if (line.startsWith('data: ')) data = line.slice(6);
+            }
+            if (data) events.push({ event, data: JSON.parse(data) });
+        }
+        return events;
+    }
+
+    function sse(type, payload = {}) {
+        return `event: ${type}\ndata: ${JSON.stringify({ type, ...payload })}\n\n`;
+    }
+
+    async function run(events, model = null, inputTokens = 25, ctx) {
+        const input = Readable.from(events);
+        const transformer = createAnthropicResponsesStreamTransformer(model, inputTokens, ctx);
+        const raw = await collectStream(input.pipe(transformer));
+        return { raw, events: parseSSEEvents(raw) };
+    }
+
+    function starts(events) {
+        return events.filter(e => e.event === 'content_block_start');
+    }
+
+    function deltas(events, deltaType) {
+        return events.filter(e => e.event === 'content_block_delta' && e.data.delta.type === deltaType);
+    }
+
+    it('should convert a complete standard sequence without duplicating completed output', async () => {
+        const reasoningItem = {
+            id: 'rs_1',
+            type: 'reasoning',
+            summary: [{ type: 'summary_text', text: 'Step one. Step two.' }]
+        };
+        const messageItem = {
+            id: 'msg_1',
+            type: 'message',
+            role: 'assistant',
+            status: 'completed',
+            content: [{ type: 'output_text', text: 'Hello world', annotations: [] }]
+        };
+        const events = [
+            sse('response.created', {
+                response: { id: 'resp_1', model: 'up-model', status: 'in_progress', output: [] }
+            }),
+            sse('response.output_item.added', {
+                output_index: 0,
+                item: { id: 'rs_1', type: 'reasoning', summary: [] }
+            }),
+            sse('response.reasoning_summary_text.delta', {
+                item_id: 'rs_1', output_index: 0, summary_index: 0, delta: 'Step one. '
+            }),
+            sse('response.reasoning_summary_text.delta', {
+                item_id: 'rs_1', output_index: 0, summary_index: 0, delta: 'Step two.'
+            }),
+            sse('response.output_item.done', { output_index: 0, item: reasoningItem }),
+            sse('response.output_item.added', {
+                output_index: 1,
+                item: { id: 'msg_1', type: 'message', role: 'assistant', content: [] }
+            }),
+            sse('response.content_part.added', {
+                item_id: 'msg_1', output_index: 1, content_index: 0,
+                part: { type: 'output_text', text: '', annotations: [] }
+            }),
+            sse('response.output_text.delta', {
+                item_id: 'msg_1', output_index: 1, content_index: 0, delta: 'Hello'
+            }),
+            sse('response.output_text.delta', {
+                item_id: 'msg_1', output_index: 1, content_index: 0, delta: ' world'
+            }),
+            sse('response.output_text.done', {
+                item_id: 'msg_1', output_index: 1, content_index: 0, text: 'Hello world'
+            }),
+            sse('response.output_item.done', { output_index: 1, item: messageItem }),
+            sse('response.completed', {
+                response: {
+                    id: 'resp_1',
+                    model: 'up-model',
+                    status: 'completed',
+                    output: [reasoningItem, messageItem],
+                    usage: {
+                        input_tokens: 100,
+                        input_tokens_details: { cached_tokens: 40 },
+                        output_tokens: 7
+                    }
+                }
+            })
+        ];
+
+        const { events: out } = await run(events, null, 25);
+
+        assert.equal(out[0].event, 'message_start');
+        assert.equal(out[0].data.message.model, 'up-model');
+        assert.equal(out[0].data.message.usage.input_tokens, 25);
+
+        const blockStarts = starts(out);
+        assert.equal(blockStarts.length, 2);
+        assert.deepEqual(blockStarts[0].data, {
+            type: 'content_block_start',
+            index: 0,
+            content_block: { type: 'thinking', thinking: '', signature: '' }
+        });
+        assert.equal(blockStarts[1].data.index, 1);
+        assert.equal(blockStarts[1].data.content_block.type, 'text');
+
+        const thinkingDeltas = deltas(out, 'thinking_delta');
+        assert.equal(thinkingDeltas.length, 2);
+        assert.equal(thinkingDeltas.map(d => d.data.delta.thinking).join(''), 'Step one. Step two.');
+
+        const textDeltas = deltas(out, 'text_delta');
+        assert.equal(textDeltas.length, 2, 'completed 自带完整 output 时不应重复正文');
+        assert.equal(textDeltas.map(d => d.data.delta.text).join(''), 'Hello world');
+
+        const stops = out.filter(e => e.event === 'content_block_stop');
+        assert.deepEqual(stops.map(e => e.data.index), [0, 1]);
+
+        const msgDelta = out.find(e => e.event === 'message_delta');
+        assert.equal(msgDelta.data.delta.stop_reason, 'end_turn');
+        assert.equal(msgDelta.data.delta.stop_sequence, null);
+        assert.deepEqual(msgDelta.data.usage, {
+            input_tokens: 60,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 40,
+            output_tokens: 7
+        });
+
+        assert.equal(out[out.length - 1].event, 'message_stop');
+        assert.equal(out.filter(e => e.event === 'message_stop').length, 1);
+    });
+
+    it('should convert function_call streaming to a tool_use block with arguments', async () => {
+        const item = {
+            id: 'fc_1',
+            type: 'function_call',
+            call_id: 'call_1',
+            name: 'get_weather',
+            arguments: '{"city":"Paris"}'
+        };
+        const events = [
+            sse('response.created', {
+                response: { id: 'resp_1', model: 'up-model', status: 'in_progress', output: [] }
+            }),
+            sse('response.output_item.added', { output_index: 0, item: { ...item, arguments: '' } }),
+            sse('response.function_call_arguments.delta', {
+                item_id: 'fc_1', output_index: 0, delta: '{"city":'
+            }),
+            sse('response.function_call_arguments.delta', {
+                item_id: 'fc_1', output_index: 0, delta: '"Paris"}'
+            }),
+            sse('response.function_call_arguments.done', {
+                item_id: 'fc_1', output_index: 0, arguments: '{"city":"Paris"}'
+            }),
+            sse('response.output_item.done', { output_index: 0, item }),
+            sse('response.completed', {
+                response: {
+                    status: 'completed',
+                    output: [item],
+                    usage: { input_tokens: 10, output_tokens: 3 }
+                }
+            })
+        ];
+
+        const { events: out } = await run(events, 'req-model', 12);
+
+        const blockStarts = starts(out);
+        assert.equal(blockStarts.length, 1);
+        assert.equal(blockStarts[0].data.index, 0);
+        assert.deepEqual(blockStarts[0].data.content_block, {
+            type: 'tool_use',
+            id: 'call_1',
+            name: 'get_weather',
+            input: {}
+        });
+
+        const argDeltas = deltas(out, 'input_json_delta');
+        assert.equal(argDeltas.length, 2, 'arguments.done 与 completed 不应重复参数');
+        assert.equal(argDeltas.map(d => d.data.delta.partial_json).join(''), '{"city":"Paris"}');
+
+        assert.deepEqual(
+            out.filter(e => e.event === 'content_block_stop').map(e => e.data.index),
+            [0]
+        );
+        assert.equal(out.find(e => e.event === 'message_delta').data.delta.stop_reason, 'tool_use');
+    });
+
+    it('should keep parallel interleaved function_call blocks independent', async () => {
+        const itemA = {
+            id: 'fc_a', type: 'function_call', call_id: 'call_a',
+            name: 'tool_a', arguments: '{"a":1}'
+        };
+        const itemB = {
+            id: 'fc_b', type: 'function_call', call_id: 'call_b',
+            name: 'tool_b', arguments: '{"b":2}'
+        };
+        const events = [
+            sse('response.output_item.added', { output_index: 0, item: { ...itemA, arguments: '' } }),
+            sse('response.output_item.added', { output_index: 1, item: { ...itemB, arguments: '' } }),
+            sse('response.function_call_arguments.delta', {
+                item_id: 'fc_a', output_index: 0, delta: '{"a":'
+            }),
+            sse('response.function_call_arguments.delta', {
+                item_id: 'fc_b', output_index: 1, delta: '{"b":'
+            }),
+            sse('response.function_call_arguments.delta', {
+                item_id: 'fc_a', output_index: 0, delta: '1}'
+            }),
+            sse('response.function_call_arguments.delta', {
+                item_id: 'fc_b', output_index: 1, delta: '2}'
+            }),
+            sse('response.output_item.done', { output_index: 0, item: itemA }),
+            sse('response.output_item.done', { output_index: 1, item: itemB }),
+            sse('response.completed', {
+                response: {
+                    status: 'completed',
+                    output: [itemA, itemB],
+                    usage: { input_tokens: 5, output_tokens: 2 }
+                }
+            })
+        ];
+
+        const { events: out } = await run(events, null, 5);
+
+        const blockStarts = starts(out);
+        assert.equal(blockStarts.length, 2);
+        assert.deepEqual(blockStarts.map(e => e.data.index), [0, 1]);
+        assert.equal(blockStarts[0].data.content_block.id, 'call_a');
+        assert.equal(blockStarts[0].data.content_block.name, 'tool_a');
+        assert.equal(blockStarts[1].data.content_block.id, 'call_b');
+        assert.equal(blockStarts[1].data.content_block.name, 'tool_b');
+
+        const jsonDeltas = deltas(out, 'input_json_delta');
+        assert.equal(
+            jsonDeltas.filter(d => d.data.index === 0).map(d => d.data.delta.partial_json).join(''),
+            '{"a":1}'
+        );
+        assert.equal(
+            jsonDeltas.filter(d => d.data.index === 1).map(d => d.data.delta.partial_json).join(''),
+            '{"b":2}'
+        );
+        assert.deepEqual(
+            out.filter(e => e.event === 'content_block_stop').map(e => e.data.index),
+            [0, 1]
+        );
+        assert.equal(out.find(e => e.event === 'message_delta').data.delta.stop_reason, 'tool_use');
+    });
+
+    it('should generate one stable toolu_ id when call_id is missing', async () => {
+        const item = { type: 'function_call', name: 'no_id_fn', arguments: '{"x":1}' };
+        const events = [
+            sse('response.output_item.added', {
+                output_index: 0,
+                item: { type: 'function_call', name: 'no_id_fn' }
+            }),
+            sse('response.function_call_arguments.delta', { output_index: 0, delta: '{"x":' }),
+            sse('response.function_call_arguments.delta', { output_index: 0, delta: '1}' }),
+            sse('response.output_item.done', { output_index: 0, item }),
+            sse('response.completed', {
+                response: {
+                    status: 'completed',
+                    output: [item],
+                    usage: { input_tokens: 1, output_tokens: 1 }
+                }
+            })
+        ];
+
+        const { events: out } = await run(events, null, 1);
+
+        const blockStarts = starts(out);
+        assert.equal(blockStarts.length, 1);
+        assert.match(blockStarts[0].data.content_block.id, /^toolu_/);
+        assert.equal(blockStarts[0].data.content_block.name, 'no_id_fn');
+        assert.equal(
+            deltas(out, 'input_json_delta').map(d => d.data.delta.partial_json).join(''),
+            '{"x":1}'
+        );
+        assert.equal(out.find(e => e.event === 'message_delta').data.delta.stop_reason, 'tool_use');
+    });
+
+    it('should restore tool names via ctx', async () => {
+        const ctx = { toolNameMap: new Map([['bad_name_abcd1234', 'bad name!']]) };
+        const item = {
+            id: 'fc_1', type: 'function_call', call_id: 'call_1',
+            name: 'bad_name_abcd1234', arguments: '{}'
+        };
+        const events = [
+            sse('response.output_item.added', { output_index: 0, item }),
+            sse('response.output_item.done', { output_index: 0, item }),
+            sse('response.completed', {
+                response: {
+                    status: 'completed',
+                    output: [item],
+                    usage: { input_tokens: 1, output_tokens: 1 }
+                }
+            })
+        ];
+
+        const { events: out } = await run(events, null, 1, ctx);
+        const start = starts(out)[0];
+        assert.equal(start.data.content_block.name, 'bad name!');
+        assert.equal(start.data.content_block.id, 'call_1');
+    });
+
+    describe('incomplete stop_reason', () => {
+        async function runIncomplete(details) {
+            const item = {
+                id: 'msg_1',
+                type: 'message',
+                role: 'assistant',
+                content: [{ type: 'output_text', text: 'hi' }]
+            };
+            const events = [
+                sse('response.created', {
+                    response: { model: 'm', status: 'in_progress', output: [] }
+                }),
+                sse('response.output_item.added', {
+                    output_index: 0,
+                    item: { id: 'msg_1', type: 'message', content: [] }
+                }),
+                sse('response.output_text.delta', {
+                    item_id: 'msg_1', output_index: 0, content_index: 0, delta: 'hi'
+                }),
+                sse('response.output_item.done', { output_index: 0, item }),
+                sse('response.incomplete', {
+                    response: {
+                        status: 'incomplete',
+                        incomplete_details: details,
+                        output: [item],
+                        usage: { input_tokens: 4, output_tokens: 1 }
+                    }
+                })
+            ];
+            const { events: out } = await run(events, null, 4);
+            return out;
+        }
+
+        it('should map max_output_tokens to max_tokens', async () => {
+            const out = await runIncomplete({ reason: 'max_output_tokens' });
+            assert.equal(out.find(e => e.event === 'message_delta').data.delta.stop_reason, 'max_tokens');
+            assert.equal(out[out.length - 1].event, 'message_stop');
+        });
+
+        it('should map content_filter to refusal', async () => {
+            const out = await runIncomplete({ reason: 'content_filter' });
+            assert.equal(out.find(e => e.event === 'message_delta').data.delta.stop_reason, 'refusal');
+        });
+    });
+
+    it('should fix message_start model when model override is non-null', async () => {
+        const events = [
+            sse('response.created', {
+                response: { model: 'up-model', status: 'in_progress', output: [] }
+            }),
+            sse('response.completed', {
+                response: {
+                    model: 'up-model', status: 'completed', output: [],
+                    usage: { output_tokens: 0 }
+                }
+            })
+        ];
+
+        const { events: out } = await run(events, 'req-model', 7);
+        assert.equal(out[0].event, 'message_start');
+        assert.equal(out[0].data.message.model, 'req-model');
+        assert.equal(out[0].data.message.usage.input_tokens, 7);
+    });
+
+    it('should follow upstream model from response.created when model override is null', async () => {
+        const events = [
+            sse('response.created', {
+                response: { model: 'up-model', status: 'in_progress', output: [] }
+            }),
+            sse('response.completed', {
+                response: { status: 'completed', output: [], usage: { output_tokens: 0 } }
+            })
+        ];
+
+        const { events: out } = await run(events, null, 7);
+        assert.equal(out[0].data.message.model, 'up-model');
+    });
+
+    it('should allocate thinking and text as separate blocks indexed 0 and 1', async () => {
+        const reasoningItem = {
+            id: 'rs_1',
+            type: 'reasoning',
+            summary: [{ type: 'summary_text', text: 'thought' }]
+        };
+        const messageItem = {
+            id: 'msg_1',
+            type: 'message',
+            content: [{ type: 'output_text', text: 'answer' }]
+        };
+        const events = [
+            sse('response.output_item.added', {
+                output_index: 0,
+                item: { id: 'rs_1', type: 'reasoning', summary: [] }
+            }),
+            sse('response.reasoning_summary_text.delta', {
+                item_id: 'rs_1', output_index: 0, summary_index: 0, delta: 'thought'
+            }),
+            sse('response.output_item.done', { output_index: 0, item: reasoningItem }),
+            sse('response.output_item.added', {
+                output_index: 1,
+                item: { id: 'msg_1', type: 'message', content: [] }
+            }),
+            sse('response.output_text.delta', {
+                item_id: 'msg_1', output_index: 1, content_index: 0, delta: 'answer'
+            }),
+            sse('response.output_item.done', { output_index: 1, item: messageItem }),
+            sse('response.completed', {
+                response: {
+                    status: 'completed',
+                    output: [reasoningItem, messageItem],
+                    usage: { input_tokens: 2, output_tokens: 2 }
+                }
+            })
+        ];
+
+        const { events: out } = await run(events, null, 2);
+
+        const blockStarts = starts(out);
+        assert.deepEqual(blockStarts.map(e => e.data.index), [0, 1]);
+        assert.equal(blockStarts[0].data.content_block.type, 'thinking');
+        assert.equal(blockStarts[1].data.content_block.type, 'text');
+        assert.equal(
+            deltas(out, 'thinking_delta').map(d => d.data.delta.thinking).join(''),
+            'thought'
+        );
+        assert.equal(
+            deltas(out, 'text_delta').map(d => d.data.delta.text).join(''),
+            'answer'
+        );
+    });
+});
