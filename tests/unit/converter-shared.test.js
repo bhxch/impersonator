@@ -13,6 +13,16 @@ describe('conversionTarget', () => {
         assert.equal(conversionTarget({ protocol: 'passthrough' }, { protocol: 'openai' }), null);
         assert.equal(conversionTarget({ protocol: 'anthropic-compat' }, null), null);
     });
+
+    it('mapping.target_protocol 覆盖后端 protocol;缺省/无映射跟随后端', () => {
+        const ep = { protocol: 'anthropic-compat' };
+        assert.equal(conversionTarget(ep, { protocol: 'openai' }, { target_protocol: 'openai-responses' }), 'responses');
+        assert.equal(conversionTarget(ep, { protocol: 'openai-responses' }, { target_protocol: 'openai' }), 'chat');
+        assert.equal(conversionTarget(ep, { protocol: 'openai' }, { target_protocol: 'anthropic' }), null);
+        assert.equal(conversionTarget(ep, { protocol: 'openai' }, { pattern: 'x' }), 'chat');
+        assert.equal(conversionTarget(ep, { protocol: 'openai' }, null), 'chat');
+        assert.equal(conversionTarget({ protocol: 'passthrough' }, { protocol: 'openai' }, { target_protocol: 'openai-responses' }), null);
+    });
 });
 
 describe('convertUpstreamErrorToAnthropic', () => {

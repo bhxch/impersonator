@@ -276,7 +276,7 @@ function resolvePlayground(BACKENDS, ENDPOINTS, endpointPath, model, peakCtx) {
     // 仅取自有属性：BACKENDS 来自 JSON.parse，若 targetBackendId 恰为 'constructor'
     // 等原型链属性名，直接下标会取到 Object.prototype 上的函数，导致"后端存在"误判
     const backend = Object.hasOwn(BACKENDS, targetBackendId) ? BACKENDS[targetBackendId] : undefined;
-    const convTarget = conversionTarget(ep, backend);
+    const convTarget = conversionTarget(ep, backend, mapping);
     // 与热路径闸门同序同键构造 candidates（mapping→endpoint→backend 细到粗），label 与 bindings 同款
     const candidates = [];
     if (mapping && mapping._peak) candidates.push({ level: 'mapping', key: peak.bindingKey('mapping', ep.path, mapping.pattern), peak: mapping._peak, label: `${ep.path} :: ${mapping.pattern}` });
@@ -310,6 +310,7 @@ function resolvePlayground(BACKENDS, ENDPOINTS, endpointPath, model, peakCtx) {
         finalModel: (mapping && mapping.target_model) ? mapping.target_model : (model || ''),
         protocolConversion: convTarget !== null,
         conversionTarget: convTarget || null,
+        protocolOverride: (mapping && mapping.target_protocol) || null,
         peak: peakVerdict,
     };
 }

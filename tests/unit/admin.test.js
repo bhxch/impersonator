@@ -330,6 +330,25 @@ describe('resolvePlayground', () => {
         assert.equal(r.peak.label, '/glm');
         assert.ok(!r.peak.label.includes('::'), `endpoint 层 label 不得带映射形态后缀: ${r.peak.label}`);
     });
+
+    it('映射 target_protocol 覆盖:conversionTarget 反映覆盖,protocolOverride 输出', () => {
+        const localEndpoints = [{
+            path: '/ovr', default_backend: 'glm-b', protocol: 'anthropic-compat',
+            mappings: [
+                { pattern: 'resp', target_backend: 'glm-b', target_protocol: 'openai-responses', regex: /resp/ },
+                { pattern: 'native', target_backend: 'glm-b', target_protocol: 'anthropic', regex: /native/ },
+            ],
+        }];
+        const r1 = admin.resolvePlayground(BACKENDS, localEndpoints, '/ovr', 'resp-x');
+        assert.equal(r1.conversionTarget, 'responses');
+        assert.equal(r1.protocolOverride, 'openai-responses');
+        const r2 = admin.resolvePlayground(BACKENDS, localEndpoints, '/ovr', 'native-x');
+        assert.equal(r2.conversionTarget, null);
+        assert.equal(r2.protocolOverride, 'anthropic');
+        const r3 = admin.resolvePlayground(BACKENDS, localEndpoints, '/ovr', 'other');
+        assert.equal(r3.conversionTarget, 'chat');
+        assert.equal(r3.protocolOverride, null);
+    });
 });
 
 describe('buildPeakBindings', () => {

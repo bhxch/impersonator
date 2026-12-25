@@ -29,12 +29,14 @@ function anthropicSystemText(content) {
 /**
  * 按端点协议与后端协议判定转换目标：
  * 仅 anthropic-compat 端点且后端为 openai / openai-responses 时需要转换。
+ * 映射 target_protocol 优先于后端 protocol（归一后的现行值由 config 保证）。
  * 返回 'chat' | 'responses' | null。
  */
-function conversionTarget(endpoint, backendConfig) {
+function conversionTarget(endpoint, backendConfig, mapping = null) {
     if (!endpoint || endpoint.protocol !== 'anthropic-compat' || !backendConfig) return null;
-    if (backendConfig.protocol === 'openai') return 'chat';
-    if (backendConfig.protocol === 'openai-responses') return 'responses';
+    const protocol = (mapping && mapping.target_protocol) || backendConfig.protocol;
+    if (protocol === 'openai') return 'chat';
+    if (protocol === 'openai-responses') return 'responses';
     return null;
 }
 

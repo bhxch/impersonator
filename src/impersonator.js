@@ -1412,6 +1412,7 @@ const server = http.createServer(async (req, res) => {
     const isJsonPost = req.method === 'POST' && (req.headers['content-type'] || '').includes('application/json');
     const hasMappings = Array.isArray(endpoint.mappings) && endpoint.mappings.length > 0;
     const defaultBackendCfg = Object.hasOwn(cfg.backends, endpoint.default_backend) ? cfg.backends[endpoint.default_backend] : undefined;
+    // 映射盲:带 target_protocol 映射的端点必有 mappings -> needsBody 恒真
     const defaultConverts = converter.conversionTarget(endpoint, defaultBackendCfg) !== null;
     const wantsModelFromBody = endpoint.responseModel === 'requested' && !requestedModel;
     const needsBody = isJsonPost && (hasMappings || wantsModelFromBody || defaultConverts);
@@ -1567,7 +1568,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // [C-2] 协议转换
-    convTarget = converter.conversionTarget(endpoint, backendConfig);
+    convTarget = converter.conversionTarget(endpoint, backendConfig, mapping);
     needsConversion = convTarget !== null;
     const convCtx = needsConversion ? {} : null;
 
