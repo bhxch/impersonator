@@ -198,7 +198,7 @@ Note: with `User=` set in the unit, the service user needs read access to **ever
 | `src/capture-archive.js` | Capture archive reading module (file enumeration / async chunked scanning into an index / record retrieval / body search) |
 | `src/viewer/` | Pure-logic modules shared by browser and node (incremental JSON scanner / SSE assembler / family parsers); **must be deployed alongside `src/`** — the admin page loads them via `/_admin/viewer/<name>.js` |
 | `public/admin.html` | Admin console page (config inspection / endpoint editing / logs / request stream / archive browser / large-body page; runtime-required, deployed to `public/` alongside `src/`) |
-| `tools/mock-backend.js` | Mock upstream server with programmable responses (for tests / troubleshooting); runnable as a CLI or reused in-process via `createMockServer()`; SSE supports the `sse.family: 'openai-responses'` event stream (Responses family in addition to Chat) |
+| `tools/mock-backend.js` | Mock upstream server with programmable responses (for tests / troubleshooting); runnable as a CLI or reused in-process via `createMockServer()`; SSE supports the `sse.family: 'openai-responses'` event stream (Responses family in addition to Anthropic) |
 | `deploy/impersonator.service` | systemd service unit file |
 | `impersonator.env.example` | Configuration example (annotated) |
 | `tests/unit/converter.test.js` | Anthropic↔OpenAI Chat protocol conversion unit tests |

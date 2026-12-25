@@ -1598,7 +1598,8 @@ const server = http.createServer(async (req, res) => {
 
     if (needsConversion && bodyJson) {
         // 估算 input tokens（纳入 system/messages/tools），仅作 message_start 占位，
-        // 真实值随后由 stream_options.include_usage 在 message_delta 回补
+        // 真实值随后在 message_delta 回补：Chat 走 stream_options.include_usage，
+        // Responses 走 response.completed 里的 response.usage
         anthropicInputTokens = converter.estimateInputTokens(bodyJson);
         bodyJson = convTarget === 'chat'
             ? converter.convertAnthropicToOpenaiRequest(bodyJson, convCtx)

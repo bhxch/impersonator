@@ -304,7 +304,7 @@
      * 族识别（叠权威信号）。
      * opts = { endpointProtocol, backendProtocol, side }
      *   side === 'request'         —— 端点 protocol==='anthropic-compat' → 入站必是 Anthropic 形态；
-     *   side === 'upstreamRequest' —— 上游形态由后端协议决定（'anthropic' → Anthropic，'openai' → Chat）；
+     *   side === 'upstreamRequest' —— 上游形态由后端协议决定（'anthropic' → Anthropic，'openai' → Chat，'openai-responses' → Responses）；
      *   其余 → 纯结构判据。
      */
     function detectFamilyForSide(text, opts) {
