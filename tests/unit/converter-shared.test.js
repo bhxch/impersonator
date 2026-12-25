@@ -149,4 +149,20 @@ describe('anthropicMessageToSse', () => {
         assert.equal(r.result.stop_reason, 'tool_use');
         assert.equal(r.result.usage.output_tokens, 3);
     });
+
+    it('should not duplicate a non-empty thinking signature', () => {
+        const msg = {
+            id: 'msg_2', type: 'message', role: 'assistant', model: 'm',
+            stop_reason: 'end_turn', stop_sequence: null,
+            content: [{ type: 'thinking', thinking: '想', signature: 'SIG-REAL' }],
+            usage: { input_tokens: 1, output_tokens: 1 }
+        };
+        const sse = anthropicMessageToSse(msg);
+        assert.match(sse, /"signature":"SIG-REAL"/);
+        const r = assembleSse(sse, {});
+        assert.equal(r.family, 'anthropic');
+        assert.equal(r.ok, true);
+        assert.deepEqual(r.result.content, msg.content);
+        assert.equal(r.result.content[0].signature, 'SIG-REAL');
+    });
 });

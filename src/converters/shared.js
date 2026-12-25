@@ -297,9 +297,11 @@ function anthropicMessageToSse(message) {
             }
             events.push(formatSSE('content_block_stop', { type: 'content_block_stop', index: i }));
         } else if (block.type === 'thinking') {
+            // 起始块签名恒为空串：非空签名只走 signature_delta（Anthropic 流语义，
+            // 下游按起始值 + delta 累加拼接，起始块再带一次会重复）
             events.push(formatSSE('content_block_start', {
                 type: 'content_block_start', index: i,
-                content_block: { type: 'thinking', thinking: '', signature: block.signature || '' }
+                content_block: { type: 'thinking', thinking: '', signature: '' }
             }));
             if (block.thinking) {
                 events.push(formatSSE('content_block_delta', {
