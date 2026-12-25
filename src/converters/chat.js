@@ -1,9 +1,9 @@
 // converters/chat.js — Anthropic ↔ OpenAI Chat 协议转换
 const { Transform } = require('stream');
-const crypto = require('crypto');
 const {
     isPlainObject,
     anthropicSystemText,
+    newMessageId,
     formatSSE,
     normalizeStrictSchema,
     convertThinkingConfig,
@@ -325,7 +325,7 @@ function convertOpenaiToAnthropicResponse(openaiRes, model, ctx) {
     }
 
     return {
-        id: 'msg_' + crypto.randomUUID().replace(/-/g, '').slice(0, 24),
+        id: newMessageId(),
         type: 'message',
         role: 'assistant',
         content,
@@ -347,7 +347,7 @@ const EMPTY_BUF = Buffer.alloc(0);
  * `ctx` 可选：携带请求侧记录的工具名映射（ctx.toolNameMap），用于还原清洗后的工具原名。
  */
 function createAnthropicStreamTransformer(model, inputTokens, ctx) {
-    const msgId = 'msg_' + crypto.randomUUID().replace(/-/g, '').slice(0, 24);
+    const msgId = newMessageId();
     let sentStart = false;
     let contentBlockIndex = -1;
     let currentBlockType = null;
