@@ -1,6 +1,13 @@
 // converters/chat.js — Anthropic ↔ OpenAI Chat 协议转换
 const { Transform } = require('stream');
 const crypto = require('crypto');
+const {
+    formatSSE,
+    normalizeStrictSchema,
+    convertThinkingConfig,
+    buildAnthropicUsage,
+    convertOpenaiErrorToAnthropic
+} = require('./shared');
 
 /**
  * Convert a single Anthropic content block to OpenAI format.
@@ -205,72 +212,6 @@ const FINISH_REASON_MAP = {
     content_filter: 'end_turn'
 };
 
-const STATUS_ERROR_MAP = {
-    400: 'invalid_request_error',
-    401: 'authentication_error',
-    403: 'permission_error',
-    404: 'not_found_error',
-    429: 'rate_limit_error',
-    500: 'api_error',
-    502: 'api_error',
-    529: 'overloaded_error',
-    503: 'overloaded_error'
-};
-
-/**
- * Build Anthropic usage from OpenAI usage.
- *
- * OpenAI's prompt_tokens is a TOTAL that already includes cached tokens
- * (prompt_tokens_details.cached_tokens and cache_creation_input_tokens),
- * whereas Anthropic's input_tokens semantics EXCLUDES them — cache hits/writes
- * are reported separately as cache_read_input_tokens / cache_creation_input_tokens.
- * Naively assigning prompt_tokens -> input_tokens double-counts the cache part.
- * Ref: https://github.com/QuantumNous/new-api/issues/4395
- */
-// 借鉴 APISIX openai-chat 的缓存口径：Details 优先，兼容 DeepSeek 的
-// prompt_cache_hit_tokens，以及多种厂商的 cache_creation 别名。
-const CACHE_CREATION_DETAIL_KEYS = [
-    'cache_creation_tokens', 'cache_write_tokens', 'cache_creation_input_tokens'
-];
-
-function cacheReadTokens(oaiUsage) {
-    if (!oaiUsage || typeof oaiUsage !== 'object') return 0;
-    const details = oaiUsage.prompt_tokens_details;
-    if (details && typeof details === 'object' && typeof details.cached_tokens === 'number') {
-        return details.cached_tokens;
-    }
-    if (typeof oaiUsage.prompt_cache_hit_tokens === 'number') {
-        return oaiUsage.prompt_cache_hit_tokens;
-    }
-    return 0;
-}
-
-function cacheCreationTokens(oaiUsage) {
-    if (!oaiUsage || typeof oaiUsage !== 'object') return 0;
-    const top = oaiUsage.cache_creation_input_tokens;
-    if (typeof top === 'number' && top > 0) return top;
-    const details = oaiUsage.prompt_tokens_details;
-    if (details && typeof details === 'object') {
-        for (const key of CACHE_CREATION_DETAIL_KEYS) {
-            const v = details[key];
-            if (typeof v === 'number' && v > 0) return v;
-        }
-    }
-    return 0;
-}
-
-function buildAnthropicUsage(oaiUsage) {
-    const promptTokens = oaiUsage?.prompt_tokens || 0;
-    const cacheRead = cacheReadTokens(oaiUsage);
-    const cacheCreation = cacheCreationTokens(oaiUsage);
-    return {
-        input_tokens: Math.max(0, promptTokens - cacheRead - cacheCreation),
-        cache_creation_input_tokens: cacheCreation,
-        cache_read_input_tokens: cacheRead,
-        output_tokens: oaiUsage?.completion_tokens || 0
-    };
-}
-
 /**
  * Rough estimate of input token count for an Anthropic request body.
  * Only a placeholder for message_start.usage.input_tokens in streaming — the
@@ -317,10 +258,6 @@ function convertOpenaiToAnthropicResponse(openaiRes, model) {
         stop_sequence: null,
         usage: buildAnthropicUsage(openaiRes.usage)
     };
-}
-
-function formatSSE(eventType, data) {
-    return `event: ${eventType}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
 const EMPTY_BUF = Buffer.alloc(0);
@@ -628,72 +565,6 @@ function createModelRewriteStream(modelName) {
             cb();
         }
     });
-}
-
-/**
- * Convert an OpenAI error to Anthropic error format.
- */
-function convertOpenaiErrorToAnthropic(openaiError, statusCode) {
-    let errorType = 'api_error';
-    let message = 'Unknown error';
-    if (openaiError?.error) {
-        errorType = openaiError.error.type || STATUS_ERROR_MAP[statusCode] || 'api_error';
-        message = openaiError.error.message || 'Unknown error';
-    } else if (statusCode) {
-        errorType = STATUS_ERROR_MAP[statusCode] || 'api_error';
-        message = `HTTP ${statusCode}`;
-    }
-    return { type: 'error', error: { type: errorType, message } };
-}
-
-// 借鉴 APISIX：thinking → OpenAI reasoning_effort
-// adaptive 的深度由 output_config.effort 决定（原样转发；缺省 medium）；
-// enabled 按 budget_tokens 分档；disabled/其它不出字段。
-const ADAPTIVE_DEFAULT_EFFORT = 'medium';
-const EFFORT_LOW_BUDGET = 1024;
-const EFFORT_MEDIUM_BUDGET = 2048;
-const EFFORT_HIGH_BUDGET = 4096;
-
-function convertThinkingConfig(thinking, outputConfig) {
-    if (!thinking || typeof thinking !== 'object' || Array.isArray(thinking)) return null;
-    if (thinking.type === 'adaptive') {
-        if (outputConfig && typeof outputConfig === 'object'
-                && typeof outputConfig.effort === 'string' && outputConfig.effort !== '') {
-            return outputConfig.effort;
-        }
-        return ADAPTIVE_DEFAULT_EFFORT;
-    }
-    if (thinking.type !== 'enabled') return null;
-    const budget = typeof thinking.budget_tokens === 'number' ? thinking.budget_tokens : 0;
-    if (budget >= EFFORT_HIGH_BUDGET) return 'high';
-    if (budget >= EFFORT_MEDIUM_BUDGET) return 'medium';
-    if (budget >= EFFORT_LOW_BUDGET) return 'low';
-    return 'minimal';
-}
-
-// 借鉴 APISIX：structured outputs 映射为 OpenAI response_format(json_schema, strict)
-// OpenAI strict 模式要求每个 object 的 additionalProperties=false 且所有属性
-// 都列进 required（递归处理 items / anyOf / oneOf / allOf / $defs / definitions）。
-function normalizeStrictSchema(schema) {
-    if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return;
-    if (schema.type === 'object' && schema.properties && typeof schema.properties === 'object'
-            && !Array.isArray(schema.properties)) {
-        schema.additionalProperties = false;
-        const names = Object.keys(schema.properties).sort();
-        for (const name of names) normalizeStrictSchema(schema.properties[name]);
-        schema.required = names;
-    }
-    normalizeStrictSchema(schema.items);
-    for (const key of ['anyOf', 'oneOf', 'allOf']) {
-        if (Array.isArray(schema[key])) {
-            for (const sub of schema[key]) normalizeStrictSchema(sub);
-        }
-    }
-    for (const key of ['$defs', 'definitions']) {
-        if (schema[key] && typeof schema[key] === 'object' && !Array.isArray(schema[key])) {
-            for (const name of Object.keys(schema[key])) normalizeStrictSchema(schema[key][name]);
-        }
-    }
 }
 
 /**

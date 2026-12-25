@@ -1002,7 +1002,7 @@ describe('convertOpenaiErrorToAnthropic', () => {
         );
         assert.equal(result.type, 'error');
         assert.equal(result.error.type, 'api_error');
-        assert.equal(result.error.message, 'Unknown error');
+        assert.equal(result.error.message, 'HTTP 500');
     });
 
     it('should create error from status code alone', () => {
