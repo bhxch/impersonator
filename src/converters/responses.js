@@ -3,7 +3,12 @@ const {
     sanitizeToolName,
     convertThinkingConfig,
     normalizeStrictSchema,
-    mapServiceTier
+    mapServiceTier,
+    newMessageId,
+    newToolUseId,
+    restoreToolName,
+    parseArguments,
+    buildResponsesAnthropicUsage
 } = require('./shared');
 
 function isPlainObject(v) {
@@ -297,6 +302,103 @@ function convertAnthropicToResponsesRequest(anthropicBody, ctx) {
     return result;
 }
 
+/**
+ * reasoning item 文本：优先 content[].text 拼接，为空则退回 summary[].text，`\n` 连接。
+ */
+function reasoningItemText(item) {
+    const join = parts => {
+        if (!Array.isArray(parts)) return '';
+        return parts
+            .filter(p => p && typeof p === 'object' && typeof p.text === 'string')
+            .map(p => p.text)
+            .join('\n');
+    };
+    return join(item.content) || join(item.summary);
+}
+
+/**
+ * Responses status / incomplete_details → Anthropic stop_reason。
+ * completed 或 status 缺失时按是否产出 tool_use 判定；其它状态兜底 end_turn。
+ */
+function mapResponsesStopReason(resp, hasToolUse) {
+    const status = resp.status;
+    if (status === undefined || status === null || status === 'completed') {
+        return hasToolUse ? 'tool_use' : 'end_turn';
+    }
+    if (status === 'incomplete') {
+        const reason = resp.incomplete_details?.reason;
+        if (reason === 'max_output_tokens') return 'max_tokens';
+        if (reason === 'content_filter') return 'refusal';
+    }
+    return 'end_turn';
+}
+
+/**
+ * Convert an OpenAI Responses non-streaming response to Anthropic format.
+ * `model` 可选：覆盖响应中的模型名（responseModel=requested 时传客户端请求名），
+ * 缺省透传 resp.model。
+ * `ctx` 可选：携带请求侧记录的工具名映射（ctx.toolNameMap），用于还原清洗后的工具原名。
+ */
+function convertResponsesToAnthropicResponse(resp, model, ctx) {
+    const r = isPlainObject(resp) ? resp : {};
+    const output = Array.isArray(r.output) ? r.output : [];
+    const content = [];
+    let hasToolUse = false;
+
+    for (const item of output) {
+        if (!item || typeof item !== 'object') continue;
+        if (item.type === 'reasoning') {
+            const thinking = reasoningItemText(item);
+            if (thinking) {
+                // Anthropic thinking 块必须带 signature；上游 Responses 无签名，补空串
+                content.push({ type: 'thinking', thinking, signature: '' });
+            }
+            continue;
+        }
+        if (item.type === 'message') {
+            const parts = Array.isArray(item.content) ? item.content : [];
+            for (const part of parts) {
+                if (!part || typeof part !== 'object') continue;
+                if (part.type === 'output_text') {
+                    content.push({
+                        type: 'text',
+                        text: typeof part.text === 'string' ? part.text : ''
+                    });
+                } else if (part.type === 'refusal') {
+                    content.push({ type: 'text', text: part.refusal ?? part.text ?? '' });
+                }
+            }
+            continue;
+        }
+        if (item.type === 'function_call') {
+            content.push({
+                type: 'tool_use',
+                id: item.call_id || item.id || newToolUseId(),
+                name: restoreToolName(item.name || '', ctx),
+                input: parseArguments(item.arguments)
+            });
+            hasToolUse = true;
+        }
+    }
+
+    // Anthropic content 不可为空：无正文无工具时补空 text 块
+    if (content.length === 0) {
+        content.push({ type: 'text', text: '' });
+    }
+
+    return {
+        id: newMessageId(),
+        type: 'message',
+        role: 'assistant',
+        content,
+        model: model || r.model,
+        stop_reason: mapResponsesStopReason(r, hasToolUse),
+        stop_sequence: null,
+        usage: buildResponsesAnthropicUsage(r.usage)
+    };
+}
+
 module.exports = {
-    convertAnthropicToResponsesRequest
+    convertAnthropicToResponsesRequest,
+    convertResponsesToAnthropicResponse
 };

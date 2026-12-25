@@ -2,7 +2,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const converter = require('../../src/converter');
 
-const { convertAnthropicToResponsesRequest } = converter;
+const { convertAnthropicToResponsesRequest, convertResponsesToAnthropicResponse } = converter;
 
 const SIMPLE_MESSAGES = [{ role: 'user', content: 'hi' }];
 
@@ -651,5 +651,278 @@ describe('convertAnthropicToResponsesRequest', () => {
         assert.equal(ctx.toolNameMap.get(clean), 'bad name!');
         assert.equal(result.input[0].name, clean);
         assert.deepEqual(result.tool_choice, { type: 'function', name: clean });
+    });
+});
+
+const ZERO_USAGE = {
+    input_tokens: 0,
+    cache_creation_input_tokens: 0,
+    cache_read_input_tokens: 0,
+    output_tokens: 0
+};
+
+describe('convertResponsesToAnthropicResponse', () => {
+    it('should be exported through src/converter facade', () => {
+        assert.equal(typeof convertResponsesToAnthropicResponse, 'function');
+    });
+
+    it('should convert message output_text to text block with passthrough model', () => {
+        const result = convertResponsesToAnthropicResponse({
+            model: 'gpt-5',
+            status: 'completed',
+            output: [{
+                type: 'message',
+                role: 'assistant',
+                content: [{ type: 'output_text', text: 'hello' }]
+            }]
+        });
+        assert.match(result.id, /^msg_/);
+        assert.equal(result.type, 'message');
+        assert.equal(result.role, 'assistant');
+        assert.equal(result.model, 'gpt-5');
+        assert.equal(result.stop_reason, 'end_turn');
+        assert.equal(result.stop_sequence, null);
+        assert.deepEqual(result.content, [{ type: 'text', text: 'hello' }]);
+    });
+
+    it('should map reasoning summary text to thinking with empty signature', () => {
+        const result = convertResponsesToAnthropicResponse({
+            output: [{
+                type: 'reasoning',
+                summary: [
+                    { type: 'summary_text', text: 'step 1' },
+                    { type: 'summary_text', text: 'step 2' }
+                ]
+            }]
+        });
+        assert.deepEqual(result.content, [
+            { type: 'thinking', thinking: 'step 1\nstep 2', signature: '' }
+        ]);
+    });
+
+    it('should prefer reasoning content text over summary', () => {
+        const result = convertResponsesToAnthropicResponse({
+            output: [{
+                type: 'reasoning',
+                content: [{ type: 'reasoning_text', text: 'raw' }],
+                summary: [{ type: 'summary_text', text: 'summary' }]
+            }]
+        });
+        assert.deepEqual(result.content, [
+            { type: 'thinking', thinking: 'raw', signature: '' }
+        ]);
+    });
+
+    it('should skip empty reasoning items', () => {
+        const result = convertResponsesToAnthropicResponse({
+            output: [
+                { type: 'reasoning' },
+                { type: 'reasoning', summary: [] },
+                {
+                    type: 'reasoning',
+                    content: [{ type: 'reasoning_text', text: '' }],
+                    summary: [{ type: 'summary_text', text: '' }]
+                },
+                { type: 'message', content: [{ type: 'output_text', text: 'ok' }] }
+            ]
+        });
+        assert.deepEqual(result.content, [{ type: 'text', text: 'ok' }]);
+    });
+
+    it('should map output_text and refusal parts to separate text blocks', () => {
+        const result = convertResponsesToAnthropicResponse({
+            output: [{
+                type: 'message',
+                role: 'assistant',
+                content: [
+                    { type: 'output_text', text: 'hello', annotations: [{ type: 'url_citation' }] },
+                    { type: 'refusal', refusal: 'cannot comply' },
+                    { type: 'refusal', text: 'fallback text' }
+                ]
+            }]
+        });
+        assert.deepEqual(result.content, [
+            { type: 'text', text: 'hello' },
+            { type: 'text', text: 'cannot comply' },
+            { type: 'text', text: 'fallback text' }
+        ]);
+    });
+
+    it('should map function_call to tool_use with call_id priority and parsed arguments', () => {
+        const result = convertResponsesToAnthropicResponse({
+            output: [{
+                type: 'function_call',
+                call_id: 'call_1',
+                id: 'fc_1',
+                name: 'get_weather',
+                arguments: '{"city":"Paris"}'
+            }]
+        });
+        assert.deepEqual(result.content, [{
+            type: 'tool_use',
+            id: 'call_1',
+            name: 'get_weather',
+            input: { city: 'Paris' }
+        }]);
+        assert.equal(result.stop_reason, 'tool_use');
+    });
+
+    it('should fall back to item id then generated toolu_ id and default bad arguments to {}', () => {
+        const byId = convertResponsesToAnthropicResponse({
+            output: [{ type: 'function_call', id: 'fc_2', name: 'x', arguments: '{bad' }]
+        });
+        assert.deepEqual(byId.content, [
+            { type: 'tool_use', id: 'fc_2', name: 'x', input: {} }
+        ]);
+
+        const generated = convertResponsesToAnthropicResponse({
+            output: [{ type: 'function_call', name: 'y' }]
+        });
+        assert.equal(generated.content.length, 1);
+        assert.match(generated.content[0].id, /^toolu_/);
+        assert.equal(generated.content[0].name, 'y');
+        assert.deepEqual(generated.content[0].input, {});
+    });
+
+    it('should restore tool names via ctx and ignore unknown/custom tool items', () => {
+        const ctx = { toolNameMap: new Map([['bad_name_abcd1234', 'bad name!']]) };
+        const result = convertResponsesToAnthropicResponse({
+            output: [
+                { type: 'custom_tool_call', call_id: 'c1', name: 'custom', input: 'x' },
+                { type: 'web_search_call', id: 'ws1', status: 'completed' },
+                { type: 'weird' },
+                {
+                    type: 'function_call',
+                    call_id: 'call_1',
+                    name: 'bad_name_abcd1234',
+                    arguments: '{}'
+                }
+            ]
+        }, undefined, ctx);
+        assert.deepEqual(result.content, [
+            { type: 'tool_use', id: 'call_1', name: 'bad name!', input: {} }
+        ]);
+    });
+
+    it('should preserve output item order across reasoning/message/function_call', () => {
+        const result = convertResponsesToAnthropicResponse({
+            output: [
+                { type: 'reasoning', summary: [{ type: 'summary_text', text: 'think' }] },
+                { type: 'message', content: [{ type: 'output_text', text: 'answer' }] },
+                { type: 'function_call', call_id: 'call_1', name: 'fn', arguments: '{"a":1}' }
+            ]
+        });
+        assert.deepEqual(result.content, [
+            { type: 'thinking', thinking: 'think', signature: '' },
+            { type: 'text', text: 'answer' },
+            { type: 'tool_use', id: 'call_1', name: 'fn', input: { a: 1 } }
+        ]);
+    });
+
+    describe('stop_reason', () => {
+        const messageOutput = [{
+            type: 'message',
+            content: [{ type: 'output_text', text: 'hi' }]
+        }];
+        const functionOutput = [{
+            type: 'function_call',
+            call_id: 'call_1',
+            name: 'fn',
+            arguments: '{}'
+        }];
+
+        it('should return end_turn for completed without tool_use', () => {
+            const result = convertResponsesToAnthropicResponse({
+                status: 'completed',
+                output: messageOutput
+            });
+            assert.equal(result.stop_reason, 'end_turn');
+        });
+
+        it('should return tool_use for completed with function_call', () => {
+            const result = convertResponsesToAnthropicResponse({
+                status: 'completed',
+                output: functionOutput
+            });
+            assert.equal(result.stop_reason, 'tool_use');
+        });
+
+        it('should map incomplete max_output_tokens to max_tokens', () => {
+            const result = convertResponsesToAnthropicResponse({
+                status: 'incomplete',
+                incomplete_details: { reason: 'max_output_tokens' },
+                output: messageOutput
+            });
+            assert.equal(result.stop_reason, 'max_tokens');
+        });
+
+        it('should map incomplete content_filter to refusal', () => {
+            const result = convertResponsesToAnthropicResponse({
+                status: 'incomplete',
+                incomplete_details: { reason: 'content_filter' },
+                output: messageOutput
+            });
+            assert.equal(result.stop_reason, 'refusal');
+        });
+
+        it('should return tool_use when status is missing and output has function_call', () => {
+            const result = convertResponsesToAnthropicResponse({ output: functionOutput });
+            assert.equal(result.stop_reason, 'tool_use');
+        });
+
+        it('should default other incomplete/failed/cancelled statuses to end_turn', () => {
+            for (const status of ['incomplete', 'failed', 'cancelled']) {
+                const result = convertResponsesToAnthropicResponse({
+                    status,
+                    incomplete_details: { reason: 'other' },
+                    output: messageOutput
+                });
+                assert.equal(result.stop_reason, 'end_turn', status);
+            }
+        });
+    });
+
+    it('should convert usage subtracting cached tokens', () => {
+        const result = convertResponsesToAnthropicResponse({
+            usage: {
+                input_tokens: 100,
+                input_tokens_details: { cached_tokens: 40 },
+                output_tokens: 7
+            },
+            output: []
+        });
+        assert.deepEqual(result.usage, {
+            input_tokens: 60,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 40,
+            output_tokens: 7
+        });
+    });
+
+    it('should return empty text block, end_turn and zero usage for empty/malformed responses', () => {
+        for (const resp of [{}, { output: [] }, { output: 'bad' }, null, undefined, 'nope', []]) {
+            const result = convertResponsesToAnthropicResponse(resp);
+            assert.deepEqual(result.content, [{ type: 'text', text: '' }], JSON.stringify(resp));
+            assert.equal(result.stop_reason, 'end_turn');
+            assert.deepEqual(result.usage, ZERO_USAGE);
+            assert.match(result.id, /^msg_/);
+            assert.equal(result.type, 'message');
+            assert.equal(result.role, 'assistant');
+            assert.equal(result.stop_sequence, null);
+        }
+    });
+
+    it('should prefer model override argument over resp.model', () => {
+        const overridden = convertResponsesToAnthropicResponse(
+            { model: 'upstream-model', output: [] },
+            'client-model'
+        );
+        assert.equal(overridden.model, 'client-model');
+
+        const fallback = convertResponsesToAnthropicResponse({
+            model: 'upstream-model',
+            output: []
+        });
+        assert.equal(fallback.model, 'upstream-model');
     });
 });
