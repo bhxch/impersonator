@@ -310,7 +310,7 @@ git commit -m "fix(converter): Chat 流式补齐错误事件/空流起始/stop_r
 
 **Files:**
 - Create: `src/converters/responses.js`
-- Modify: `src/converter.js`（facade re-export responses）
+- Modify: `src/converter.js`（facade 改为对象展开合并 `./converters/chat`、`./converters/shared`、`./converters/responses` 三个模块的导出，后续任务给 responses.js 加的函数自动可用）
 - Test: `tests/unit/converter-responses.test.js`（新建）
 
 **Interfaces:**
