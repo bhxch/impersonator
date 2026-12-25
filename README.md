@@ -228,6 +228,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 | `tests/unit/logbuf.test.js` | 日志环形缓冲单元测试 |
 | `tests/unit/capture.test.js` | 抓包模块单元测试 |
 | `tests/unit/capture-archive.test.js` | 抓包归档模块单元测试 |
+| `tests/unit/body-codec.test.js` | Content-Encoding 链编解码单元测试（声明解析 / 逆序解码 / 谎报检测 / 体积上限） |
 | `tests/unit/json-scan.test.js` | 增量 JSON 扫描器单元测试 |
 | `tests/unit/viewer-families.test.js` | 族描述表 / 族识别 / 族解析器单元测试 |
 | `tests/unit/viewer-sse.test.js` | SSE 事件解析与组装单元测试 |

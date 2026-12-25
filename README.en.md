@@ -212,6 +212,7 @@ Note: with `User=` set in the unit, the service user needs read access to **ever
 | `tests/unit/logbuf.test.js` | Log ring buffer unit tests |
 | `tests/unit/capture.test.js` | Capture module unit tests |
 | `tests/unit/capture-archive.test.js` | Capture archive module unit tests |
+| `tests/unit/body-codec.test.js` | Content-Encoding chain codec unit tests (declaration parsing / reverse-order decoding / lying detection / size limits) |
 | `tests/unit/json-scan.test.js` | Incremental JSON scanner unit tests |
 | `tests/unit/viewer-families.test.js` | Family table / family detection / family parsers unit tests |
 | `tests/unit/viewer-sse.test.js` | SSE event parsing and assembly unit tests |
