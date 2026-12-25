@@ -93,12 +93,14 @@ const convertOpenaiErrorToAnthropic = convertUpstreamErrorToAnthropic;
 
 /**
  * 流内 error 事件 payload 解析失败或非纯对象时的兜底错误体：
- * JSON 字符串取其内容，其余取原始 payload 文本，空则 'upstream error'。
+ * JSON 字符串取其内容，其余取原始 payload 文本；trim 后为空或恰为 JSON
+ * null 字面量时视为缺失，回退 'upstream error'。
  */
 function errorFromRawPayload(payload, parsed) {
+    const raw = typeof payload === 'string' ? payload.trim() : '';
     let message;
     if (typeof parsed === 'string') message = parsed.trim();
-    else message = typeof payload === 'string' ? payload.trim() : '';
+    else message = raw === 'null' ? '' : raw;
     return { error: { type: 'api_error', message: message || 'upstream error' } };
 }
 

@@ -290,7 +290,7 @@ usage = {
 | `response.failed` | 取 `response.error`（缺失则 `{message:'response failed', type:'api_error'}`）→ `event: error`（§6 映射）；标记 `done`（不发 message_delta/message_stop） |
 | `error` 事件 / data 为 `{type:'error'}` / 顶层含 `error` | 同上，转 `event: error` 并终止（若流已 `done` 则忽略） |
 | `response.output_text.annotation.added`、`response.content_part.done`、`response.reasoning_summary_part.added`、`ping`、未知 | 忽略 |
-| `[DONE]` / 输入流 EOF（flush） | 若尚未 `done`：走 `response.completed` 的收尾逻辑，用 `finalResponse`（若有）或最后已知状态；`sentStart` 为假时也要先发 `message_start` 再 `message_delta` + `message_stop`（stop_reason 取 `lastStopReason || 'end_turn'`，usage 无则 `{output_tokens:0}`） |
+| `[DONE]` / 输入流 EOF（flush） | 若尚未 `done`：走 `response.completed` 的收尾逻辑，用 `finalResponse`（若有）或最后已知状态；`sentStart` 为假时也要先发 `message_start` 再 `message_delta` + `message_stop`（stop_reason 取 `lastStopReason || (sawToolUse ? 'tool_use' : 'end_turn')`，usage 无则 `{output_tokens:0}`） |
 
 **块管理细则**
 

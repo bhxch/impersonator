@@ -509,33 +509,70 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
         }));
     }
 
+    const KIND_HINTS = new Set(['message', 'reasoning', 'function_call']);
+
+    function normalizeKind(kind) {
+        return KIND_HINTS.has(kind) ? kind : null;
+    }
+
+    function kindFromEvent(event) {
+        const eventItem = isPlainObject(event.item) ? event.item : null;
+        const itemKind = eventItem ? normalizeKind(eventItem.type) : null;
+        if (itemKind) return itemKind;
+        const type = typeof event.type === 'string' ? event.type : '';
+        if (type.includes('function_call_arguments')) return 'function_call';
+        if (type.includes('reasoning')) return 'reasoning';
+        if (type.includes('output_text') || type.includes('refusal') || type.includes('content_part')) {
+            return 'message';
+        }
+        return null;
+    }
+
     // 认领退化/仅绑定单维度的记录：带 id/index 的事件按未绑定维度匹配，
     // 避免简化网关先发无信封 delta 再发带 id/index 的 completed/done 时另起新块重复输出
-    function findClaimableRecord(itemId, outIdx) {
-        if (itemId === null && outIdx === null) return singleRec;
+    function findClaimableRecord(itemId, outIdx, kind, allowDoneClaim) {
+        if (itemId === null && outIdx === null) {
+            if (singleRec) return singleRec;
+            if (kind) {
+                const candidates = allRecords.filter(rec =>
+                    !rec.done && rec.type === kind
+                    && (rec.blockKeys.size === 0 || rec.envelopeClaimed));
+                if (candidates.length === 1) {
+                    // 记住该记录已被无信封事件认领：首条 delta 开块后后续无信封增量仍归属同一 item
+                    candidates[0].envelopeClaimed = true;
+                    return candidates[0];
+                }
+            }
+            return null;
+        }
         const compatible = rec => {
             if (itemId !== null && rec.itemId !== null && rec.itemId !== itemId) return false;
             if (outIdx !== null && rec.outputIndex !== null && rec.outputIndex !== outIdx) return false;
             return true;
         };
         if (singleRec && compatible(singleRec)) return singleRec;
+        const sharesDimension = rec =>
+            (itemId !== null && rec.itemId === itemId)
+            || (outIdx !== null && rec.outputIndex === outIdx);
         for (const rec of allRecords) {
-            if (rec !== singleRec && compatible(rec)) return rec;
+            if (rec === singleRec || !compatible(rec)) continue;
+            if (sharesDimension(rec) || !rec.done || allowDoneClaim) return rec;
         }
         return null;
     }
 
-    function resolveItem(event, { create = true } = {}) {
+    function resolveItem(event, { create = true, kind = null, allowDoneClaim = false } = {}) {
         const eventItem = isPlainObject(event.item) ? event.item : null;
         const itemId = (typeof event.item_id === 'string' && event.item_id)
             || (eventItem && typeof eventItem.id === 'string' && eventItem.id)
             || null;
         const outIdx = typeof event.output_index === 'number' ? event.output_index : null;
+        const kindHint = normalizeKind(kind) || kindFromEvent(event);
 
         let rec = null;
         if (itemId) rec = itemsById.get(itemId) || null;
         if (!rec && outIdx !== null) rec = itemsByOutputIndex.get(outIdx) || null;
-        if (!rec) rec = findClaimableRecord(itemId, outIdx);
+        if (!rec) rec = findClaimableRecord(itemId, outIdx, kindHint, allowDoneClaim);
         if (!rec && !create) return null;
         if (!rec) {
             const key = itemId ? 'id:' + itemId
@@ -549,6 +586,7 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
                 name: null,
                 added: false,
                 done: false,
+                envelopeClaimed: false,
                 blockKeys: new Set(),
                 pendingArgs: '',
                 summaryEmitted: new Map(),
@@ -785,7 +823,7 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
     function handleItemAdded(stream, json) {
         ensureStart(stream);
         const item = isPlainObject(json.item) ? json.item : {};
-        const rec = resolveItem(json);
+        const rec = resolveItem(json, { kind: item.type || null });
         mergeItemMeta(rec, item);
         rec.added = true;
         if (item.type === 'function_call' || rec.type === 'function_call') {
@@ -800,7 +838,7 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
         ensureStart(stream);
         const part = isPlainObject(json.part) ? json.part : {};
         if (part.type !== 'output_text' && part.type !== 'refusal') return;
-        const rec = resolveItem(json);
+        const rec = resolveItem(json, { kind: 'message' });
         if (!rec.type) rec.type = 'message';
         const contentIndex = typeof json.content_index === 'number' ? json.content_index : 0;
         const block = ensureTextBlock(rec, contentIndex);
@@ -811,7 +849,7 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
         const delta = typeof json.delta === 'string' ? json.delta : '';
         if (!delta) return;
         ensureStart(stream);
-        const rec = resolveItem(json);
+        const rec = resolveItem(json, { kind: 'message' });
         if (!rec.type) rec.type = 'message';
         const contentIndex = typeof json.content_index === 'number' ? json.content_index : 0;
         const block = ensureTextBlock(rec, contentIndex);
@@ -823,7 +861,7 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
         const delta = typeof json.delta === 'string' ? json.delta : '';
         if (!delta) return;
         ensureStart(stream);
-        const rec = resolveItem(json);
+        const rec = resolveItem(json, { kind: 'reasoning' });
         if (!rec.type) rec.type = 'reasoning';
         const block = ensureThinkingBlock(rec);
         if (type === 'response.reasoning_summary_text.delta') {
@@ -839,7 +877,7 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
         const delta = typeof json.delta === 'string' ? json.delta : '';
         if (!delta) return;
         ensureStart(stream);
-        const rec = resolveItem(json);
+        const rec = resolveItem(json, { kind: 'function_call' });
         if (!rec.type) rec.type = 'function_call';
         const block = blocks.get('tool:' + rec.key);
         if (!block || !block.opened) {
@@ -859,7 +897,7 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
                 : (typeof json.text === 'string' ? json.text : ''))
             : (typeof json.text === 'string' ? json.text : '');
         if (!text) return;
-        const rec = resolveItem(json);
+        const rec = resolveItem(json, { kind: 'message' });
         if (!rec.type) rec.type = 'message';
         const contentIndex = typeof json.content_index === 'number' ? json.content_index : 0;
         const block = ensureTextBlock(rec, contentIndex);
@@ -870,7 +908,7 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
     // function_call_arguments.done 兜底：元数据未到先暂存；已开块按缺失后缀补齐
     function handleArgsDone(stream, json) {
         ensureStart(stream);
-        const rec = resolveItem(json);
+        const rec = resolveItem(json, { kind: 'function_call' });
         if (!rec.type) rec.type = 'function_call';
         const args = typeof json.arguments === 'string' ? json.arguments : '';
         if (!args) return;
@@ -909,7 +947,7 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
         }
         if (!text) return;
         ensureStart(stream);
-        const rec = resolveItem(json);
+        const rec = resolveItem(json, { kind: 'reasoning' });
         if (!rec.type) rec.type = 'reasoning';
         const block = ensureThinkingBlock(rec);
         if (summaryIndex !== null) {
@@ -922,7 +960,7 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
     function handleItemDone(stream, json) {
         ensureStart(stream);
         const item = isPlainObject(json.item) ? json.item : {};
-        const rec = resolveItem(json);
+        const rec = resolveItem(json, { kind: item.type || null });
         mergeItemMeta(rec, item);
         const itemType = (typeof item.type === 'string' && item.type) || rec.type || '';
         if (itemType === 'function_call') {
@@ -952,7 +990,12 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
         if (id) rec = itemsById.get(id) || null;
         if (!rec && itemsByOutputIndex.has(index)) rec = itemsByOutputIndex.get(index);
         if (!rec && callId) rec = itemsById.get(callId) || null;
-        if (!rec) rec = resolveItem({ item_id: id || undefined, output_index: index, item });
+        if (!rec) {
+            rec = resolveItem(
+                { item_id: id || undefined, output_index: index, item },
+                { kind: item.type || null, allowDoneClaim: true }
+            );
+        }
         if (rec.outputIndex === null) {
             rec.outputIndex = index;
             if (!itemsByOutputIndex.has(index)) itemsByOutputIndex.set(index, rec);
@@ -1066,7 +1109,7 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
     }
 
     // [DONE] / EOF：未 done 时按完成收尾；未发 start 先补，未关块全关，
-    // stop_reason 取 lastStopReason || 'end_turn'，usage 无则 {output_tokens:0}
+    // stop_reason 取 lastStopReason || (sawToolUse ? 'tool_use' : 'end_turn')，usage 无则 {output_tokens:0}
     function finalizeStream(stream) {
         if (streamDone) return;
         ensureStart(stream);
@@ -1077,7 +1120,7 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
         const usage = usageSrc
             ? buildResponsesAnthropicUsage(usageSrc)
             : { output_tokens: 0 };
-        writeStopEvents(stream, lastStopReason || 'end_turn', usage);
+        writeStopEvents(stream, lastStopReason || (sawToolUse ? 'tool_use' : 'end_turn'), usage);
     }
 
     function handleEvent(stream, json, eventName) {
