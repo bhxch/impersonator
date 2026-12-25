@@ -289,6 +289,50 @@ describe('buildConfig', () => {
                 { pattern: 'a', target_backend: 'api', target_protocol: 'gemini' }] }]),
         }), /target_protocol 取值无效/);
     });
+    it('别名端点:等价默认字段放行,实质覆盖按原始输入拒载', () => {
+        const ok = config.buildConfig({
+            BACKENDS: JSON.stringify({ api: { target: 'https://api.example.com/v1/' } }),
+            ENDPOINTS: JSON.stringify([
+                { path: '/real', default_backend: 'api' },
+                { path: '/a', alias_target: '/real' },
+                { path: '/b', alias_target: '/real', protocol: 'passthrough', mappings: [], default_backend: null, responseModel: 'upstream', peak: null, maxRetryAfter: null },
+                { path: '/c', alias_target: '/real', stripPathPrefix: true },
+            ]),
+        });
+        assert.equal(ok.endpoints.length, 4);
+        assert.equal(ok.endpoints[1].alias_target, '/real');
+        const mk = (aliasEp) => config.buildConfig({
+            BACKENDS: JSON.stringify({ api: { target: 'https://api.example.com/v1/' } }),
+            ENDPOINTS: JSON.stringify([{ path: '/real', default_backend: 'api' }, aliasEp]),
+        });
+        assert.throws(() => mk({ path: '/a', alias_target: '/real', protocol: 'anthropic-compat' }), /不得声明继承类字段: protocol/);
+        assert.throws(() => mk({ path: '/a', alias_target: '/real', mappings: [{ pattern: 'x' }] }), /不得声明继承类字段: mappings/);
+        assert.throws(() => mk({ path: '/a', alias_target: '/real', default_backend: 'api' }), /不得声明继承类字段: default_backend/);
+        assert.throws(() => mk({ path: '/a', alias_target: '/real', responseModel: 'requested' }), /不得声明继承类字段: responseModel/);
+        assert.throws(() => mk({ path: '/a', alias_target: '/real', peak: { tz: 'UTC', windows: [{ start: '00:00', end: '01:00' }] } }), /不得声明继承类字段: peak/);
+        assert.throws(() => mk({ path: '/a', alias_target: '/real', maxRetryAfter: 5 }), /不得声明继承类字段: maxRetryAfter/);
+        assert.throws(() => mk({ path: '/a', alias_target: 123 }), /alias_target 须为字符串/);
+    });
+
+    it('别名引用校验:未定义目标/指向别名/指向自身抛错;定义顺序无关;前缀重叠仅告警', () => {
+        const be = JSON.stringify({ api: { target: 'https://api.example.com/v1/' } });
+        const build = (eps) => config.buildConfig({ BACKENDS: be, ENDPOINTS: JSON.stringify(eps) });
+        assert.throws(() => build([{ path: '/a', alias_target: '/nope' }]), /未指向已存在的端点/);
+        assert.throws(() => build([
+            { path: '/real', default_backend: 'api' },
+            { path: '/a1', alias_target: '/real' },
+            { path: '/a2', alias_target: '/a1' },
+        ]), /指向了别名端点或自身/);
+        assert.throws(() => build([{ path: '/a', alias_target: '/a' }]), /指向了别名端点或自身/);
+        const cfg = build([{ path: '/a', alias_target: '/real' }, { path: '/real', default_backend: 'api' }]);
+        assert.equal(cfg.endpoints.length, 2); // 目标定义在别名之后也合法
+        const warns = [];
+        const orig = console.warn;
+        console.warn = (...a) => warns.push(a.join(' '));
+        try { build([{ path: '/real', default_backend: 'api' }, { path: '/real-alias', alias_target: '/real' }]); }
+        finally { console.warn = orig; }
+        assert.ok(warns.some(w => w.includes('前缀重叠')));
+    });
 });
 
 describe('mergeEnvFirstWins', () => {

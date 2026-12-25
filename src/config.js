@@ -202,6 +202,16 @@ function buildConfig(env) {
         throw new Error(`配置文件解析失败: ${e.message}`);
     }
 
+    // 端点协议值归一表:所有历史拼写（openai/anthropic/anthropic2openai）→ 现行值（读取兼容,
+    // 网页保存落盘即现行值）;未知值按 passthrough 处理（与旧「非 anthropic 即透传」行为一致）。
+    const PROTOCOL_ALIASES = {
+        openai: 'passthrough',
+        anthropic: 'anthropic-compat',
+        'anthropic2openai': 'anthropic-compat',
+        passthrough: 'passthrough',
+        'anthropic-compat': 'anthropic-compat',
+    };
+
     // 设置默认 protocol
     Object.keys(backends).forEach(id => {
         backends[id].protocol = backends[id].protocol || 'openai';
@@ -215,17 +225,55 @@ function buildConfig(env) {
             ? BACKEND_PROTOCOL_ALIASES[protocol]
             : protocol;
     });
-    // 端点协议值归一：所有历史拼写（openai/anthropic/anthropic2openai）→ 现行值（读取兼容，
-    // 网页保存落盘即现行值）；未知值按 passthrough 处理（与旧「非 anthropic 即透传」行为一致）。
-    // 现行语义：passthrough = 所有格式原样透传（零转换）；anthropic-compat = 该端点兼容 Anthropic 入站
-    // （Anthropic 形态翻译为 OpenAI 发上游，OpenAI 形态透传）
-    const PROTOCOL_ALIASES = {
-        openai: 'passthrough',
-        anthropic: 'anthropic-compat',
-        'anthropic2openai': 'anthropic-compat',
-        passthrough: 'passthrough',
-        'anthropic-compat': 'anthropic-compat',
-    };
+    // 端点别名(alias_target)校验:必须按原始输入、协议归一之前判定(归一后 protocol 一律物化为
+    // passthrough/anthropic-compat,无法再区分声明与默认)。别名是薄指针,行为字段继承目标端点:
+    // 等价默认值放行,实质覆盖拒载;随后校验引用完整性(目标存在、非别名、非自身)与前缀重叠告警。
+    const isAlias = (ep) => ep.alias_target !== undefined && ep.alias_target !== null;
+    endpoints.forEach(ep => {
+        if (!isAlias(ep)) return;
+        if (typeof ep.alias_target !== 'string') {
+            throw new Error(`端点 [${ep.path}] alias_target 须为字符串`);
+        }
+        const overrides = [];
+        if (ep.protocol != null) {
+            const normalized = Object.hasOwn(PROTOCOL_ALIASES, ep.protocol)
+                ? PROTOCOL_ALIASES[ep.protocol]
+                : 'passthrough';
+            if (normalized !== 'passthrough') overrides.push('protocol');
+        }
+        if (ep.mappings != null && !(Array.isArray(ep.mappings) && ep.mappings.length === 0)) overrides.push('mappings');
+        if (ep.default_backend != null && ep.default_backend !== '') overrides.push('default_backend');
+        if (ep.responseModel != null && ep.responseModel !== 'upstream') overrides.push('responseModel');
+        if (ep.peak != null) overrides.push('peak');
+        if (ep.maxRetryAfter != null) overrides.push('maxRetryAfter');
+        if (overrides.length > 0) {
+            throw new Error(`端点 [${ep.path}] 为别名端点(alias_target=${JSON.stringify(ep.alias_target)}),不得声明继承类字段: ${overrides.join(', ')}`);
+        }
+    });
+    endpoints.forEach(ep => {
+        if (!isAlias(ep)) return;
+        const target = endpoints.find(e => e.path === ep.alias_target);
+        if (!target) {
+            throw new Error(`端点 [${ep.path}] alias_target [${ep.alias_target}] 未指向已存在的端点`);
+        }
+        if (ep.alias_target === ep.path || isAlias(target)) {
+            throw new Error(`端点 [${ep.path}] alias_target [${ep.alias_target}] 指向了别名端点或自身(不支持别名链与环)`);
+        }
+    });
+    // 别名 path 与其它端点 path 前缀重叠(双向 startsWith):首中语义下可能遮蔽,仅告警不拒绝
+    for (let i = 0; i < endpoints.length; i++) {
+        for (let j = i + 1; j < endpoints.length; j++) {
+            if (!isAlias(endpoints[i]) && !isAlias(endpoints[j])) continue;
+            const a = endpoints[i].path;
+            const b = endpoints[j].path;
+            if (typeof a === 'string' && typeof b === 'string' && (a.startsWith(b) || b.startsWith(a))) {
+                console.warn(`[${new Date().toISOString()}] 端点 [${a}] 与端点 [${b}] path 前缀重叠(首中语义下可能遮蔽)`);
+            }
+        }
+    }
+
+    // 端点协议值归一(见上 PROTOCOL_ALIASES 注释):现行语义 passthrough = 所有格式原样透传(零转换);
+    // anthropic-compat = 该端点兼容 Anthropic 入站(Anthropic 形态翻译为 OpenAI 发上游,OpenAI 形态透传)
     endpoints.forEach(ep => {
         ep.protocol = Object.hasOwn(PROTOCOL_ALIASES, ep.protocol)
             ? PROTOCOL_ALIASES[ep.protocol]

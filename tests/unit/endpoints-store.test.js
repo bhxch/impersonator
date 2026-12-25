@@ -38,9 +38,14 @@ describe('mergeCredentials', () => {
 describe('reshapeWhitelist', () => {
     it('白名单整形剥离杂字段与 matchPath', () => {
         const out = store.reshapeWhitelist([{ path:'/a', matchPath:'/a', evil:'x', peak:null, mappings:[{pattern:'p', target_backend:'b', target_protocol:'responses', extra:1}] }]);
-        assert.deepEqual(Object.keys(out[0]).sort(), ['default_backend','inboundApiKey','inboundBearer','mappings','maxRetryAfter','path','peak','protocol','responseModel','stripPathPrefix']);
+        assert.deepEqual(Object.keys(out[0]).sort(), ['alias_target','default_backend','inboundApiKey','inboundBearer','mappings','maxRetryAfter','path','peak','protocol','responseModel','stripPathPrefix']);
         assert.deepEqual(Object.keys(out[0].mappings[0]), ['pattern','target_backend','target_model','target_protocol','peak']);
         assert.equal(out[0].mappings[0].target_protocol, 'responses');
+    });
+    it('别名端点:alias_target 白名单保留,继承类杂字段剥离', () => {
+        const out = store.reshapeWhitelist([{ path: '/door', alias_target: '/real', inboundApiKey: 'k', mappings: [] }]);
+        assert.equal(out[0].alias_target, '/real');
+        assert.deepEqual(out[0].mappings, []);
     });
 });
 
@@ -85,7 +90,7 @@ describe('ENDPOINTS_FILE 对象形态', () => {
     });
     it('reshapeWhitelist 透传 peak、剥离杂字段（更新既有键序断言含 peak）', () => {
         const out = store.reshapeWhitelist([{ path: '/a', peak: { tz: 'UTC' }, evil: 1, mappings: [{ pattern: 'p', peak: null, extra: 1 }] }]);
-        assert.deepEqual(Object.keys(out[0]).sort(), ['default_backend','inboundApiKey','inboundBearer','mappings','maxRetryAfter','path','peak','protocol','responseModel','stripPathPrefix']);
+        assert.deepEqual(Object.keys(out[0]).sort(), ['alias_target','default_backend','inboundApiKey','inboundBearer','mappings','maxRetryAfter','path','peak','protocol','responseModel','stripPathPrefix']);
         assert.deepEqual(Object.keys(out[0].mappings[0]).sort(), ['pattern','peak','target_backend','target_model','target_protocol']);
     });
 });

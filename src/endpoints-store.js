@@ -7,7 +7,7 @@ const crypto = require('crypto');
 
 // 端点白名单字段：落盘唯一形态，其余（含 matchPath 等提交期标记）一律剥离；
 // peak（端点/映射级高峰窗口）属三层绑定中下两级，随端点与映射透传落盘
-const EP_FIELDS = ['path', 'protocol', 'stripPathPrefix', 'responseModel', 'maxRetryAfter',
+const EP_FIELDS = ['path', 'alias_target', 'protocol', 'stripPathPrefix', 'responseModel', 'maxRetryAfter',
     'default_backend', 'inboundBearer', 'inboundApiKey', 'peak', 'mappings'];
 const MAP_FIELDS = ['pattern', 'target_backend', 'target_model', 'target_protocol', 'peak'];
 
