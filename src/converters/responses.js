@@ -10,7 +10,8 @@ const {
     newToolUseId,
     restoreToolName,
     parseArguments,
-    buildResponsesAnthropicUsage
+    buildResponsesAnthropicUsage,
+    convertUpstreamErrorToAnthropic
 } = require('./shared');
 
 function isPlainObject(v) {
@@ -418,11 +419,36 @@ function streamReasoningText(item) {
 }
 
 /**
+ * 在 Buffer 中查找下一个 SSE 帧边界（`\n\n` 或 `\r\n\r\n` / `\r?\n\r?\n`）。
+ * 返回块结束字节偏移 blockEnd（不含分隔符）与下一帧起始偏移 next；
+ * 尚无完整分隔符时返回 null。按字节扫描，UTF-8 多字节与分隔符跨 chunk 都安全。
+ */
+function findSSEFrameEnd(buf, start) {
+    for (let i = start; i < buf.length; i++) {
+        if (buf[i] !== 0x0a) continue; // \n
+        if (i + 1 < buf.length && buf[i + 1] === 0x0a) {
+            const blockEnd = i > start && buf[i - 1] === 0x0d ? i - 1 : i;
+            return { blockEnd, next: i + 2 };
+        }
+        if (i + 2 < buf.length && buf[i + 1] === 0x0d && buf[i + 2] === 0x0a) {
+            const blockEnd = i > start && buf[i - 1] === 0x0d ? i - 1 : i;
+            return { blockEnd, next: i + 3 };
+        }
+    }
+    return null;
+}
+
+const REASONING_SUMMARY_DONE_TYPES = new Set([
+    'response.reasoning_summary_text.done',
+    'response.reasoning_summary_part.done'
+]);
+
+/**
  * Create a Transform stream that converts OpenAI Responses SSE chunks to
  * Anthropic SSE events.
  *
  * Uses Buffer-based accumulation to correctly handle UTF-8 multi-byte characters
- * split across chunk boundaries; frames are split on `\n\n` like the Chat transformer.
+ * split across chunk boundaries; frames are split on `\n\n` / `\r\n\r\n`.
  *
  * `model`: 固定写到 message_start 的模型名；传 null 则跟随上游事件中的响应模型名。
  * `ctx` 可选：携带请求侧记录的工具名映射（ctx.toolNameMap），用于还原清洗后的工具原名。
@@ -433,6 +459,8 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
     let streamDone = false;
     let upstreamModel = null;
     let upstreamUsage = null;
+    let finalResponse = null;
+    let lastStopReason = null;
     let sawToolUse = false;
     let nextIndex = 0;
     let tail = EMPTY_BUF;
@@ -502,7 +530,10 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
                 added: false,
                 done: false,
                 blockKeys: new Set(),
-                pendingArgs: ''
+                pendingArgs: '',
+                summaryEmitted: new Map(),
+                lastSummaryIndex: null,
+                reasoningTextEmitted: ''
             };
         }
         if (itemId && !rec.itemId) rec.itemId = itemId;
@@ -599,6 +630,7 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
 
     function emitBlockDelta(stream, block, value) {
         if (typeof value !== 'string' || value === '') return;
+        if (block.closed) return; // 块关闭后不再发增量，避免非法时序
         let delta;
         if (block.kind === 'text') {
             delta = { type: 'text_delta', text: value };
@@ -620,12 +652,65 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
     // done/completed 兜底补齐：已发内容是 final 值前缀时只补缺失后缀，避免重复
     function emitMissing(stream, block, finalValue) {
         if (typeof finalValue !== 'string' || finalValue === '') return;
+        if (block.closed) return;
         const emitted = block.kind === 'tool_use' ? block.emittedArgs : block.emittedText;
         if (emitted === '') {
             emitBlockDelta(stream, block, finalValue);
         } else if (finalValue.startsWith(emitted) && finalValue.length > emitted.length) {
             emitBlockDelta(stream, block, finalValue.slice(emitted.length));
         }
+    }
+
+    /**
+     * reasoning summary 文本输出：按 summary_index 记录该段已发文本；
+     * 多段 summary 首次续写时以 `\n\n` 前缀分隔。
+     * append=true 用于 delta（直接追加）；否则用于 done 兜底（前缀/后缀补齐，不重复）。
+     */
+    function emitReasoningSummary(stream, rec, block, summaryIndex, value, { append = false } = {}) {
+        if (typeof value !== 'string' || value === '') return;
+        const emitted = rec.summaryEmitted.get(summaryIndex) || '';
+        let chunk;
+        if (append) {
+            chunk = value;
+        } else if (emitted === '') {
+            chunk = value;
+        } else if (value.startsWith(emitted) && value.length > emitted.length) {
+            chunk = value.slice(emitted.length);
+        } else {
+            return;
+        }
+        openThinkingBlock(stream, block);
+        if (block.closed) return;
+        let payload = chunk;
+        if (emitted === ''
+                && rec.lastSummaryIndex !== null
+                && rec.lastSummaryIndex !== summaryIndex
+                && block.emittedText.length > 0) {
+            payload = '\n\n' + chunk;
+        }
+        rec.summaryEmitted.set(summaryIndex, emitted + chunk);
+        rec.lastSummaryIndex = summaryIndex;
+        emitBlockDelta(stream, block, payload);
+    }
+
+    /** reasoning_text（content）文本输出：delta 追加，done 兜底按前缀/后缀补齐。 */
+    function emitReasoningText(stream, rec, block, value, { append = false } = {}) {
+        if (typeof value !== 'string' || value === '') return;
+        const emitted = rec.reasoningTextEmitted || '';
+        let chunk;
+        if (append) {
+            chunk = value;
+        } else if (emitted === '') {
+            chunk = value;
+        } else if (value.startsWith(emitted) && value.length > emitted.length) {
+            chunk = value.slice(emitted.length);
+        } else {
+            return;
+        }
+        openThinkingBlock(stream, block);
+        if (block.closed) return;
+        rec.reasoningTextEmitted = emitted + chunk;
+        emitBlockDelta(stream, block, chunk);
     }
 
     function flushPendingArgs(stream, rec, block) {
@@ -689,30 +774,38 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
     }
 
     function handleTextDelta(stream, json) {
+        const delta = typeof json.delta === 'string' ? json.delta : '';
+        if (!delta) return;
         ensureStart(stream);
         const rec = resolveItem(json);
         if (!rec.type) rec.type = 'message';
         const contentIndex = typeof json.content_index === 'number' ? json.content_index : 0;
         const block = ensureTextBlock(rec, contentIndex);
         openTextBlock(stream, block);
-        emitBlockDelta(stream, block, json.delta);
+        emitBlockDelta(stream, block, delta);
     }
 
-    function handleReasoningDelta(stream, json) {
+    function handleReasoningDelta(stream, json, type) {
+        const delta = typeof json.delta === 'string' ? json.delta : '';
+        if (!delta) return;
         ensureStart(stream);
         const rec = resolveItem(json);
         if (!rec.type) rec.type = 'reasoning';
         const block = ensureThinkingBlock(rec);
-        openThinkingBlock(stream, block);
-        emitBlockDelta(stream, block, json.delta);
+        if (type === 'response.reasoning_summary_text.delta') {
+            const summaryIndex = typeof json.summary_index === 'number' ? json.summary_index : 0;
+            emitReasoningSummary(stream, rec, block, summaryIndex, delta, { append: true });
+        } else {
+            emitReasoningText(stream, rec, block, delta, { append: true });
+        }
     }
 
     function handleArgsDelta(stream, json) {
+        const delta = typeof json.delta === 'string' ? json.delta : '';
+        if (!delta) return;
         ensureStart(stream);
         const rec = resolveItem(json);
         if (!rec.type) rec.type = 'function_call';
-        const delta = typeof json.delta === 'string' ? json.delta : '';
-        if (!delta) return;
         const block = blocks.get('tool:' + rec.key);
         if (!block || !block.opened) {
             // item 元数据（output_item.added）未到：暂存，开块时 flush
@@ -722,13 +815,81 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
         emitBlockDelta(stream, block, delta);
     }
 
+    // output_text.done / refusal.done 兜底：无 delta 发全文，已有 delta 只补缺失后缀
+    function handleTextDone(stream, json, type) {
+        ensureStart(stream);
+        const text = type === 'response.refusal.done'
+            ? (typeof json.refusal === 'string'
+                ? json.refusal
+                : (typeof json.text === 'string' ? json.text : ''))
+            : (typeof json.text === 'string' ? json.text : '');
+        if (!text) return;
+        const rec = resolveItem(json);
+        if (!rec.type) rec.type = 'message';
+        const contentIndex = typeof json.content_index === 'number' ? json.content_index : 0;
+        const block = ensureTextBlock(rec, contentIndex);
+        openTextBlock(stream, block);
+        emitMissing(stream, block, text);
+    }
+
+    // function_call_arguments.done 兜底：元数据未到先暂存；已开块按缺失后缀补齐
+    function handleArgsDone(stream, json) {
+        ensureStart(stream);
+        const rec = resolveItem(json);
+        if (!rec.type) rec.type = 'function_call';
+        const args = typeof json.arguments === 'string' ? json.arguments : '';
+        if (!args) return;
+        const block = blocks.get('tool:' + rec.key);
+        if (!block) {
+            if (!rec.pendingArgs) rec.pendingArgs = args;
+            else if (args.startsWith(rec.pendingArgs)) rec.pendingArgs = args;
+            else if (!rec.pendingArgs.startsWith(args)) rec.pendingArgs += args;
+            return;
+        }
+        openToolBlock(stream, block);
+        flushPendingArgs(stream, rec, block);
+        emitMissing(stream, block, args);
+    }
+
+    // reasoning_summary_text.done / reasoning_text.done / reasoning_summary_part.done 兜底
+    function handleReasoningDone(stream, json, type) {
+        let text;
+        let summaryIndex = null;
+        if (type === 'response.reasoning_text.done') {
+            text = typeof json.text === 'string' ? json.text : '';
+        } else if (REASONING_SUMMARY_DONE_TYPES.has(type)) {
+            const part = isPlainObject(json.part) ? json.part : null;
+            if (type === 'response.reasoning_summary_text.done' && typeof json.text === 'string') {
+                text = json.text;
+            } else if (part && typeof part.text === 'string') {
+                text = part.text;
+            } else {
+                text = typeof json.text === 'string' ? json.text : '';
+            }
+            summaryIndex = typeof json.summary_index === 'number' ? json.summary_index : 0;
+        } else {
+            return;
+        }
+        if (!text) return;
+        ensureStart(stream);
+        const rec = resolveItem(json);
+        if (!rec.type) rec.type = 'reasoning';
+        const block = ensureThinkingBlock(rec);
+        if (summaryIndex !== null) {
+            emitReasoningSummary(stream, rec, block, summaryIndex, text);
+        } else {
+            emitReasoningText(stream, rec, block, text);
+        }
+    }
+
     function handleItemDone(stream, json) {
         ensureStart(stream);
         const item = isPlainObject(json.item) ? json.item : {};
         const rec = resolveItem(json);
         mergeItemMeta(rec, item);
-        closeItemBlocks(stream, rec);
-        rec.done = true;
+        // item.done 可能是该 item 唯一带内容的事件（网关只发 added→done）：
+        // 按 item 内容补开缺失块并补发文本/arguments；已流式输出的内容由 emitMissing 去重
+        finalizeOutputItem(stream, rec, item);
     }
 
     function findRecordForOutputItem(item, index) {
@@ -800,6 +961,17 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
         rec.done = true;
     }
 
+    function writeStopEvents(stream, stopReason, usage) {
+        lastStopReason = stopReason;
+        stream.push(formatSSE('message_delta', {
+            type: 'message_delta',
+            delta: { stop_reason: stopReason, stop_sequence: null },
+            usage
+        }));
+        stream.push(formatSSE('message_stop', { type: 'message_stop' }));
+        streamDone = true;
+    }
+
     function handleResponseFinished(stream, json, type) {
         const resp = isPlainObject(json.response) ? json.response : {};
         recordUsage(json);
@@ -810,8 +982,9 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
             const item = output[index];
             if (!isPlainObject(item)) continue;
             const rec = findRecordForOutputItem(item, index);
-            // 已经由 output_item.done 收尾的 item 直接跳过，避免 completed 自带完整 output 时重复
-            if (rec.done) continue;
+            // 已由 output_item.done 收尾且产出过块的 item 跳过，避免 completed 重复；
+            // 从未产出过块的 item（空 reasoning / 仅收到无内容 done）仍按完整 output 补全
+            if (rec.done && rec.blockKeys.size > 0) continue;
             finalizeOutputItem(stream, rec, item);
         }
         closeAllOpenBlocks(stream);
@@ -823,20 +996,50 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
         const usage = isPlainObject(resp.usage)
             ? buildResponsesAnthropicUsage(resp.usage)
             : (upstreamUsage ? buildResponsesAnthropicUsage(upstreamUsage) : { output_tokens: 0 });
+        writeStopEvents(stream, stopReason, usage);
+    }
 
-        stream.push(formatSSE('message_delta', {
-            type: 'message_delta',
-            delta: { stop_reason: stopReason, stop_sequence: null },
-            usage
-        }));
-        stream.push(formatSSE('message_stop', { type: 'message_stop' }));
+    function emitError(stream, body) {
+        stream.push(formatSSE('error', convertUpstreamErrorToAnthropic(body, undefined)));
         streamDone = true;
+    }
+
+    function handleResponseFailed(stream, json) {
+        const resp = isPlainObject(json.response) ? json.response : {};
+        const err = resp.error;
+        emitError(stream, err === undefined || err === null
+            ? { error: { message: 'response failed', type: 'api_error' } }
+            : { error: err });
+    }
+
+    // [DONE] / EOF：未 done 时按完成收尾；未发 start 先补，未关块全关，
+    // stop_reason 取 lastStopReason || 'end_turn'，usage 无则 {output_tokens:0}
+    function finalizeStream(stream) {
+        if (streamDone) return;
+        ensureStart(stream);
+        closeAllOpenBlocks(stream);
+        const usageSrc = isPlainObject(finalResponse && finalResponse.usage)
+            ? finalResponse.usage
+            : upstreamUsage;
+        const usage = usageSrc
+            ? buildResponsesAnthropicUsage(usageSrc)
+            : { output_tokens: 0 };
+        writeStopEvents(stream, lastStopReason || 'end_turn', usage);
     }
 
     function handleEvent(stream, json, eventName) {
         if (streamDone) return;
         const type = (typeof json.type === 'string' && json.type) || eventName || '';
         captureModel(json);
+        if (isPlainObject(json.response)) finalResponse = json.response;
+        if (type === 'response.failed') {
+            handleResponseFailed(stream, json);
+            return;
+        }
+        if (eventName === 'error' || type === 'error' || json.error) {
+            emitError(stream, json);
+            return;
+        }
         switch (type) {
             case 'response.created':
             case 'response.in_progress':
@@ -855,10 +1058,22 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
                 return;
             case 'response.reasoning_summary_text.delta':
             case 'response.reasoning_text.delta':
-                handleReasoningDelta(stream, json);
+                handleReasoningDelta(stream, json, type);
                 return;
             case 'response.function_call_arguments.delta':
                 handleArgsDelta(stream, json);
+                return;
+            case 'response.output_text.done':
+            case 'response.refusal.done':
+                handleTextDone(stream, json, type);
+                return;
+            case 'response.function_call_arguments.done':
+                handleArgsDone(stream, json);
+                return;
+            case 'response.reasoning_summary_text.done':
+            case 'response.reasoning_text.done':
+            case 'response.reasoning_summary_part.done':
+                handleReasoningDone(stream, json, type);
                 return;
             case 'response.output_item.done':
                 handleItemDone(stream, json);
@@ -875,7 +1090,7 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
 
     function processSSEBlock(block, stream) {
         if (streamDone) return;
-        const lines = block.split('\n');
+        const lines = block.split(/\r?\n/);
         let eventName = '';
         const dataLines = [];
         for (const line of lines) {
@@ -889,6 +1104,10 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
             }
         }
         if (dataLines.length === 0) return;
+        if (dataLines.some(line => line.trim() === '[DONE]')) {
+            finalizeStream(stream);
+            return;
+        }
         const payload = dataLines.join('\n').trim();
         if (!payload) return;
         let parsed;
@@ -899,24 +1118,34 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
 
     return new Transform({
         transform(chunk, enc, cb) {
+            if (streamDone) {
+                cb();
+                return;
+            }
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, enc || 'utf8');
             const data = tail.length > 0 ? Buffer.concat([tail, buf]) : buf;
             tail = EMPTY_BUF;
 
             let offset = 0;
             while (!streamDone) {
-                const sep = data.indexOf('\n\n', offset);
-                if (sep === -1) {
-                    tail = offset > 0 ? Buffer.from(data.subarray(offset)) : data;
-                    break;
-                }
-                const block = data.subarray(offset, sep).toString('utf8');
-                offset = sep + 2;
+                const frameEnd = findSSEFrameEnd(data, offset);
+                if (!frameEnd) break;
+                const block = data.subarray(offset, frameEnd.blockEnd).toString('utf8');
+                offset = frameEnd.next;
                 processSSEBlock(block, this);
             }
-            if (streamDone && offset < data.length) {
+            if (!streamDone && offset < data.length) {
                 tail = Buffer.from(data.subarray(offset));
             }
+            cb();
+        },
+        flush(cb) {
+            if (!streamDone && tail.length > 0) {
+                const remaining = tail.toString('utf8');
+                tail = EMPTY_BUF;
+                if (remaining.trim()) processSSEBlock(remaining, this);
+            }
+            if (!streamDone) finalizeStream(this);
             cb();
         }
     });
