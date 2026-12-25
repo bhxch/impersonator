@@ -11,7 +11,8 @@ const {
     restoreToolName,
     parseArguments,
     buildResponsesAnthropicUsage,
-    convertUpstreamErrorToAnthropic
+    convertUpstreamErrorToAnthropic,
+    errorFromRawPayload
 } = require('./shared');
 
 function isPlainObject(v) {
@@ -470,6 +471,8 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
     // reasoning / function_call 每个 item 各只有一个块。
     const itemsById = new Map();
     const itemsByOutputIndex = new Map();
+    const allRecords = [];
+    let singleRec = null;
     const blocks = new Map();
     const openBlocks = new Set();
     const blocksByIndex = new Map();
@@ -506,6 +509,22 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
         }));
     }
 
+    // 认领退化/仅绑定单维度的记录：带 id/index 的事件按未绑定维度匹配，
+    // 避免简化网关先发无信封 delta 再发带 id/index 的 completed/done 时另起新块重复输出
+    function findClaimableRecord(itemId, outIdx) {
+        if (itemId === null && outIdx === null) return singleRec;
+        const compatible = rec => {
+            if (itemId !== null && rec.itemId !== null && rec.itemId !== itemId) return false;
+            if (outIdx !== null && rec.outputIndex !== null && rec.outputIndex !== outIdx) return false;
+            return true;
+        };
+        if (singleRec && compatible(singleRec)) return singleRec;
+        for (const rec of allRecords) {
+            if (rec !== singleRec && compatible(rec)) return rec;
+        }
+        return null;
+    }
+
     function resolveItem(event, { create = true } = {}) {
         const eventItem = isPlainObject(event.item) ? event.item : null;
         const itemId = (typeof event.item_id === 'string' && event.item_id)
@@ -516,6 +535,7 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
         let rec = null;
         if (itemId) rec = itemsById.get(itemId) || null;
         if (!rec && outIdx !== null) rec = itemsByOutputIndex.get(outIdx) || null;
+        if (!rec) rec = findClaimableRecord(itemId, outIdx);
         if (!rec && !create) return null;
         if (!rec) {
             const key = itemId ? 'id:' + itemId
@@ -533,8 +553,11 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
                 pendingArgs: '',
                 summaryEmitted: new Map(),
                 lastSummaryIndex: null,
-                reasoningTextEmitted: ''
+                reasoningTextEmitted: new Map(),
+                lastReasoningTextIndex: null
             };
+            allRecords.push(rec);
+            if (key === 'single') singleRec = rec;
         }
         if (itemId && !rec.itemId) rec.itemId = itemId;
         if (outIdx !== null && rec.outputIndex === null) rec.outputIndex = outIdx;
@@ -693,10 +716,13 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
         emitBlockDelta(stream, block, payload);
     }
 
-    /** reasoning_text（content）文本输出：delta 追加，done 兜底按前缀/后缀补齐。 */
-    function emitReasoningText(stream, rec, block, value, { append = false } = {}) {
+    /**
+     * reasoning_text（content）文本输出：按 content_index 分段累计，delta 追加，
+     * done 兜底按前缀/后缀补齐；多段之间以 `\n` 分隔（对齐非流式多 part 拼接）。
+     */
+    function emitReasoningText(stream, rec, block, contentIndex, value, { append = false } = {}) {
         if (typeof value !== 'string' || value === '') return;
-        const emitted = rec.reasoningTextEmitted || '';
+        const emitted = rec.reasoningTextEmitted.get(contentIndex) || '';
         let chunk;
         if (append) {
             chunk = value;
@@ -709,8 +735,16 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
         }
         openThinkingBlock(stream, block);
         if (block.closed) return;
-        rec.reasoningTextEmitted = emitted + chunk;
-        emitBlockDelta(stream, block, chunk);
+        let payload = chunk;
+        if (emitted === ''
+                && rec.lastReasoningTextIndex !== null
+                && rec.lastReasoningTextIndex !== contentIndex
+                && block.emittedText.length > 0) {
+            payload = '\n' + chunk;
+        }
+        rec.reasoningTextEmitted.set(contentIndex, emitted + chunk);
+        rec.lastReasoningTextIndex = contentIndex;
+        emitBlockDelta(stream, block, payload);
     }
 
     function flushPendingArgs(stream, rec, block) {
@@ -796,7 +830,8 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
             const summaryIndex = typeof json.summary_index === 'number' ? json.summary_index : 0;
             emitReasoningSummary(stream, rec, block, summaryIndex, delta, { append: true });
         } else {
-            emitReasoningText(stream, rec, block, delta, { append: true });
+            const contentIndex = typeof json.content_index === 'number' ? json.content_index : 0;
+            emitReasoningText(stream, rec, block, contentIndex, delta, { append: true });
         }
     }
 
@@ -855,8 +890,10 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
     function handleReasoningDone(stream, json, type) {
         let text;
         let summaryIndex = null;
+        let contentIndex = null;
         if (type === 'response.reasoning_text.done') {
             text = typeof json.text === 'string' ? json.text : '';
+            contentIndex = typeof json.content_index === 'number' ? json.content_index : 0;
         } else if (REASONING_SUMMARY_DONE_TYPES.has(type)) {
             const part = isPlainObject(json.part) ? json.part : null;
             if (type === 'response.reasoning_summary_text.done' && typeof json.text === 'string') {
@@ -878,7 +915,7 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
         if (summaryIndex !== null) {
             emitReasoningSummary(stream, rec, block, summaryIndex, text);
         } else {
-            emitReasoningText(stream, rec, block, text);
+            emitReasoningText(stream, rec, block, contentIndex === null ? 0 : contentIndex, text);
         }
     }
 
@@ -887,6 +924,22 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
         const item = isPlainObject(json.item) ? json.item : {};
         const rec = resolveItem(json);
         mergeItemMeta(rec, item);
+        const itemType = (typeof item.type === 'string' && item.type) || rec.type || '';
+        if (itemType === 'function_call') {
+            const args = typeof item.arguments === 'string' ? item.arguments : '';
+            const block = blocks.get('tool:' + rec.key);
+            const hasArgs = args !== ''
+                || (block && block.emittedArgs !== '')
+                || rec.pendingArgs !== '';
+            if (!hasArgs) {
+                // done 未带参数且块尚无任何参数：可能 response.completed 才给完整
+                // arguments，保持块打开且不标 done，留给 completed 补发；
+                // 流直接结束时由 finalizeStream / closeAllOpenBlocks 正常关闭
+                const toolBlock = block || ensureToolBlock(rec, item);
+                openToolBlock(stream, toolBlock);
+                return;
+            }
+        }
         // item.done 可能是该 item 唯一带内容的事件（网关只发 added→done）：
         // 按 item 内容补开缺失块并补发文本/arguments；已流式输出的内容由 emitMissing 去重
         finalizeOutputItem(stream, rec, item);
@@ -1102,6 +1155,21 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
                 if (value.startsWith(' ')) value = value.slice(1);
                 dataLines.push(value);
             }
+        }
+        if (eventName === 'error') {
+            // error 事件先于 JSON 解析处理：第三方网关常回纯文本 / HTML / JSON 字符串，
+            // 解析失败或非对象时按原始 payload 兜底为 api_error，并终止流
+            const payload = dataLines.join('\n').trim();
+            let parsed = null;
+            if (payload) {
+                try { parsed = JSON.parse(payload); } catch { parsed = null; }
+            }
+            if (isPlainObject(parsed)) {
+                handleEvent(stream, parsed, eventName);
+            } else {
+                emitError(stream, errorFromRawPayload(payload, parsed));
+            }
+            return;
         }
         if (dataLines.length === 0) return;
         if (dataLines.some(line => line.trim() === '[DONE]')) {

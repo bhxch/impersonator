@@ -91,6 +91,17 @@ function convertUpstreamErrorToAnthropic(body, statusCode) {
 // 旧名别名（兼容既有调用）
 const convertOpenaiErrorToAnthropic = convertUpstreamErrorToAnthropic;
 
+/**
+ * 流内 error 事件 payload 解析失败或非纯对象时的兜底错误体：
+ * JSON 字符串取其内容，其余取原始 payload 文本，空则 'upstream error'。
+ */
+function errorFromRawPayload(payload, parsed) {
+    let message;
+    if (typeof parsed === 'string') message = parsed.trim();
+    else message = typeof payload === 'string' ? payload.trim() : '';
+    return { error: { type: 'api_error', message: message || 'upstream error' } };
+}
+
 // ---- 工具名清洗 / 还原 ----
 
 const TOOL_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -356,6 +367,7 @@ module.exports = {
     parseArguments,
     convertUpstreamErrorToAnthropic,
     convertOpenaiErrorToAnthropic,
+    errorFromRawPayload,
     sanitizeToolName,
     restoreToolName,
     normalizeStrictSchema,

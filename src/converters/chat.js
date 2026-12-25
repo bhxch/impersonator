@@ -8,6 +8,7 @@ const {
     buildAnthropicUsage,
     convertOpenaiErrorToAnthropic,
     convertUpstreamErrorToAnthropic,
+    errorFromRawPayload,
     sanitizeToolName,
     mapServiceTier,
     newToolUseId,
@@ -308,7 +309,7 @@ function convertOpenaiToAnthropicResponse(openaiRes, model, ctx) {
     const content = [];
     let hasToolUse = false;
 
-    const reasoning = message.reasoning_content ?? message.reasoning;
+    const reasoning = message.reasoning_content || message.reasoning;
     if (typeof reasoning === 'string' && reasoning) {
         // Anthropic thinking 块必须带 signature；上游 Chat 无签名，补空串
         content.push({ type: 'thinking', thinking: reasoning, signature: '' });
@@ -437,6 +438,28 @@ function createAnthropicStreamTransformer(model, inputTokens, ctx) {
         if (errored) return;
         const lines = block.split('\n');
         const isErrorEvent = lines.some(line => /^event:\s*error$/.test(line.trim()));
+        if (isErrorEvent) {
+            // error 事件先于 JSON 解析处理：第三方网关常回纯文本 / HTML / JSON 字符串，
+            // 解析失败或非对象时按原始 payload 兜底为 api_error，并终止流
+            const dataLines = [];
+            for (const line of lines) {
+                if (!line.startsWith('data:')) continue;
+                let value = line.slice(5);
+                if (value.startsWith(' ')) value = value.slice(1);
+                dataLines.push(value);
+            }
+            const payload = dataLines.join('\n').trim();
+            let parsed = null;
+            if (payload) {
+                try { parsed = JSON.parse(payload); } catch { parsed = null; }
+            }
+            errored = true;
+            const errorBody = isPlainObject(parsed)
+                ? convertUpstreamErrorToAnthropic(parsed, undefined)
+                : convertUpstreamErrorToAnthropic(errorFromRawPayload(payload, parsed), undefined);
+            stream.push(formatSSE('error', errorBody));
+            return;
+        }
         for (const line of lines) {
             if (!line.startsWith('data: ')) continue;
             const data = line.slice(6).trim();
@@ -446,9 +469,10 @@ function createAnthropicStreamTransformer(model, inputTokens, ctx) {
             }
             let parsed;
             try { parsed = JSON.parse(data); } catch { continue; }
+            if (!isPlainObject(parsed)) continue;
 
-            // 流内错误（OpenAI/厂商在 SSE 中返回 error 体，或 event: error）：输出 error 事件并终止
-            if (parsed.error || parsed.type === 'error' || isErrorEvent) {
+            // 流内错误（OpenAI/厂商在 SSE 中返回 error 体）：输出 error 事件并终止
+            if (parsed.error || parsed.type === 'error') {
                 errored = true;
                 stream.push(formatSSE('error', convertUpstreamErrorToAnthropic(parsed, undefined)));
                 return;

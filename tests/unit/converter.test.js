@@ -1815,6 +1815,24 @@ describe('Chat 非流式响应补全', () => {
         assert.deepEqual(result.content, [{ type: 'text', text: 'ab' }]);
     });
 
+    it('reasoning_content 为空串时回退到 reasoning 别名', () => {
+        const result = convertOpenaiToAnthropicResponse({
+            id: 'chatcmpl-reasoning-empty',
+            model: 'gpt-4',
+            choices: [{
+                message: {
+                    role: 'assistant',
+                    reasoning_content: '',
+                    reasoning: 'R',
+                    content: 'ans',
+                },
+                finish_reason: 'stop',
+            }],
+            usage: {},
+        });
+        assert.deepEqual(result.content[0], { type: 'thinking', thinking: 'R', signature: '' });
+    });
+
     it('message.reasoning 作为 thinking 别名且 signature 为空串，reasoning_content 优先', () => {
         const alias = convertOpenaiToAnthropicResponse({
             id: 'chatcmpl-reasoning',
@@ -1994,6 +2012,29 @@ describe('Chat 流式 transformer 补全', () => {
         const types = events.map(e => e.event);
         assert.ok(!types.includes('message_delta'));
         assert.ok(!types.includes('message_stop'));
+    });
+
+    it('event: error 行 data 非 JSON 时输出 event: error 并终止', async () => {
+        const events = await transform([
+            'event: error\ndata: upstream exploded\n\n',
+            makeSSE({ choices: [{ delta: { content: 'ignored' } }] }),
+        ]);
+        assert.equal(events.length, 1, 'only the error event should be emitted');
+        assert.equal(events[0].event, 'error');
+        assert.deepEqual(events[0].data, {
+            type: 'error',
+            error: { type: 'api_error', message: 'upstream exploded' },
+        });
+    });
+
+    it('event: error 帧没有 data 行时输出 event: error（upstream error）', async () => {
+        const events = await transform(['event: error\n\n']);
+        assert.equal(events.length, 1);
+        assert.equal(events[0].event, 'error');
+        assert.deepEqual(events[0].data, {
+            type: 'error',
+            error: { type: 'api_error', message: 'upstream error' },
+        });
     });
 
     it('finish_reason: stop 且此前有 tool_calls delta → stop_reason 为 tool_use', async () => {

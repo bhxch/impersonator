@@ -1952,4 +1952,198 @@ describe('createAnthropicResponsesStreamTransformer tolerance and error paths', 
         assert.equal(starts(out).length, 1);
         assert.equal(out[out.length - 1].event, 'message_stop');
     });
+
+    it('should reuse the single fallback record when completed output carries item id and index', async () => {
+        const item = {
+            id: 'msg_1', type: 'message', role: 'assistant',
+            content: [{ type: 'output_text', text: 'Hello' }]
+        };
+        const events = [
+            sse('response.output_text.delta', { delta: 'Hel' }),
+            sse('response.output_text.delta', { delta: 'lo' }),
+            sse('response.completed', {
+                response: {
+                    status: 'completed', output: [item],
+                    usage: { input_tokens: 1, output_tokens: 2 }
+                }
+            })
+        ];
+
+        const { raw, events: out } = await run(events, null, 2);
+
+        assert.equal(starts(out).length, 1, 'envelope-less deltas + completed should keep one text block');
+        assert.equal(
+            deltas(out, 'text_delta').map(d => d.data.delta.text).join(''),
+            'Hello'
+        );
+        const assembled = assembleSse(raw, {});
+        assert.equal(assembled.ok, true);
+        assert.deepEqual(assembled.result.content, [{ type: 'text', text: 'Hello' }]);
+    });
+
+    it('should match id-only deltas to completed output item without id by output_index', async () => {
+        const item = {
+            type: 'message', role: 'assistant',
+            content: [{ type: 'output_text', text: 'Hello' }]
+        };
+        const events = [
+            sse('response.output_text.delta', { item_id: 'msg_1', delta: 'Hel' }),
+            sse('response.output_text.delta', { item_id: 'msg_1', delta: 'lo' }),
+            sse('response.completed', {
+                response: {
+                    status: 'completed', output: [item],
+                    usage: { input_tokens: 1, output_tokens: 2 }
+                }
+            })
+        ];
+
+        const { raw, events: out } = await run(events, null, 2);
+
+        assert.equal(starts(out).length, 1, 'id-only deltas + completed item without id should keep one text block');
+        assert.equal(
+            deltas(out, 'text_delta').map(d => d.data.delta.text).join(''),
+            'Hello'
+        );
+        const assembled = assembleSse(raw, {});
+        assert.equal(assembled.ok, true);
+        assert.deepEqual(assembled.result.content, [{ type: 'text', text: 'Hello' }]);
+    });
+
+    it('should reuse the single fallback record when output_item.done carries item id and index', async () => {
+        const item = {
+            id: 'msg_1', type: 'message', role: 'assistant',
+            content: [{ type: 'output_text', text: 'Hello' }]
+        };
+        const events = [
+            sse('response.output_text.delta', { delta: 'Hel' }),
+            sse('response.output_text.delta', { delta: 'lo' }),
+            sse('response.output_item.done', { output_index: 0, item })
+        ];
+
+        const { raw, events: out } = await run(events, null, 2);
+
+        assert.equal(starts(out).length, 1, 'envelope-less deltas + output_item.done should keep one text block');
+        assert.equal(
+            deltas(out, 'text_delta').map(d => d.data.delta.text).join(''),
+            'Hello'
+        );
+        const assembled = assembleSse(raw, {});
+        assert.equal(assembled.ok, true);
+        assert.deepEqual(assembled.result.content, [{ type: 'text', text: 'Hello' }]);
+    });
+
+    it('should backfill function_call arguments from completed when output_item.done has empty arguments', async () => {
+        const added = { id: 'fc_1', type: 'function_call', call_id: 'call_1', name: 'get_weather' };
+        const done = { ...added, arguments: '' };
+        const full = { ...added, arguments: '{"city":"Paris"}' };
+        const events = [
+            sse('response.output_item.added', { output_index: 0, item: added }),
+            sse('response.output_item.done', { output_index: 0, item: done }),
+            sse('response.completed', {
+                response: {
+                    status: 'completed', output: [full],
+                    usage: { input_tokens: 1, output_tokens: 2 }
+                }
+            })
+        ];
+
+        const { events: out } = await run(events, null, 2);
+
+        const blockStarts = starts(out);
+        assert.equal(blockStarts.length, 1, 'should emit one tool block');
+        assert.equal(blockStarts[0].data.content_block.type, 'tool_use');
+        const argDeltas = deltas(out, 'input_json_delta');
+        assert.equal(argDeltas.length, 1, 'full arguments should be emitted once from completed');
+        assert.equal(argDeltas[0].data.delta.partial_json, '{"city":"Paris"}');
+        assert.equal(out.filter(e => e.event === 'content_block_stop').length, 1);
+        const msgDelta = out.find(e => e.event === 'message_delta');
+        assert.equal(msgDelta.data.delta.stop_reason, 'tool_use');
+        assert.equal(out[out.length - 1].event, 'message_stop');
+    });
+
+    it('should close an argument-less function_call block on EOF when no completed event arrives', async () => {
+        const added = { id: 'fc_1', type: 'function_call', call_id: 'call_1', name: 'get_weather' };
+        const events = [
+            sse('response.output_item.added', { output_index: 0, item: added }),
+            sse('response.output_item.done', { output_index: 0, item: { ...added, arguments: '' } })
+        ];
+
+        const { events: out } = await run(events, null, 2);
+
+        assert.equal(starts(out).length, 1);
+        assert.equal(out.filter(e => e.event === 'content_block_stop').length, 1);
+        assert.equal(out[out.length - 1].event, 'message_stop');
+    });
+
+    it('should emit error event when event: error data is not JSON', async () => {
+        const rawInput =
+            'event: error\ndata: upstream exploded\n\n' +
+            sse('response.output_text.delta', {
+                item_id: 'msg_1', output_index: 0, content_index: 0, delta: 'ignored'
+            });
+
+        const { events: out } = await run([rawInput], null, 5);
+
+        assert.equal(out.length, 1, 'only the error event should be emitted');
+        assert.equal(out[0].event, 'error');
+        assert.deepEqual(out[0].data, {
+            type: 'error',
+            error: { type: 'api_error', message: 'upstream exploded' }
+        });
+    });
+
+    it('should emit error event when event: error data is not a JSON object', async () => {
+        const rawInput = 'event: error\ndata: "rate limited"\n\n';
+
+        const { events: out } = await run([rawInput], null, 5);
+
+        assert.equal(out.length, 1);
+        assert.equal(out[0].event, 'error');
+        assert.deepEqual(out[0].data, {
+            type: 'error',
+            error: { type: 'api_error', message: 'rate limited' }
+        });
+    });
+
+    it('should emit error event when event: error frame has no data line', async () => {
+        const rawInput = 'event: error\n\n';
+
+        const { events: out } = await run([rawInput], null, 5);
+
+        assert.equal(out.length, 1);
+        assert.equal(out[0].event, 'error');
+        assert.deepEqual(out[0].data, {
+            type: 'error',
+            error: { type: 'api_error', message: 'upstream error' }
+        });
+    });
+
+    it('should emit all reasoning_text.done segments by content_index without dropping later ones', async () => {
+        const events = [
+            sse('response.output_item.added', {
+                output_index: 0, item: { id: 'rs_1', type: 'reasoning', content: [] }
+            }),
+            sse('response.reasoning_text.done', {
+                item_id: 'rs_1', output_index: 0, content_index: 0, text: 'seg1'
+            }),
+            sse('response.reasoning_text.done', {
+                item_id: 'rs_1', output_index: 0, content_index: 1, text: 'seg2'
+            }),
+            sse('response.completed', {
+                response: {
+                    status: 'completed', output: [],
+                    usage: { input_tokens: 1, output_tokens: 2 }
+                }
+            })
+        ];
+
+        const { events: out } = await run(events, null, 2);
+
+        assert.equal(starts(out).length, 1);
+        assert.equal(starts(out)[0].data.content_block.type, 'thinking');
+        assert.equal(
+            deltas(out, 'thinking_delta').map(d => d.data.delta.thinking).join(''),
+            'seg1\nseg2'
+        );
+    });
 });
