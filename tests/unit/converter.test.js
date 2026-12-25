@@ -1510,3 +1510,270 @@ describe('借鉴 APISIX：thinking/effort、metadata.user_id、output_config.for
         });
     });
 });
+
+describe('Chat 请求侧补全', () => {
+    const {
+        convertAnthropicToOpenaiRequest,
+        convertAnthropicTools,
+        convertAnthropicToolChoice,
+        convertAnthropicMessages,
+        convertContentBlock,
+    } = converter;
+
+    it('内置/server 工具被过滤，只保留有合法 name 与对象 input_schema 的函数工具', () => {
+        const out = convertAnthropicToOpenaiRequest({
+            model: 'm',
+            messages: [{ role: 'user', content: 'hi' }],
+            tools: [
+                { type: 'web_search_20250305', name: 'web_search' },
+                { name: 'no_schema' },
+                { name: 'null_schema', input_schema: null },
+                { name: 'array_schema', input_schema: [] },
+                { name: 'f', input_schema: { type: 'object' } },
+            ],
+        });
+        assert.deepEqual(out.tools.map(t => t.function.name), ['f']);
+
+        const allBuiltin = convertAnthropicToOpenaiRequest({
+            model: 'm',
+            messages: [{ role: 'user', content: 'hi' }],
+            tools: [{ type: 'web_search_20250305', name: 'web_search' }],
+            tool_choice: 'auto',
+        });
+        assert.ok(!('tools' in allBuiltin));
+        assert.ok(!('tool_choice' in allBuiltin));
+        assert.ok(!('parallel_tool_calls' in allBuiltin));
+    });
+
+    it('convertAnthropicTools 过滤后可能返回空数组，缺输入仍返回 undefined', () => {
+        assert.equal(convertAnthropicTools(null), undefined);
+        assert.equal(convertAnthropicTools(undefined), undefined);
+        assert.deepEqual(convertAnthropicTools([{ name: 'web_search' }]), []);
+        const tools = convertAnthropicTools([{ name: 'f', input_schema: { type: 'object' } }]);
+        assert.deepEqual(tools.map(t => t.function.name), ['f']);
+    });
+
+    it('工具定义名与 tool_choice.name 使用同一清洗名并写入 ctx.toolNameMap', () => {
+        const ctx = {};
+        const out = convertAnthropicToOpenaiRequest({
+            model: 'm',
+            messages: [{ role: 'user', content: 'hi' }],
+            tools: [{ name: 'get weather!', input_schema: { type: 'object' } }],
+            tool_choice: { type: 'tool', name: 'get weather!' },
+        }, ctx);
+        const clean = out.tools[0].function.name;
+        assert.match(clean, /^[a-zA-Z0-9_-]{1,64}$/);
+        assert.equal(out.tool_choice.type, 'function');
+        assert.equal(out.tool_choice.function.name, clean);
+        assert.equal(ctx.toolNameMap.get(clean), 'get weather!');
+
+        // assistant 历史 tool_use 名同样走清洗映射
+        const msgCtx = {};
+        const msgs = convertAnthropicMessages([{
+            role: 'assistant',
+            content: [{ type: 'tool_use', id: 't1', name: 'get weather!', input: {} }],
+        }], msgCtx);
+        assert.equal(msgs[0].tool_calls[0].function.name, clean);
+        assert.equal(msgCtx.toolNameMap.get(clean), 'get weather!');
+    });
+
+    it('tool_choice 对象式与 disable_parallel_tool_use', () => {
+        assert.equal(convertAnthropicToolChoice({ type: 'auto' }), 'auto');
+        assert.equal(convertAnthropicToolChoice({ type: 'any' }), 'required');
+        assert.equal(convertAnthropicToolChoice({ type: 'none' }), 'none');
+        assert.equal(convertAnthropicToolChoice({ type: 'bogus' }), undefined);
+
+        const base = {
+            model: 'm',
+            messages: [{ role: 'user', content: 'hi' }],
+            tools: [{ name: 'f', input_schema: { type: 'object' } }],
+        };
+
+        const auto = convertAnthropicToOpenaiRequest({
+            ...base,
+            tool_choice: { type: 'auto', disable_parallel_tool_use: true },
+        });
+        assert.equal(auto.tool_choice, 'auto');
+        assert.equal(auto.parallel_tool_calls, false);
+
+        const none = convertAnthropicToOpenaiRequest({
+            ...base,
+            tool_choice: { type: 'none', disable_parallel_tool_use: true },
+        });
+        assert.equal(none.tool_choice, 'none');
+        assert.ok(!('parallel_tool_calls' in none));
+
+        const undeclared = convertAnthropicToOpenaiRequest({
+            ...base,
+            tool_choice: { type: 'tool', name: 'not_declared' },
+        });
+        assert.ok(!('tool_choice' in undeclared));
+    });
+
+    it('tool_result 内图片外提到紧随其后的 user 消息', () => {
+        const result = convertAnthropicMessages([{
+            role: 'user',
+            content: [{
+                type: 'tool_result',
+                tool_use_id: 'call_1',
+                content: [
+                    { type: 'text', text: '见截图' },
+                    { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'img' } },
+                ],
+            }],
+        }]);
+        assert.equal(result.length, 2);
+        assert.equal(result[0].role, 'tool');
+        assert.equal(result[0].tool_call_id, 'call_1');
+        assert.equal(result[0].content, '见截图');
+        assert.deepEqual(result[1], {
+            role: 'user',
+            content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,img', detail: 'auto' } }],
+        });
+    });
+
+    it('tool_result 纯图片时 tool 消息用 [image] 占位，并外提图片', () => {
+        const result = convertAnthropicMessages([{
+            role: 'user',
+            content: [{
+                type: 'tool_result',
+                tool_use_id: 'call_2',
+                content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'img' } }],
+            }],
+        }]);
+        assert.equal(result[0].role, 'tool');
+        assert.equal(result[0].content, '[image]');
+        assert.equal(result[1].role, 'user');
+        assert.deepEqual(result[1].content, [
+            { type: 'image_url', image_url: { url: 'data:image/png;base64,img', detail: 'auto' } },
+        ]);
+    });
+
+    it('tool_result is_error 文本保留 [tool_error] 前缀', () => {
+        const result = convertAnthropicMessages([{
+            role: 'user',
+            content: [{ type: 'tool_result', tool_use_id: 'call_3', is_error: true, content: 'x' }],
+        }]);
+        assert.equal(result[0].content, '[tool_error]\nx');
+    });
+
+    it('同一消息内多个 tool_result 的媒体按序合并进后续 user 消息，剩余文本在前', () => {
+        const result = convertAnthropicMessages([{
+            role: 'user',
+            content: [
+                {
+                    type: 'tool_result',
+                    tool_use_id: 'c1',
+                    content: [{ type: 'image', source: { type: 'url', url: 'https://x/1.png' } }],
+                },
+                { type: 'text', text: '继续' },
+                {
+                    type: 'tool_result',
+                    tool_use_id: 'c2',
+                    content: [{ type: 'image', source: { type: 'url', url: 'https://x/2.png' } }],
+                },
+            ],
+        }]);
+        assert.equal(result.length, 3);
+        assert.equal(result[0].role, 'tool');
+        assert.equal(result[1].role, 'tool');
+        assert.equal(result[2].role, 'user');
+        assert.deepEqual(result[2].content, [
+            { type: 'text', text: '继续' },
+            { type: 'image_url', image_url: { url: 'https://x/1.png', detail: 'auto' } },
+            { type: 'image_url', image_url: { url: 'https://x/2.png', detail: 'auto' } },
+        ]);
+    });
+
+    it('document 块：text 源转文本、base64 PDF 转 file part、title 优先', () => {
+        assert.deepEqual(
+            convertContentBlock({ type: 'document', source: { type: 'text', data: 'doc text' } }),
+            { type: 'text', text: 'doc text' }
+        );
+        const textDoc = convertAnthropicMessages([{
+            role: 'user',
+            content: [{ type: 'document', source: { type: 'text', data: 'doc text' } }],
+        }]);
+        assert.equal(textDoc[0].content, 'doc text');
+
+        const pdf = convertAnthropicMessages([{
+            role: 'user',
+            content: [{
+                type: 'document',
+                source: { type: 'base64', media_type: 'application/pdf', data: 'pdf' },
+            }],
+        }]);
+        assert.deepEqual(pdf[0].content, [{
+            type: 'file',
+            file: { filename: 'document.pdf', file_data: 'data:application/pdf;base64,pdf' },
+        }]);
+
+        const titled = convertContentBlock({
+            type: 'document',
+            title: 'report.pdf',
+            source: { type: 'base64', media_type: 'application/pdf', data: 'pdf' },
+        });
+        assert.equal(titled.file.filename, 'report.pdf');
+    });
+
+    it('url document 与 file 源 image 跳过，不产生坏字段', () => {
+        assert.equal(
+            convertContentBlock({ type: 'document', source: { type: 'url', url: 'https://example.com/d.pdf' } }),
+            null
+        );
+        assert.equal(
+            convertContentBlock({ type: 'image', source: { type: 'file', file_id: 'f1' } }),
+            null
+        );
+        const result = convertAnthropicMessages([{
+            role: 'user',
+            content: [
+                { type: 'text', text: 'see' },
+                { type: 'document', source: { type: 'url', url: 'https://example.com/d.pdf' } },
+                { type: 'image', source: { type: 'file', file_id: 'f1' } },
+            ],
+        }]);
+        assert.deepEqual(result, [{ role: 'user', content: 'see' }]);
+    });
+
+    it('tool_result 内 document 按 C8 规则进入后续 user 消息', () => {
+        const result = convertAnthropicMessages([{
+            role: 'user',
+            content: [{
+                type: 'tool_result',
+                tool_use_id: 'c_doc',
+                content: [{
+                    type: 'document',
+                    source: { type: 'base64', media_type: 'application/pdf', data: 'pdf' },
+                }],
+            }],
+        }]);
+        assert.equal(result[0].role, 'tool');
+        assert.equal(result[0].content, '[image]');
+        assert.equal(result[1].role, 'user');
+        assert.deepEqual(result[1].content, [{
+            type: 'file',
+            file: { filename: 'document.pdf', file_data: 'data:application/pdf;base64,pdf' },
+        }]);
+    });
+
+    it('只有 thinking 的 assistant 消息输出 content 空串且无 tool_calls', () => {
+        const result = convertAnthropicMessages([{
+            role: 'assistant',
+            content: [{ type: 'thinking', thinking: '想' }],
+        }]);
+        assert.deepEqual(result, [{ role: 'assistant', content: '' }]);
+        assert.ok(!('tool_calls' in result[0]));
+    });
+
+    it('service_tier 按映射表转发，flex 等未知值不输出字段', () => {
+        const base = { model: 'm', messages: [{ role: 'user', content: 'hi' }] };
+        assert.equal(convertAnthropicToOpenaiRequest({ ...base, service_tier: 'auto' }).service_tier, 'auto');
+        assert.equal(
+            convertAnthropicToOpenaiRequest({ ...base, service_tier: 'standard_only' }).service_tier,
+            'default'
+        );
+        const flex = convertAnthropicToOpenaiRequest({ ...base, service_tier: 'flex' });
+        assert.ok(!('service_tier' in flex));
+    });
+});

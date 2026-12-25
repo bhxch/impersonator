@@ -6,28 +6,54 @@ const {
     normalizeStrictSchema,
     convertThinkingConfig,
     buildAnthropicUsage,
-    convertOpenaiErrorToAnthropic
+    convertOpenaiErrorToAnthropic,
+    sanitizeToolName,
+    mapServiceTier
 } = require('./shared');
 
 /**
  * Convert a single Anthropic content block to OpenAI format.
  */
 function convertContentBlock(block) {
+    if (!block || typeof block !== 'object') return null;
     if (block.type === 'text') {
         return { type: 'text', text: block.text };
     }
     if (block.type === 'image') {
         const source = block.source;
+        if (!source || typeof source !== 'object') return null;
         let url;
         if (source.type === 'base64') {
+            if (typeof source.media_type !== 'string' || typeof source.data !== 'string') return null;
             url = `data:${source.media_type};base64,${source.data}`;
         } else if (source.type === 'url') {
+            if (typeof source.url !== 'string') return null;
             url = source.url;
+        } else {
+            return null;
         }
         return {
             type: 'image_url',
             image_url: { url, detail: 'auto' }
         };
+    }
+    if (block.type === 'document') {
+        const source = block.source;
+        if (!source || typeof source !== 'object') return null;
+        if (source.type === 'text' && typeof source.data === 'string') {
+            return { type: 'text', text: source.data };
+        }
+        if (source.type === 'base64' && source.media_type === 'application/pdf'
+                && typeof source.data === 'string') {
+            return {
+                type: 'file',
+                file: {
+                    filename: block.title || 'document.pdf',
+                    file_data: 'data:application/pdf;base64,' + source.data
+                }
+            };
+        }
+        return null;
     }
     return null;
 }
@@ -52,25 +78,28 @@ function convertUserContent(content) {
 /**
  * Convert assistant content blocks to { text, tool_calls }.
  */
-function convertAssistantContent(content) {
+function convertAssistantContent(content, ctx) {
     if (typeof content === 'string') {
         return { text: content, tool_calls: undefined };
     }
     if (!Array.isArray(content)) {
-        return { text: null, tool_calls: undefined };
+        return { text: '', tool_calls: undefined };
     }
 
     const textParts = content.filter(b => b.type === 'text').map(b => b.text);
     const toolUseBlocks = content.filter(b => b.type === 'tool_use');
     // thinking blocks are simply ignored
 
-    const text = textParts.length > 0 ? textParts.join('') : null;
+    // 有 tool_use 无 text 时 content 保持 null（OpenAI 惯例）；两者都没有时给空串
+    const text = textParts.length > 0
+        ? textParts.join('')
+        : (toolUseBlocks.length > 0 ? null : '');
     const tool_calls = toolUseBlocks.length > 0
         ? toolUseBlocks.map(b => ({
             id: b.id,
             type: 'function',
             function: {
-                name: b.name,
+                name: typeof b.name === 'string' ? sanitizeToolName(b.name, ctx) : b.name,
                 arguments: JSON.stringify(b.input)
             }
         }))
@@ -80,31 +109,37 @@ function convertAssistantContent(content) {
 }
 
 /**
- * Extract text from tool_result content (string or content blocks).
- * 非 text 块不得静默丢弃：tool_reference 带工具名（Claude Code deferred tools /
- * ToolSearch 的真实形态），见 wsl 抓包；其它未知块给类型占位。
+ * Split tool_result content into plain text + media parts.
+ * text/字符串/tool_reference/其它占位进文本（沿用既有文本约定）；
+ * image（合法 base64/url 源）与 document（C8 规则）转成 OpenAI part 进入 mediaParts。
  */
-function extractToolResultContent(content) {
-    if (typeof content === 'string') return content;
+function splitToolResultContent(content) {
+    if (typeof content === 'string') return { text: content, mediaParts: [] };
     if (Array.isArray(content)) {
-        const parts = [];
+        const texts = [];
+        const mediaParts = [];
         for (const b of content) {
-            if (typeof b === 'string') { parts.push(b); continue; }
+            if (typeof b === 'string') { texts.push(b); continue; }
             if (b && typeof b === 'object') {
-                if (b.type === 'text' && typeof b.text === 'string') { parts.push(b.text); continue; }
-                if (b.type === 'tool_reference') {
-                    parts.push('[tool_reference]' + (b.tool_name ? ' ' + b.tool_name : ''));
+                if (b.type === 'image' || b.type === 'document') {
+                    const part = convertContentBlock(b);
+                    if (part) mediaParts.push(part);
                     continue;
                 }
-                if (typeof b.text === 'string') { parts.push(b.text); continue; }
-                parts.push('[' + (b.type || '内容') + ']');
+                if (b.type === 'text' && typeof b.text === 'string') { texts.push(b.text); continue; }
+                if (b.type === 'tool_reference') {
+                    texts.push('[tool_reference]' + (b.tool_name ? ' ' + b.tool_name : ''));
+                    continue;
+                }
+                if (typeof b.text === 'string') { texts.push(b.text); continue; }
+                texts.push('[' + (b.type || '内容') + ']');
                 continue;
             }
-            parts.push(String(b));
+            texts.push(String(b));
         }
-        return parts.join('\n');
+        return { text: texts.join('\n'), mediaParts };
     }
-    return String(content);
+    return { text: String(content), mediaParts: [] };
 }
 
 /**
@@ -124,17 +159,12 @@ function anthropicSystemText(content) {
     return String(content);
 }
 
-function toolResultContentForUpstream(tr) {
-    const content = extractToolResultContent(tr.content);
-    // OpenAI tool 消息没有 is_error 字段：用前缀保留错误语义（抓包有 1603 个 is_error=true）
-    return tr.is_error === true ? '[tool_error]\n' + content : content;
-}
-
 /**
  * Convert Anthropic messages array to OpenAI messages array.
- * Handles tool_result expansion into separate messages.
+ * Handles tool_result expansion into separate messages, extracting media
+ * (image/document) from tool_result contents into a following user message.
  */
-function convertAnthropicMessages(messages) {
+function convertAnthropicMessages(messages, ctx) {
     if (!messages || !Array.isArray(messages)) return [];
 
     const result = [];
@@ -145,25 +175,43 @@ function convertAnthropicMessages(messages) {
                 const toolResults = msg.content.filter(b => b.type === 'tool_result');
                 const otherContent = msg.content.filter(b => b.type !== 'tool_result');
 
-                // Emit tool messages first
+                // Emit tool messages first, collecting media parts from all tool_results
+                const mediaParts = [];
                 for (const tr of toolResults) {
+                    const { text, mediaParts: trMedia } = splitToolResultContent(tr.content);
+                    let content = text;
+                    if (!content && trMedia.length > 0) content = '[image]';
+                    // OpenAI tool 消息没有 is_error 字段：用前缀保留错误语义（抓包有 1603 个 is_error=true）
+                    if (tr.is_error === true) content = '[tool_error]\n' + content;
                     result.push({
                         role: 'tool',
                         tool_call_id: tr.tool_use_id,
-                        content: toolResultContentForUpstream(tr)
+                        content
                     });
+                    mediaParts.push(...trMedia);
                 }
 
-                // Emit remaining user content if any
+                // Emit remaining user content if any; tool_result media merged into it
                 if (otherContent.length > 0) {
                     const converted = convertUserContent(otherContent);
-                    result.push({ role: 'user', content: converted });
+                    if (mediaParts.length > 0) {
+                        let parts;
+                        if (typeof converted === 'string') parts = [{ type: 'text', text: converted }];
+                        else if (Array.isArray(converted)) parts = converted;
+                        else if (converted === null || converted === undefined) parts = [];
+                        else parts = [{ type: 'text', text: String(converted) }];
+                        result.push({ role: 'user', content: [...parts, ...mediaParts] });
+                    } else {
+                        result.push({ role: 'user', content: converted });
+                    }
+                } else if (mediaParts.length > 0) {
+                    result.push({ role: 'user', content: mediaParts });
                 }
             } else {
                 result.push({ role: 'user', content: convertUserContent(msg.content) });
             }
         } else if (msg.role === 'assistant') {
-            const { text, tool_calls } = convertAssistantContent(msg.content);
+            const { text, tool_calls } = convertAssistantContent(msg.content, ctx);
             const openaiMsg = { role: 'assistant', content: text };
             if (tool_calls) openaiMsg.tool_calls = tool_calls;
             result.push(openaiMsg);
@@ -176,31 +224,47 @@ function convertAnthropicMessages(messages) {
     return result;
 }
 
+function isPlainObject(v) {
+    return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
 /**
  * Convert Anthropic tool definitions to OpenAI format.
+ * 只保留函数工具（有字符串 name 且 input_schema 为纯对象）；server/built-in 工具跳过。
  */
-function convertAnthropicTools(tools) {
+function convertAnthropicTools(tools, ctx) {
     if (!tools || !Array.isArray(tools)) return undefined;
-    return tools.map(tool => ({
-        type: 'function',
-        function: {
-            name: tool.name,
-            ...(tool.description ? { description: tool.description } : {}),
-            parameters: tool.input_schema
-        }
-    }));
+    return tools
+        .filter(tool => tool && typeof tool === 'object'
+            && typeof tool.name === 'string'
+            && isPlainObject(tool.input_schema))
+        .map(tool => ({
+            type: 'function',
+            function: {
+                name: sanitizeToolName(tool.name, ctx),
+                ...(tool.description ? { description: tool.description } : {}),
+                parameters: tool.input_schema
+            }
+        }));
 }
 
 /**
  * Convert Anthropic tool_choice to OpenAI format.
  */
-function convertAnthropicToolChoice(toolChoice) {
+function convertAnthropicToolChoice(toolChoice, ctx) {
     if (!toolChoice) return undefined;
-    if (toolChoice === 'auto') return 'auto';
-    if (toolChoice === 'any') return 'required';
-    if (toolChoice === 'none') return 'none';
-    if (typeof toolChoice === 'object' && toolChoice.type === 'tool') {
-        return { type: 'function', function: { name: toolChoice.name } };
+    if (typeof toolChoice === 'string') {
+        if (toolChoice === 'auto') return 'auto';
+        if (toolChoice === 'any') return 'required';
+        if (toolChoice === 'none') return 'none';
+        return undefined;
+    }
+    if (typeof toolChoice !== 'object') return undefined;
+    if (toolChoice.type === 'auto') return 'auto';
+    if (toolChoice.type === 'any') return 'required';
+    if (toolChoice.type === 'none') return 'none';
+    if (toolChoice.type === 'tool' && typeof toolChoice.name === 'string') {
+        return { type: 'function', function: { name: sanitizeToolName(toolChoice.name, ctx) } };
     }
     return undefined;
 }
@@ -570,7 +634,7 @@ function createModelRewriteStream(modelName) {
 /**
  * Convert a full Anthropic API request body to OpenAI format.
  */
-function convertAnthropicToOpenaiRequest(anthropicBody) {
+function convertAnthropicToOpenaiRequest(anthropicBody, ctx) {
     const messages = [];
 
     // System prompt handling
@@ -580,7 +644,7 @@ function convertAnthropicToOpenaiRequest(anthropicBody) {
     }
 
     // Convert messages
-    const convertedMessages = convertAnthropicMessages(anthropicBody.messages || []);
+    const convertedMessages = convertAnthropicMessages(anthropicBody.messages || [], ctx);
     messages.push(...convertedMessages);
 
     // Build OpenAI request body
@@ -632,11 +696,27 @@ function convertAnthropicToOpenaiRequest(anthropicBody) {
         openaiBody.user = anthropicBody.metadata.user_id;
     }
 
-    const tools = convertAnthropicTools(anthropicBody.tools);
-    if (tools) openaiBody.tools = tools;
+    // tools / tool_choice 仅在最终有有效函数工具时下发
+    const tools = convertAnthropicTools(anthropicBody.tools, ctx);
+    if (tools && tools.length > 0) {
+        openaiBody.tools = tools;
+        const retainedNames = new Set(tools.map(t => t.function.name));
+        let toolChoice = convertAnthropicToolChoice(anthropicBody.tool_choice, ctx);
+        if (toolChoice && typeof toolChoice === 'object' && toolChoice.type === 'function'
+                && !retainedNames.has(toolChoice.function.name)) {
+            toolChoice = undefined;
+        }
+        if (toolChoice) openaiBody.tool_choice = toolChoice;
+        const rawChoice = anthropicBody.tool_choice;
+        if (rawChoice && typeof rawChoice === 'object'
+                && rawChoice.disable_parallel_tool_use === true
+                && toolChoice !== 'none') {
+            openaiBody.parallel_tool_calls = false;
+        }
+    }
 
-    const toolChoice = convertAnthropicToolChoice(anthropicBody.tool_choice);
-    if (toolChoice) openaiBody.tool_choice = toolChoice;
+    const serviceTier = mapServiceTier(anthropicBody.service_tier);
+    if (serviceTier) openaiBody.service_tier = serviceTier;
 
     return openaiBody;
 }
