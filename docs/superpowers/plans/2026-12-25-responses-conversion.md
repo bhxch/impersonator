@@ -102,7 +102,7 @@ git commit -m "refactor(converter): 拆分 Chat 转换到 converters/chat.js 并
 - `conversionTarget`：按 spec §1 实现（非 `anthropic-compat` 端点或后端缺失返回 null；`openai`→chat，`openai-responses`→responses）。
 - `anthropicMessageToSse(message)`：依次产出 `message_start`（message：原 id/model/type/role，`content: []`，`stop_reason: null`，`stop_sequence: null`，`usage: message.usage || {output_tokens:0}`）；对每个 `message.content[i]`：
   - `text`：`content_block_start {type:'text',text:''}` → 非空文本 `content_block_delta text_delta` → `content_block_stop`；
-  - `thinking`：start `{type:'thinking',thinking:'',signature: block.signature || ''}` → 非空 `thinking_delta` → 非空 signature 发 `signature_delta` → stop；
+  - `thinking`：start `{type:'thinking',thinking:'',signature: ''}` → 非空 `thinking_delta` → 非空 signature 只经 `signature_delta` 下发（不在起始块重复写签名）→ stop；
   - `tool_use`：start `{type:'tool_use', id: block.id, name: block.name, input: {}}` → `input_json_delta` 一次发 `JSON.stringify(block.input ?? {})` → stop；
   - 其它块：start 直接带该块 → stop；
   - 最后 `message_delta {delta:{stop_reason: message.stop_reason || 'end_turn', stop_sequence: message.stop_sequence ?? null}, usage: message.usage || {output_tokens:0}}` 与 `message_stop`。
