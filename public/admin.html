@@ -814,6 +814,10 @@ try {
                 <span class="pg-label">目标后端</span>
                 <span id="pg-backend"></span>
             </div>
+            <div id="pg-alias-row" class="pg-row hidden">
+                <span class="pg-label">别名指向</span>
+                <span id="pg-alias-target" class="mono"></span>
+            </div>
             <div id="pg-peak-row" class="pg-row hidden">
                 <span class="pg-label">高峰判定</span>
                 <span id="pg-peak"></span>
@@ -974,6 +978,8 @@ try {
     var pgProtoBadge = document.getElementById('pg-proto-badge');
     var pgFinalModel = document.getElementById('pg-final-model');
     var pgBackend = document.getElementById('pg-backend');
+    var pgAliasRow = document.getElementById('pg-alias-row');
+    var pgAliasTarget = document.getElementById('pg-alias-target');
     var pgPeakRow = document.getElementById('pg-peak-row');
     var pgPeak = document.getElementById('pg-peak');
     var pgBackendWarn = document.getElementById('pg-backend-warn');
@@ -1060,7 +1066,7 @@ try {
         var table = el('table', 'mappings-table');
         var thead = document.createElement('thead');
         var headRow = document.createElement('tr');
-        ['pattern', '→ target_backend', '→ target_model'].forEach(function (h) {
+        ['pattern', '→ target_backend', '→ target_model', '协议覆盖'].forEach(function (h) {
             headRow.appendChild(el('th', '', h));
         });
         thead.appendChild(headRow);
@@ -1077,6 +1083,7 @@ try {
                 modelTd.appendChild(el('code', 'mono', m.target_model));
             }
             tr.appendChild(modelTd);
+            tr.appendChild(el('td', 'mono', isNull(m.target_protocol) ? '-' : m.target_protocol));
             tbody.appendChild(tr);
         });
         table.appendChild(tbody);
@@ -1111,6 +1118,21 @@ try {
             head.appendChild(headLeft);
             card.appendChild(head);
             card.appendChild(body);
+
+            if (typeof ep.alias_target === 'string' && ep.alias_target !== '') {
+                var aliasBadges = el('div', 'badge-row');
+                aliasBadges.appendChild(badge('别名 → ' + ep.alias_target, 'badge-accent'));
+                if (ep.stripPathPrefix) aliasBadges.appendChild(badge('剥离前缀'));
+                body.appendChild(aliasBadges);
+
+                var aliasInbound = el('div', 'inbound-row');
+                aliasInbound.appendChild(inboundItem('inboundBearer', ep.inboundBearer));
+                aliasInbound.appendChild(inboundItem('inboundApiKey', ep.inboundApiKey));
+                body.appendChild(aliasInbound);
+
+                endpointsList.appendChild(card);
+                return;
+            }
 
             var badges = el('div', 'badge-row');
             badges.appendChild(badge('protocol: ' + (ep.protocol || 'passthrough'), 'badge-accent'));
@@ -1210,6 +1232,46 @@ try {
             card.appendChild(head);
             card.appendChild(body);
 
+            if (typeof ep.alias_target === 'string' && ep.alias_target !== '') {
+                var aliasBadges = el('div', 'badge-row');
+                aliasBadges.appendChild(badge('别名 → ' + ep.alias_target, 'badge-accent'));
+                if (ep.stripPathPrefix) aliasBadges.appendChild(badge('剥离前缀'));
+                body.appendChild(aliasBadges);
+
+                var aliasInbound = el('div', 'inbound-row');
+                aliasInbound.appendChild(inboundItemEdit(i, 'inboundBearer', 'inboundBearer'));
+                aliasInbound.appendChild(inboundItemEdit(i, 'inboundApiKey', 'inboundApiKey'));
+                body.appendChild(aliasInbound);
+
+                var flipSel = document.createElement('select');
+                flipSel.className = 'alias-flip-select';
+                flipSel.setAttribute('aria-label', '切换别名目标端点 ' + ep.path);
+                var flipCands = [];
+                working.forEach(function (other) {
+                    if (typeof other.alias_target === 'string' && other.alias_target !== '') return;
+                    if (other.path === ep.path) return;
+                    if (flipCands.indexOf(other.path) === -1) flipCands.push(other.path);
+                });
+                if (flipCands.indexOf(ep.alias_target) === -1) flipCands.push(ep.alias_target);
+                flipCands.forEach(function (p) {
+                    var opt = document.createElement('option');
+                    opt.value = p;
+                    opt.textContent = p;
+                    flipSel.appendChild(opt);
+                });
+                flipSel.value = ep.alias_target;
+                flipSel.addEventListener('change', function () {
+                    working[i].alias_target = flipSel.value;
+                    rerender();
+                });
+                body.appendChild(flipSel);
+                body.appendChild(el('p', 'ctrl-note', '修改指向后点工具栏「保存」生效'));
+
+                endpointsList.appendChild(card);
+                if (!ft) enableDragReorder(dragHandle, card, endpointsList, 'ep-idx', reorderEndpointsByDom);
+                return;
+            }
+
             var badges = el('div', 'badge-row');
             badges.appendChild(badge('protocol: ' + (ep.protocol || 'passthrough'), 'badge-accent'));
             badges.appendChild(badge('responseModel: ' + (ep.responseModel || 'upstream')));
@@ -1274,7 +1336,7 @@ try {
         });
         thSel.appendChild(selAll);
         headRow.appendChild(thSel);
-        ['pattern', '→ target_backend', '→ target_model', '操作'].forEach(function (h) {
+        ['pattern', '→ target_backend', '→ target_model', '协议覆盖', '操作'].forEach(function (h) {
             headRow.appendChild(el('th', '', h));
         });
         thead.appendChild(headRow);
@@ -1314,6 +1376,7 @@ try {
                 modelTd.appendChild(el('code', 'mono', m.target_model));
             }
             tr.appendChild(modelTd);
+            tr.appendChild(el('td', 'mono', isNull(m.target_protocol) ? '-' : m.target_protocol));
             var opsTd = el('td', 'cell-ops');
             opsTd.appendChild(actionBtn('编辑', '编辑映射', false, function () { openMappingEditor(i, mi); }));
             opsTd.appendChild(actionBtn('删除', '删除映射', false, function () { deleteMapping(i, mi); }));
@@ -1335,7 +1398,11 @@ try {
         (Array.isArray(endpoints) ? endpoints : []).forEach(function (ep) {
             var opt = document.createElement('option');
             opt.value = ep.path;
-            opt.textContent = ep.path + '（' + (ep.protocol || 'openai') + '）';
+            if (typeof ep.alias_target === 'string' && ep.alias_target !== '') {
+                opt.textContent = ep.path + '（别名 → ' + ep.alias_target + '）';
+            } else {
+                opt.textContent = ep.path + '（' + (ep.protocol || 'openai') + '）';
+            }
             pgEndpoint.appendChild(opt);
         });
     }
@@ -1373,6 +1440,13 @@ try {
         } else {
             pgBackend.appendChild(el('span', 'muted', '（无目标后端：映射与 default_backend 均未指定）'));
         }
+        if (r.viaAlias) {
+            pgAliasTarget.textContent = '经别名 → ' + r.resolvedTargetPath;
+            show(pgAliasRow);
+        } else {
+            pgAliasTarget.textContent = '';
+            hide(pgAliasRow);
+        }
         if (r.backendExists === false) {
             show(pgBackendWarn);
             hide(pgProtoBadge); // 后端不存在时 protocolConversion 恒为 false，"直连透传"徽标不渲染
@@ -1381,12 +1455,13 @@ try {
             // conversionTarget 由服务端给出（'chat' | 'responses' | null）；旧响应缺该字段时
             // 按旧语义 protocolConversion=true 即 Chat 转换兜底
             var convTarget = r.conversionTarget || (r.protocolConversion ? 'chat' : null);
+            var overrideSuffix = isNull(r.protocolOverride) ? '' : '（映射覆盖）';
             if (convTarget === 'responses') {
-                pgProtoBadge.textContent = 'Anthropic → OpenAI Responses 协议转换';
+                pgProtoBadge.textContent = 'Anthropic → OpenAI Responses 协议转换' + overrideSuffix;
             } else if (convTarget === 'chat') {
-                pgProtoBadge.textContent = 'Anthropic → OpenAI Chat 协议转换';
+                pgProtoBadge.textContent = 'Anthropic → OpenAI Chat 协议转换' + overrideSuffix;
             } else {
-                pgProtoBadge.textContent = '直连透传';
+                pgProtoBadge.textContent = '直连透传' + overrideSuffix;
             }
             pgProtoBadge.className = convTarget ? 'badge badge-accent' : 'badge';
             show(pgProtoBadge);
@@ -2105,6 +2180,7 @@ try {
             pattern: m.pattern,
             target_backend: isNull(m.target_backend) ? null : m.target_backend,
             target_model: isNull(m.target_model) ? null : m.target_model,
+            target_protocol: isNull(m.target_protocol) ? null : m.target_protocol,
             peak: normalizePeakRaw(m.peak),
         };
     }
@@ -2112,8 +2188,18 @@ try {
     // 端点白名单整形（固定键序）；working 中凭据字段只存三类值：服务端掩码（=保持不变）、
     // null（=未配置/将清除）、用户新输入的明文（=新值，绝不渲染到页面）
     function normalizeEp(e) {
+        if (typeof e.alias_target === 'string' && e.alias_target !== '') {
+            return {
+                path: e.path,
+                alias_target: e.alias_target,
+                stripPathPrefix: !!e.stripPathPrefix,
+                inboundBearer: isNull(e.inboundBearer) ? null : e.inboundBearer,
+                inboundApiKey: isNull(e.inboundApiKey) ? null : e.inboundApiKey,
+            };
+        }
         return {
             path: e.path,
+            alias_target: null,
             protocol: e.protocol || 'openai',
             stripPathPrefix: !!e.stripPathPrefix,
             responseModel: e.responseModel || 'upstream',
@@ -2938,6 +3024,28 @@ try {
         pathInput.setAttribute('aria-label', '端点 path');
         editForm.appendChild(formRow('path', pathInput));
 
+        var aliasSel = document.createElement('select');
+        var aliasBlank = document.createElement('option');
+        aliasBlank.value = '';
+        aliasBlank.textContent = '（非别名）';
+        aliasSel.appendChild(aliasBlank);
+        var aliasCands = [];
+        working.forEach(function (other) {
+            if (typeof other.alias_target === 'string' && other.alias_target !== '') return;
+            if (other.path === pathInput.value) return;
+            if (aliasCands.indexOf(other.path) === -1) aliasCands.push(other.path);
+        });
+        var srcAlias = (!isNew && typeof src.alias_target === 'string' && src.alias_target !== '') ? src.alias_target : '';
+        if (srcAlias !== '' && aliasCands.indexOf(srcAlias) === -1) aliasCands.push(srcAlias);
+        aliasCands.forEach(function (p) {
+            var opt = document.createElement('option');
+            opt.value = p;
+            opt.textContent = p;
+            aliasSel.appendChild(opt);
+        });
+        aliasSel.value = srcAlias;
+        editForm.appendChild(formRow('alias_target（别名指向，留空=普通端点）', aliasSel));
+
         // 协议处理方式下拉（值语义自文档化）：passthrough=OpenAI 格式原样透传；
         // anthropic-compat=兼容 Anthropic 入站（Anthropic 形态自动翻译，OpenAI 形态透传）；
         // 历史拼写 openai/anthropic/anthropic2openai 在 config 读取时已归一，此处只见现行值
@@ -2976,24 +3084,20 @@ try {
 
         editForm.appendChild(buildEditActions());
         editApply = function () {
-            applyEndpointForm(idx, pathInput, protoSel, stripCb, rmSel, mraInput, dbSel, credBearer, credKey, peakCtl);
+            applyEndpointForm(idx, pathInput, aliasSel, protoSel, stripCb, rmSel, mraInput, dbSel, credBearer, credKey, peakCtl);
         };
         editorSnap = formSnapshot(editForm); // 打开时刻取样：Esc/遮罩脏确认与 beforeunload 比对基线
         openModal(editOverlay, { initialFocus: pathInput, labelledBy: 'edit-title', isDirty: editFormDirty, onClose: resetEditorFields });
     }
 
-    function applyEndpointForm(idx, pathInput, protoSel, stripCb, rmSel, mraInput, dbSel, credBearer, credKey, peakCtl) {
+    function applyEndpointForm(idx, pathInput, aliasSel, protoSel, stripCb, rmSel, mraInput, dbSel, credBearer, credKey, peakCtl) {
         var path = pathInput.value.trim();
         if (!path) return formFail('path 不能为空');
         if (path.charAt(0) !== '/') return formFail('path 需以 / 开头');
         var dup = working.some(function (e, k) { return k !== idx && e.path === path; });
         if (dup) return formFail('path 与其他端点重复：' + path);
-        var mraRaw = mraInput.value.trim();
-        var mra = null;
-        if (mraRaw !== '') {
-            mra = Number(mraRaw);
-            if (!Number.isInteger(mra)) return formFail('maxRetryAfter 需为整数或留空');
-        }
+        var aliasTarget = aliasSel.value;
+        if (aliasTarget !== '' && aliasTarget === path) return formFail('别名不能指向自身');
         var credOut = {};
         var fields = [['inboundBearer', credBearer], ['inboundApiKey', credKey]];
         for (var fi = 0; fi < fields.length; fi++) {
@@ -3009,6 +3113,32 @@ try {
             } else {
                 credOut[f] = serverBaseCred(idx, f); // 保持不变：基线掩码/null（新增端点=未配置，丢弃 pending 明文）
             }
+        }
+        if (aliasTarget !== '') {
+            // 别名是薄指针：只保留 path/alias_target/stripPathPrefix + 凭据三态，忽略其余表单项
+            var aliasObj = normalizeEp({
+                path: path,
+                alias_target: aliasTarget,
+                stripPathPrefix: stripCb.checked,
+                inboundBearer: credOut.inboundBearer,
+                inboundApiKey: credOut.inboundApiKey,
+            });
+            if (idx >= 0) {
+                working[idx] = aliasObj;
+            } else {
+                working.push(aliasObj);
+                originalPaths.push(null);
+                baseIdx.push(-1);
+            }
+            closeEditor();
+            rerender();
+            return;
+        }
+        var mraRaw = mraInput.value.trim();
+        var mra = null;
+        if (mraRaw !== '') {
+            mra = Number(mraRaw);
+            if (!Number.isInteger(mra)) return formFail('maxRetryAfter 需为整数或留空');
         }
         var peakVal = peakCtl.value();
         if (peakVal && peakVal.error) return formFail(peakVal.error);
@@ -3040,7 +3170,7 @@ try {
         editTitle.textContent = (mapIdx === null ? '添加映射' : '编辑映射') + '（' + working[epIdx].path + '）';
         hide(editError);
         editForm.textContent = '';
-        var m = mapIdx === null ? { pattern: '', target_backend: null, target_model: null } : working[epIdx].mappings[mapIdx];
+        var m = mapIdx === null ? { pattern: '', target_backend: null, target_model: null, target_protocol: null } : working[epIdx].mappings[mapIdx];
 
         var patInput = document.createElement('input');
         patInput.type = 'text';
@@ -3075,6 +3205,19 @@ try {
         tmInput.setAttribute('aria-label', '映射 target_model');
         editForm.appendChild(formRow('target_model', tmInput));
 
+        var tpSel = document.createElement('select');
+        [['', '跟随后端 protocol（默认）'],
+         ['openai', 'openai'],
+         ['openai-responses', 'openai-responses'],
+         ['anthropic', 'anthropic']].forEach(function (o) {
+            var opt = document.createElement('option');
+            opt.value = o[0];
+            opt.textContent = o[1];
+            tpSel.appendChild(opt);
+        });
+        tpSel.value = isNull(m.target_protocol) ? '' : m.target_protocol;
+        editForm.appendChild(formRow('target_protocol（协议覆盖）', tpSel));
+
         var peakCtl = buildPeakEditor(mapIdx === null ? null : m.peak);
 
         editForm.appendChild(buildEditActions());
@@ -3090,7 +3233,7 @@ try {
             var pv = peakCtl.value();
             if (pv && pv.error) return formFail(pv.error);
             var tm = tmInput.value.trim();
-            var obj = normalizeMap({ pattern: pattern, target_backend: beSel.value || null, target_model: tm === '' ? null : tm, peak: pv });
+            var obj = normalizeMap({ pattern: pattern, target_backend: beSel.value || null, target_model: tm === '' ? null : tm, target_protocol: tpSel.value === '' ? null : tpSel.value, peak: pv });
             if (mapIdx === null) working[epIdx].mappings.push(obj);
             else working[epIdx].mappings[mapIdx] = obj;
             closeEditor();
@@ -3176,18 +3319,35 @@ try {
     // matchPath 仅在端点 path 相对原始值发生改变时携带（含复制端点指向被复制源）。
     function buildPayload() {
         var endpoints = working.map(function (ep, i) {
-            var sub = {
-                path: ep.path,
-                protocol: ep.protocol,
-                stripPathPrefix: ep.stripPathPrefix,
-                responseModel: ep.responseModel,
-                maxRetryAfter: ep.maxRetryAfter,
-                default_backend: ep.default_backend,
-                peak: ep.peak, // null = 未绑定；{tz,windows} = 原样提交（服务端校验权威）
-                mappings: ep.mappings.map(function (m) {
-                    return { pattern: m.pattern, target_backend: m.target_backend, target_model: m.target_model, peak: m.peak };
-                }),
-            };
+            var sub;
+            if (typeof ep.alias_target === 'string' && ep.alias_target !== '') {
+                // 别名是薄指针：只提交 path/alias_target/stripPathPrefix + 凭据三态
+                sub = {
+                    path: ep.path,
+                    alias_target: ep.alias_target,
+                    stripPathPrefix: ep.stripPathPrefix,
+                };
+            } else {
+                sub = {
+                    path: ep.path,
+                    alias_target: null,
+                    protocol: ep.protocol,
+                    stripPathPrefix: ep.stripPathPrefix,
+                    responseModel: ep.responseModel,
+                    maxRetryAfter: ep.maxRetryAfter,
+                    default_backend: ep.default_backend,
+                    peak: ep.peak, // null = 未绑定；{tz,windows} = 原样提交（服务端校验权威）
+                    mappings: ep.mappings.map(function (m) {
+                        return {
+                            pattern: m.pattern,
+                            target_backend: m.target_backend,
+                            target_model: m.target_model,
+                            target_protocol: m.target_protocol,
+                            peak: m.peak,
+                        };
+                    }),
+                };
+            }
             ['inboundBearer', 'inboundApiKey'].forEach(function (f) {
                 var v = ep[f];
                 var base = serverBaseCred(i, f);
