@@ -1758,6 +1758,23 @@ describe('Chat 请求侧补全', () => {
         }]);
     });
 
+    it('tool_result 内纯文本 document 归入 tool 消息文本，不产生后续 user 消息', () => {
+        const result = convertAnthropicMessages([{
+            role: 'user',
+            content: [{
+                type: 'tool_result',
+                tool_use_id: 'c_doc_text',
+                content: [{ type: 'document', source: { type: 'text', data: 'doc text' } }],
+            }],
+        }]);
+        assert.equal(result.length, 1);
+        assert.deepEqual(result[0], {
+            role: 'tool',
+            tool_call_id: 'c_doc_text',
+            content: 'doc text',
+        });
+    });
+
     it('只有 thinking 的 assistant 消息输出 content 空串且无 tool_calls', () => {
         const result = convertAnthropicMessages([{
             role: 'assistant',

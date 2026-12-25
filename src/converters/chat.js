@@ -128,6 +128,11 @@ function splitToolResultContent(content) {
             if (b && typeof b === 'object') {
                 if (b.type === 'image' || b.type === 'document') {
                     const part = convertContentBlock(b);
+                    // 文本源 document 转出的 text part 留在 tool 消息正文，不占 [image] 占位
+                    if (part && part.type === 'text') {
+                        texts.push(part.text);
+                        continue;
+                    }
                     if (part) mediaParts.push(part);
                     continue;
                 }

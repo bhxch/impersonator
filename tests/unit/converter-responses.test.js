@@ -1850,6 +1850,59 @@ describe('createAnthropicResponsesStreamTransformer tolerance and error paths', 
         assert.equal(out[out.length - 1].event, 'message_stop');
     });
 
+    it('should absorb finalResponse.output on EOF after response.in_progress', async () => {
+        const item = {
+            id: 'msg_rescue', type: 'message', role: 'assistant',
+            content: [{ type: 'output_text', text: 'Rescued' }]
+        };
+        const events = [
+            sse('response.in_progress', {
+                response: { status: 'in_progress', output: [item] }
+            })
+        ];
+
+        const { raw, events: out } = await run(events, null, 3);
+
+        assert.equal(starts(out).length, 1);
+        assert.equal(deltas(out, 'text_delta').length, 1);
+        assert.equal(
+            deltas(out, 'text_delta').map(d => d.data.delta.text).join(''),
+            'Rescued'
+        );
+        const msgDelta = out.find(e => e.event === 'message_delta');
+        assert.equal(msgDelta.data.delta.stop_reason, 'end_turn');
+        assert.equal(out[out.length - 1].event, 'message_stop');
+        const assembled = assembleSse(raw, {});
+        assert.equal(assembled.ok, true);
+        assert.deepEqual(assembled.result.content, [{ type: 'text', text: 'Rescued' }]);
+    });
+
+    it('should derive stop_reason from incomplete finalResponse status on EOF', async () => {
+        const item = {
+            id: 'msg_rescue', type: 'message', role: 'assistant',
+            content: [{ type: 'output_text', text: 'Rescued' }]
+        };
+        const events = [
+            sse('response.in_progress', {
+                response: {
+                    status: 'incomplete',
+                    incomplete_details: { reason: 'max_output_tokens' },
+                    output: [item]
+                }
+            })
+        ];
+
+        const { events: out } = await run(events, null, 3);
+
+        assert.equal(
+            deltas(out, 'text_delta').map(d => d.data.delta.text).join(''),
+            'Rescued'
+        );
+        const msgDelta = out.find(e => e.event === 'message_delta');
+        assert.equal(msgDelta.data.delta.stop_reason, 'max_tokens');
+        assert.equal(out[out.length - 1].event, 'message_stop');
+    });
+
     it('should emit start/delta/stop on empty EOF', async () => {
         const { events: out } = await run([], 'm', 25);
 
@@ -1875,6 +1928,29 @@ describe('createAnthropicResponsesStreamTransformer tolerance and error paths', 
             deltas(out, 'text_delta').map(d => d.data.delta.text).join(''),
             'Hi'
         );
+        assert.equal(out[out.length - 1].event, 'message_stop');
+    });
+
+    it('should parse CRLF frames fed one byte per chunk across chunk boundaries', async () => {
+        const rawInput =
+            'event: response.output_text.delta\r\n' +
+            'data: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"Hel"}\r\n\r\n' +
+            'event: response.output_text.delta\r\n' +
+            'data: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"lo"}\r\n\r\n' +
+            'data: [DONE]\r\n\r\n';
+        const buf = Buffer.from(rawInput, 'utf8');
+        const chunks = [];
+        for (let i = 0; i < buf.length; i++) chunks.push(buf.subarray(i, i + 1));
+
+        const { events: out } = await run(chunks, 'req-model', 9);
+
+        assert.equal(starts(out).length, 1);
+        assert.equal(
+            deltas(out, 'text_delta').map(d => d.data.delta.text).join(''),
+            'Hello'
+        );
+        const msgDelta = out.find(e => e.event === 'message_delta');
+        assert.equal(msgDelta.data.delta.stop_reason, 'end_turn');
         assert.equal(out[out.length - 1].event, 'message_stop');
     });
 

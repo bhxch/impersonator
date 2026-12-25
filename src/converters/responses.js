@@ -461,10 +461,10 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
     let upstreamModel = null;
     let upstreamUsage = null;
     let finalResponse = null;
-    let lastStopReason = null;
     let sawToolUse = false;
     let nextIndex = 0;
     let tail = EMPTY_BUF;
+    let scanResume = 0;
 
     // 内容块记录按 item 维护：item_id 优先，缺失退回 output_index，两者皆缺退化单块。
     // 同一 item 的多个 content part 以 (item_key, content_index) 细分 text 块；
@@ -1058,7 +1058,6 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
     }
 
     function writeStopEvents(stream, stopReason, usage) {
-        lastStopReason = stopReason;
         stream.push(formatSSE('message_delta', {
             type: 'message_delta',
             delta: { stop_reason: stopReason, stop_sequence: null },
@@ -1108,11 +1107,21 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
             : { error: err });
     }
 
-    // [DONE] / EOF：未 done 时按完成收尾；未发 start 先补，未关块全关，
-    // stop_reason 取 lastStopReason || (sawToolUse ? 'tool_use' : 'end_turn')，usage 无则 {output_tokens:0}
+    // [DONE] / EOF：未 done 时按完成收尾；未发 start 先补，吸收 finalResponse.output 中
+    // 尚未产出的 item，未关块全关；stop_reason 按 finalResponse 状态映射（completed/
+    // in_progress/缺失回退 sawToolUse），usage 无则 {output_tokens:0}
     function finalizeStream(stream) {
         if (streamDone) return;
         ensureStart(stream);
+        if (isPlainObject(finalResponse) && Array.isArray(finalResponse.output)) {
+            for (let index = 0; index < finalResponse.output.length; index++) {
+                const item = finalResponse.output[index];
+                if (!isPlainObject(item)) continue;
+                const rec = findRecordForOutputItem(item, index);
+                if (rec.done && rec.blockKeys.size > 0) continue;
+                finalizeOutputItem(stream, rec, item);
+            }
+        }
         closeAllOpenBlocks(stream);
         const usageSrc = isPlainObject(finalResponse && finalResponse.usage)
             ? finalResponse.usage
@@ -1120,7 +1129,12 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
         const usage = usageSrc
             ? buildResponsesAnthropicUsage(usageSrc)
             : { output_tokens: 0 };
-        writeStopEvents(stream, lastStopReason || (sawToolUse ? 'tool_use' : 'end_turn'), usage);
+        const status = isPlainObject(finalResponse) ? finalResponse.status : undefined;
+        const stopReason = (status === undefined || status === null
+            || status === 'completed' || status === 'in_progress')
+            ? (sawToolUse ? 'tool_use' : 'end_turn')
+            : mapResponsesStopReason(finalResponse, sawToolUse);
+        writeStopEvents(stream, stopReason, usage);
     }
 
     function handleEvent(stream, json, eventName) {
@@ -1238,15 +1252,20 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
             tail = EMPTY_BUF;
 
             let offset = 0;
+            let nextScan = scanResume;
             while (!streamDone) {
-                const frameEnd = findSSEFrameEnd(data, offset);
+                const frameEnd = findSSEFrameEnd(data, Math.max(offset, nextScan));
                 if (!frameEnd) break;
                 const block = data.subarray(offset, frameEnd.blockEnd).toString('utf8');
                 offset = frameEnd.next;
+                nextScan = offset;
                 processSSEBlock(block, this);
             }
             if (!streamDone && offset < data.length) {
                 tail = Buffer.from(data.subarray(offset));
+                scanResume = Math.max(0, tail.length - 4);
+            } else {
+                scanResume = 0;
             }
             cb();
         },
