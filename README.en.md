@@ -4,7 +4,7 @@ English | [简体中文](README.md)
 
 ![CI](https://github.com/bhxch/impersonator/actions/workflows/ci.yml/badge.svg)
 
-An AI model proxy gateway with multiple backends, multiple endpoints, model mapping, and Anthropic↔OpenAI protocol conversion.
+An AI model proxy gateway with multiple backends, multiple endpoints, model mapping, and Anthropic↔OpenAI Chat / Anthropic↔OpenAI Responses protocol conversion.
 
 ## Highlights
 
@@ -12,7 +12,7 @@ Unlike switcher tools such as cc-switch or magpie — where only one endpoint co
 
 - Multiple preset endpoints coexist: set a different env (e.g. point `ANTHROPIC_BASE_URL` at a different entry) before launching an agent, and that session uses a different preset
 - Different sessions on the same machine can run different mappings at the same time — no interference, no toggling configs back and forth
-- Model mapping and Anthropic↔OpenAI protocol conversion all happen at the gateway, transparent to clients
+- Model mapping and protocol conversion (Anthropic↔OpenAI Chat / Anthropic↔OpenAI Responses) all happen at the gateway, transparent to clients
 - The per-endpoint `responseModel` option controls whether the model name in responses passes through the upstream name (default) or is rewritten to the name the client requested; supported for both direct passthrough and protocol conversion
 - Built-in admin console at `/_admin`: inspect backend/endpoint configs with tokens masked, preview model mapping resolution in a Playground, optional password protection; an optional sudo mode unlocks web-based endpoint editing and timed traffic capture, plus live log and request-stream views and an archive browser for the capture files already written to disk
 
@@ -29,6 +29,26 @@ The proxy handles request bodies in three tiers depending on endpoint configurat
 For JSON request bodies with `Content-Encoding` (gzip/deflate/br/zstd, multiple layers supported in order): a tier that needs processing **decodes in reverse order of the declared chain → processes → recompresses along the original chain** (`Content-Encoding` kept, `Content-Length` recomputed); tiers whose content is unchanged **pass the original compressed bytes through as-is** (no decompress→recompress). When the header claim does not match the actual bytes (a "lying" header): if not a single layer decoded and the original bytes are valid JSON → treat as plaintext and strip `Content-Encoding`; if at least one layer decoded before the failure → `400`. Decompression output is capped at 100MB (anti zip-bomb; over the cap → `413`).
 
 `Accept-Encoding` passes through untouched; it is dropped only for `responseModel: requested` rewrites or protocol conversion (so the response needs no decompression/byte-level search).
+
+## Protocol Conversion
+
+When an endpoint uses `anthropic-compat`, the gateway picks the conversion target from the matched backend's `backend.protocol` (including a backend selected through model mapping):
+
+- `openai` (default): Anthropic Messages ↔ OpenAI Chat Completions; path `/messages` → `/chat/completions`
+- `openai-responses` (config alias `responses`): Anthropic Messages ↔ OpenAI Responses; path `/messages` → `/responses`; auth `x-api-key` → `Authorization: Bearer`
+- `anthropic`: native Anthropic passthrough, no conversion
+
+Non-streaming JSON, SSE streams and error bodies are all converted back to Anthropic form; `count_tokens` is estimated locally on conversion endpoints; `responseModel: requested`, model mapping, peak gating, capture and the admin surfaces keep working as usual. Converted outbound requests have Anthropic-specific and SDK headers stripped (`anthropic-version`, `anthropic-beta`, `x-stainless-*`, etc.). On the Responses response side, parsing is tolerant of simplified event streams common to third-party gateways (missing `response.created`, only `output_text.delta`, only `output_item.done`/`response.completed` carrying the full output, `[DONE]` termination, missing usage, etc.).
+
+Known losses:
+
+- `stop_sequences` has no effect (Responses has no equivalent parameter)
+- `thinking` / `redacted_thinking` in assistant history is not forwarded; response thinking blocks carry `signature: ''`
+- `cache_control` is not mapped (no `prompt_cache_key` is sent)
+- Responses `annotations` (`url_citation`) are not converted to Anthropic citations; `refusal` becomes a text block and `stop_reason` may be `refusal`
+- Anthropic server / built-in tools are skipped (not mapped to Responses built-in tools); sanitized upstream function tool names are restored in responses
+- Unknown output item types and unknown message block types are ignored without error
+- If a third-party gateway is incompatible with standard fields such as `reasoning.summary`, `text.format` or `store`, that is the gateway's own implementation difference; the gateway does not perform automatic fallback retries
 
 ## Admin Page
 
@@ -115,7 +135,7 @@ Capture is for live troubleshooting: within a timed window it records request/re
 - **On disk**: records are zstd-compressed into rolling files `<CAPTURE_DIR>/capture-YYYYMMDD-NNN.zst` (per-file rotation at 100MB by default, plus day rollover); `CAPTURE_KEEP_DAYS` (7 by default) prunes expired files; `CAPTURE_MAX_BODY` defaults to `-1` (no truncation: every side is captured in full); set it to a positive number of bytes (`[1024, 104857600]`) to truncate each side and flag it. On-disk files are read from the archive browser, and **the file currently being written cannot be read** (its compressed frame is not finalized — see the "Archive browser" section below)
 - **Memory bound**: the disk write queue holds at most 64 pending records (once full, new records are dropped with a one-time warning). A record carries up to **four** body sides: request body / response body / client response body are each bounded by `CAPTURE_MAX_BODY` (with the default `-1` they are not truncated and are kept in full), while the **upstream request body is not truncated** (it holds the full body after protocol conversion, bounded only by the 100MB inbound read limit). With the default of no truncation there is no fixed memory bound (it grows with traffic); **set `CAPTURE_MAX_BODY` to a positive byte count if you need a bound**: in a protocol-conversion deployment the worst case per record ≈ 3 × `CAPTURE_MAX_BODY` + 100MB, and the queue's worst case ≈ 64 × (3 × `CAPTURE_MAX_BODY` + 100MB) (~6.6GB at 1MB; ~25.6GB at 100MB) — budget memory before raising it. On a direct connection there is neither a client side nor an upstream request body; this bound holds only when `CAPTURE_MAX_BODY` is explicitly set to a positive value, in which case the worst case ≈ 64 × 2 × `CAPTURE_MAX_BODY`
 - **Directory**: `CAPTURE_DIR` should default to `/var/tmp/impersonator`; if the path's last segment is exactly `impersonator` it is used as the dedicated directory, otherwise it is treated as a shared parent and an `impersonator/` subdirectory inside it is used; missing directories are created automatically (mode 0700)
-- **Record contents**: every record carries `captureFile` (the on-disk file name, used by the archive browser to locate it) and three body sides (request body / upstream request body / response body). When protocol conversion (Anthropic↔OpenAI) or model-name rewriting applies, **one extra copy of the response body the client actually received** is recorded as `clientResponseBody`; the archive browser lists it as its own body section in a record's detail, so it can be read against the raw upstream bytes to see what the conversion changed. On a direct connection with no rewriting it is not recorded twice (client bytes == upstream bytes). **Each body side is recorded as the plaintext decoded per `Content-Encoding`** (directly usable by the page / archive search / SSE assembly); if decoding fails it falls back to the raw collected bytes and a `*DecodeError` field; `CAPTURE_MAX_BODY` truncation counts decoded bytes, with the default `-1` meaning unlimited (bodies carrying a decodable encoding still face a 100MB hard anti-zip-bomb cap)
+- **Record contents**: every record carries `captureFile` (the on-disk file name, used by the archive browser to locate it) and three body sides (request body / upstream request body / response body). When protocol conversion (Anthropic↔OpenAI Chat / Responses) or model-name rewriting applies, **one extra copy of the response body the client actually received** is recorded as `clientResponseBody`; the archive browser lists it as its own body section in a record's detail, so it can be read against the raw upstream bytes to see what the conversion changed. On a direct connection with no rewriting it is not recorded twice (client bytes == upstream bytes). **Each body side is recorded as the plaintext decoded per `Content-Encoding`** (directly usable by the page / archive search / SSE assembly); if decoding fails it falls back to the raw collected bytes and a `*DecodeError` field; `CAPTURE_MAX_BODY` truncation counts decoded bytes, with the default `-1` meaning unlimited (bodies carrying a decodable encoding still face a 100MB hard anti-zip-bomb cap)
 - ⚠️ **Privacy warning**: captures contain full conversation payloads and headers (credential-type values such as `authorization` / `cookie` are masked; message bodies land on disk verbatim) in a directory with mode 700 owned by root — readable by root only; stop the window and clean up the files when done investigating
 
 ### Archive browser (`/_admin/archive`)
@@ -166,7 +186,8 @@ Note: with `User=` set in the unit, the service user needs read access to **ever
 | Path | Description |
 |---|---|
 | `src/impersonator.js` | Proxy main program (includes `/_admin` admin routes and capture wiring) |
-| `src/converter.js` | Anthropic↔OpenAI protocol conversion module |
+| `src/converter.js` | Protocol conversion public entry (re-exports `src/converters/`, keeping the existing exports compatible) |
+| `src/converters/` | Protocol conversion implementation (`shared.js` shared helpers / `chat.js` Anthropic↔OpenAI Chat / `responses.js` Anthropic↔OpenAI Responses) |
 | `src/peak.js` | Peak-hours pure-function core (config validation/parsing / time-zone wall clock / window math / binding keys & gate hit) |
 | `src/holidays.js` | China statutory-holiday calendar (holiday-cn multi-source fetch / off-day lookup / pending & alert state) |
 | `src/admin.js` | Admin page pure-function module (token masking / JWT sessions / sudo sessions / mapping resolution) |
@@ -180,7 +201,9 @@ Note: with `User=` set in the unit, the service user needs read access to **ever
 | `tools/mock-backend.js` | Mock upstream server with programmable responses (for tests / troubleshooting); runnable as a CLI or reused in-process via `createMockServer()` |
 | `deploy/impersonator.service` | systemd service unit file |
 | `impersonator.env.example` | Configuration example (annotated) |
-| `tests/unit/converter.test.js` | Protocol conversion unit tests |
+| `tests/unit/converter.test.js` | Anthropic↔OpenAI Chat protocol conversion unit tests |
+| `tests/unit/converter-shared.test.js` | Shared protocol conversion helper unit tests (conversionTarget / error normalization / tool-name sanitization / service_tier / SSE expansion) |
+| `tests/unit/converter-responses.test.js` | Anthropic↔OpenAI Responses protocol conversion unit tests (request / non-streaming response / streaming transformer) |
 | `tests/unit/peak.test.js` | Peak module unit tests (validation / window math / gate hit) |
 | `tests/unit/holidays.test.js` | Holiday calendar unit tests |
 | `tests/unit/admin.test.js` | Admin module unit tests (incl. admin.html static checks) |
@@ -200,6 +223,7 @@ Note: with `User=` set in the unit, the service user needs read access to **ever
 | `tests/integration/viewer-modules-integration.test.js` | Browser shared-module static route and CSP integration tests (spawns the real service) |
 | `tests/integration/proxy-api-integration.test.js` | Proxy forwarding contract tests (via the mock upstream: error codes / outbound headers / path assembly / model detection / response rewriting) |
 | `tests/integration/proxy-function-integration.test.js` | Proxy forwarding functional tests (via the mock upstream: protocol conversion end-to-end / credential lifecycle / large-response round trip) |
+| `tests/integration/proxy-responses-integration.test.js` | openai-responses backend protocol conversion end-to-end integration tests (via the mock upstream: non-streaming/streaming flow / error bodies / output shapes / Chat regressions) |
 | `tests/integration/admin-api-integration.test.js` | Admin API contract tests (route-by-route × auth tier × parameter validation matrix) |
 | `tests/integration/capture-api-integration.test.js` | Capture & archive API contract tests (filtering / paging / path traversal / protocol signal headers) |
 | `tests/integration/peak-api-integration.test.js` | Peak-hour gating & exemption contract tests (three binding layers / exemption / revocation / bindings view) |

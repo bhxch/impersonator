@@ -4,7 +4,7 @@
 
 ![CI](https://github.com/bhxch/impersonator/actions/workflows/ci.yml/badge.svg)
 
-AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic↔OpenAI 协议转换。
+AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic↔OpenAI Chat / Anthropic↔OpenAI Responses 协议转换。
 
 ## 项目特点
 
@@ -12,7 +12,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 
 - 多组预设端点并存，启动具体 agent 前设置不同 env（如 `ANTHROPIC_BASE_URL` 指向不同入口）即可使用不同的预设端点
 - 一台机器上不同会话可同时使用不同映射，互不干扰，无需来回切换配置
-- 模型映射与 Anthropic↔OpenAI 协议转换均在网关侧完成，客户端无感
+- 模型映射与协议转换（Anthropic↔OpenAI Chat / Anthropic↔OpenAI Responses）均在网关侧完成，客户端无感
 - 端点级 `responseModel` 选项可控制响应中的模型名透传上游真实名（默认）还是回写客户端请求名，直连与协议转换均支持
 - 内嵌管理控制台 `/_admin`：脱敏查看后端/端点配置，Playground 预览模型映射解析，可选口令保护；可选 sudo 模式解锁网页端点编辑与定时抓包，另有日志与请求流实时视图，以及落盘抓包结果的归档浏览
 
@@ -30,6 +30,26 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 带 `Content-Encoding`（gzip/deflate/br/zstd，多层按序支持）的 JSON 请求体：需要处理的档按声明链**逆序解码 → 处理 → 按原链压回**（`Content-Encoding` 保留、`Content-Length` 重算）；**内容未改的档原样透传原始压缩字节**（不解压→重压）。头声明与实际不符（谎报）：一层都没解成且原文是合法 JSON → 按明文处理并剥掉 `Content-Encoding`；解过至少一层后失败 → `400`。解压输出上限 100MB（防压缩炸弹，超限 `413`）。
 
 `Accept-Encoding` 原样透传；仅 `responseModel: requested` 改写或协议转换时删除（避免响应需要解压/字节检索）。
+
+## 协议转换
+
+端点为 `anthropic-compat` 时，网关按命中后端（含经模型映射切换到的后端）的 `backend.protocol` 决定转换目标：
+
+- `openai`（默认）：Anthropic Messages ↔ OpenAI Chat Completions，路径 `/messages` → `/chat/completions`
+- `openai-responses`（配置别名 `responses`）：Anthropic Messages ↔ OpenAI Responses，路径 `/messages` → `/responses`，鉴权 `x-api-key` → `Authorization: Bearer`
+- `anthropic`：Anthropic 原生透传，不转换
+
+非流式 JSON、SSE 流与错误体均转回 Anthropic 形态；`count_tokens` 在转换端点本地估算；`responseModel: requested`、模型映射、高峰闸门、抓包与管理面照常工作。转换出站请求会清理 Anthropic 专属及 SDK 特征头（`anthropic-version`、`anthropic-beta`、`x-stainless-*` 等）。Responses 响应侧对第三方网关常见的简化事件流做宽容解析（缺 `response.created`、仅 `output_text.delta`、仅 `output_item.done`/`response.completed` 带完整 output、`[DONE]` 收尾、缺 usage 等均可处理）。
+
+已知损失：
+
+- `stop_sequences` 不生效（Responses 无等价参数）
+- assistant 历史中的 `thinking` / `redacted_thinking` 不转发；响应 thinking 块的 `signature` 为空字符串
+- `cache_control` 语义不映射（不发送 `prompt_cache_key`）
+- Responses `annotations`（`url_citation`）不转 Anthropic citations；`refusal` 转为 text 块，`stop_reason` 可为 `refusal`
+- Anthropic server / built-in tools 跳过（不映射为 Responses 内置工具）；上游 function 工具名被清洗时在响应中还原原名
+- 未知 output item 类型、未知消息块类型忽略不报错
+- 第三方网关若对 `reasoning.summary`、`text.format`、`store` 等标准字段不兼容，属该网关实现差异，网关不做自动降级重试
 
 ## 管理页面
 
@@ -130,7 +150,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 - **落盘**：zstd 压缩滚动写入 `<CAPTURE_DIR>/capture-YYYYMMDD-NNN.zst`（单文件默认 100MB 滚动、跨天亦滚动），`CAPTURE_KEEP_DAYS`（默认 7 天）过期自动清理；`CAPTURE_MAX_BODY` 默认 `-1` 不截断（完整收集各侧报文），显式设正值（`[1024, 104857600]` 字节）则截断单侧报文并标记。落盘文件要在归档浏览页看，且**正在写的那个文件读不出内容**（压缩帧未收尾，详见下方「归档浏览页」一节）
 - **内存上界**：落盘写队列最多暂存 64 条未落盘记录（超限丢新记录并告警一次）。单条记录最多**四侧** body 并存：请求体 / 响应体 / 客户端响应体三侧受 `CAPTURE_MAX_BODY` 约束（默认 `-1` 不截断，完整驻留），而**上游请求体不截断**（存的是协议转换后的完整 body，量级受入站读体的 100MB 上限约束）。默认不截断时没有固定内存上界（随实际流量增长）；**需要上界时显式设 `CAPTURE_MAX_BODY` 为正字节数**：协议转换部署下单条最坏 ≈ 3 × `CAPTURE_MAX_BODY` + 100MB，队列最坏 ≈ 64 × (3 × `CAPTURE_MAX_BODY` + 100MB)（设为 1MB 时约 6.6GB；100MB 时约 25.6GB）——调大前先掂量内存预算。直连部署无客户端侧与上游请求体，仅在显式设 `CAPTURE_MAX_BODY` 为正值时成立，最坏 ≈ 64 × 2 × `CAPTURE_MAX_BODY`
 - **目录**：`CAPTURE_DIR` 建议默认 `/var/tmp/impersonator`；路径尾段恰为 `impersonator` 即视为专属目录直接使用，否则视为共享父目录、自动使用其下 `impersonator/` 子目录；目录不存在时自动创建（权限 0700）
-- **记录内容**：每条记录带 `captureFile`（落盘文件名，归档页按它定位）与三侧 body（请求体 / 上游请求体 / 响应体）。协议转换（Anthropic↔OpenAI）或模型名改写时**额外记录一份客户端实际收到的响应体** `clientResponseBody`，在归档页的记录详情里作为独立 body 段列出，可与上游原始字节上下对照，看出转换改了什么；直连未改写时不重复记录（客户端字节 == 上游字节）。**各侧 body 记录的是按 `Content-Encoding` 解码后的明文**（页面/归档搜索/SSE 组装直接可用）；解码失败降级存原始字节并记 `*DecodeError` 字段；`CAPTURE_MAX_BODY` 截断按解码后字节计，默认 `-1` 不限时（带需解码编码的 body 防压缩炸弹硬上限 100MB）
+- **记录内容**：每条记录带 `captureFile`（落盘文件名，归档页按它定位）与三侧 body（请求体 / 上游请求体 / 响应体）。协议转换（Anthropic↔OpenAI Chat / Responses）或模型名改写时**额外记录一份客户端实际收到的响应体** `clientResponseBody`，在归档页的记录详情里作为独立 body 段列出，可与上游原始字节上下对照，看出转换改了什么；直连未改写时不重复记录（客户端字节 == 上游字节）。**各侧 body 记录的是按 `Content-Encoding` 解码后的明文**（页面/归档搜索/SSE 组装直接可用）；解码失败降级存原始字节并记 `*DecodeError` 字段；`CAPTURE_MAX_BODY` 截断按解码后字节计，默认 `-1` 不限时（带需解码编码的 body 防压缩炸弹硬上限 100MB）
 - ⚠️ **隐私警告**：抓包含完整对话报文与 header（`authorization` / `cookie` 等凭据类值已掩码，报文正文原样落盘），目录权限 700 root 属主——仅 root 可读，排查完及时停止窗口并清理文件
 
 ### 归档浏览页（`/_admin/archive`）
@@ -182,7 +202,8 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 | 路径 | 说明 |
 |---|---|
 | `src/impersonator.js` | 代理主程序（含 `/_admin` 管理路由与抓包接线） |
-| `src/converter.js` | Anthropic↔OpenAI 协议转换模块 |
+| `src/converter.js` | 协议转换公共入口（re-export `src/converters/`，保持原有导出兼容） |
+| `src/converters/` | 协议转换实现（`shared.js` 公共件 / `chat.js` Anthropic↔OpenAI Chat / `responses.js` Anthropic↔OpenAI Responses） |
 | `src/peak.js` | 高峰时段纯函数核心（配置校验/解析 / 时区墙钟 / 窗口数学 / 绑定键与闸门命中） |
 | `src/holidays.js` | 中国法定节假日日历（holiday-cn 多源拉取 / 休息日查表 / pending 与告警状态） |
 | `src/admin.js` | 管理页面纯函数模块（token 脱敏 / JWT 会话 / sudo 会话 / 映射解析） |
@@ -196,7 +217,9 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 | `tools/mock-backend.js` | 可预置响应的 mock 上游服务（测试 / 排障用）；既可当 CLI 起，也可 `createMockServer()` 内联复用 |
 | `deploy/impersonator.service` | systemd 服务单元文件 |
 | `impersonator.env.example` | 配置示例（含注释说明） |
-| `tests/unit/converter.test.js` | 协议转换单元测试 |
+| `tests/unit/converter.test.js` | Anthropic↔OpenAI Chat 协议转换单元测试 |
+| `tests/unit/converter-shared.test.js` | 协议转换共用件单元测试（conversionTarget / 错误归一 / tool 名清洗 / service_tier / SSE 展开） |
+| `tests/unit/converter-responses.test.js` | Anthropic↔OpenAI Responses 协议转换单元测试（请求 / 非流式响应 / 流式 transformer） |
 | `tests/unit/peak.test.js` | 高峰模块单元测试（校验/窗口数学/闸门命中） |
 | `tests/unit/holidays.test.js` | 节假日日历单元测试 |
 | `tests/unit/admin.test.js` | 管理模块单元测试（含 admin.html 静态校验） |
@@ -216,6 +239,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 | `tests/integration/viewer-modules-integration.test.js` | 浏览器共享模块静态路由与 CSP 集成测试（spawn 真实服务） |
 | `tests/integration/proxy-api-integration.test.js` | 代理转发契约面集成测试（走 mock 上游：错误码 / 出站头 / 路径拼装 / 模型识别 / 响应改写） |
 | `tests/integration/proxy-function-integration.test.js` | 代理转发功能测试（走 mock 上游：协议转换端到端 / 凭据生命周期 / 大响应体往返） |
+| `tests/integration/proxy-responses-integration.test.js` | openai-responses 后端协议转换端到端集成测试（走 mock 上游：非流式/流式全链 / 错误体 / 出口形态 / Chat 回归） |
 | `tests/integration/admin-api-integration.test.js` | 管理 API 契约面集成测试（逐路由 × 鉴权分级 × 参数校验矩阵） |
 | `tests/integration/capture-api-integration.test.js` | 抓包与归档 API 契约面集成测试（筛选 / 分页 / 路径穿越 / 协议信号头） |
 | `tests/integration/peak-api-integration.test.js` | 高峰闸门与赦免契约面集成测试（三层绑定 / 赦免 / 撤销 / bindings 呈现） |
