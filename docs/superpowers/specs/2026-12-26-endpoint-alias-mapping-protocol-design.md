@@ -80,7 +80,7 @@
 5. `target_protocol` 归一：`responses` → `openai-responses`（与 backend.protocol 同规则，`config.js:204-215`）；取值白名单 `openai` / `anthropic` / `openai-responses`，非法值配置错误拒载（新字段从严，与坏正则拒载同哲学）；缺省 = 跟随后端。
 6. `conversionTarget(endpoint, backendConfig, mapping = null)` 签名扩展：生效 protocol = `mapping?.target_protocol ?? backendConfig.protocol`；`openai` → `'chat'`、`openai-responses` → `'responses'`、`anthropic` 及其它 → `null`。端点非 anthropic-compat 时照旧直接返回 null（映射覆盖不作用于 passthrough 端点）。`anthropic` 取值效果 = 该映射请求完全走现有"convTarget = null"直传路径（路径不改写、无转换、无鉴权头清理），与现有"anthropic-compat 端点 + anthropic 后端"组合行为一致（含 count_tokens 路径，builder 核对现状并保持）。
 7. 防御式兜底：运行期 `alias_target` 解析失败（理论上不可达，配置期已校验、applyNewConfig 原子替换）→ 500 + 错误日志，不放行。
-8. 管理页交互：端点列表别名行显示"→ 目标 path"徽标与目标下拉（候选 = 全部非别名端点 path），选择后走现有保存链（乐观锁 rev 照旧）；JSON 编辑器内 `alias_target` 字段同样可编辑。映射编辑器加"协议覆盖"下拉（默认 = 跟随后端 / openai / responses / anthropic）。
+8. 管理页交互：端点列表别名行显示"→ 目标 path"徽标与目标下拉（候选 = 全部非别名端点 path），onchange 更新工作副本，保存走现有 PUT 全量提交（乐观锁 rev 照旧）；端点编辑模态（`openEndpointEditor`）增加 `alias_target` 选择（候选 = 全部非别名端点，留空 = 普通端点），供新建/编辑别名。映射编辑器加"协议覆盖"下拉（默认 = 跟随后端 / openai / openai-responses / anthropic）。
 9. Playground：入口可选别名端点；解析结果带 `viaAlias` 与 `resolvedTargetPath`（直连时为 null），前端渲染"经别名 → /target"委托链与按生效 protocol 的转换徽标（映射覆盖生效时标注"映射覆盖"）。
 10. 抓包/日志：请求记录入口（别名）path；抓包元数据增加 `resolvedAliasTarget` 字段（目标端点 path，直连为 null）——一行元数据，排查"这个抓包当时走的哪个后端"价值高、成本极低。
 11. 别名与映射覆盖可叠加：目标端点 anthropic-compat 且其某映射带 `target_protocol`，经别名访问同样生效（委托后行为与直连完全一致）。
