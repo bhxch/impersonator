@@ -133,6 +133,25 @@ describe('buildConfig', () => {
             ['anthropic-compat', 'passthrough', 'passthrough', 'anthropic-compat']);
     });
 
+    it('后端协议别名归一:responses → openai-responses;其余原样', () => {
+        const cfg = config.buildConfig({
+            BACKENDS: JSON.stringify({
+                gw: { target: 'https://gw.example/v1', protocol: 'responses' },
+                oa: { target: 'https://oa.example/v1', protocol: 'openai' },
+                an: { target: 'https://an.example/v1', protocol: 'anthropic' },
+                df: { target: 'https://df.example/v1' },
+                unk: { target: 'https://unk.example/v1', protocol: 'weird' },
+            }),
+            ENDPOINTS: JSON.stringify([{ path: '/gw', default_backend: 'gw', protocol: 'anthropic-compat' }]),
+        });
+        assert.equal(cfg.backends.gw.protocol, 'openai-responses');
+        assert.equal(cfg.backends.oa.protocol, 'openai');
+        assert.equal(cfg.backends.an.protocol, 'anthropic');
+        assert.equal(cfg.backends.df.protocol, 'openai');
+        assert.equal(cfg.backends.unk.protocol, 'weird', '未知协议原样保留');
+        assert.equal(cfg.endpoints[0].default_backend, 'gw');
+    });
+
     it('/_admin 冲突警告包含端点 path', () => {
         const origWarn = console.warn;
         const warns = [];

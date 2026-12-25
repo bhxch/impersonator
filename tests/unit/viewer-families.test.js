@@ -553,6 +553,16 @@ test('上游请求体:后端协议说了算(即使结构看着像别的族)', ()
     assert.strictEqual(detectFamilyForSide(anthropicShaped, { backendProtocol: 'anthropic', side: 'upstreamRequest' }), 'anthropic');
 });
 
+test('上游请求体:openai-responses 后端协议是权威信号;未知协议走结构判据', () => {
+    const ambiguous = '{"model":"m","max_tokens":100,"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}';
+    assert.strictEqual(detectFamilyForSide(ambiguous, { backendProtocol: 'openai-responses', side: 'upstreamRequest' }), 'openai-responses');
+    assert.strictEqual(detectFamilyForSide(ambiguous, { backendProtocol: 'openai', side: 'upstreamRequest' }), 'openai-chat');
+    // 未知协议不作权威信号 → 回退结构判据
+    assert.strictEqual(detectFamilyForSide(ambiguous, { backendProtocol: 'weird', side: 'upstreamRequest' }), null);
+    const responsesShaped = '{"model":"m","input":[{"role":"user","content":"hi"}]}';
+    assert.strictEqual(detectFamilyForSide(responsesShaped, { backendProtocol: 'weird', side: 'upstreamRequest' }), 'openai-responses');
+});
+
 test('响应侧无协议兜底 → 走结构判据', () => {
     const chatRes = '{"object":"chat.completion","choices":[]}';
     assert.strictEqual(detectFamilyForSide(chatRes, { backendProtocol: 'openai', side: 'upstreamResponse' }), 'openai-chat');

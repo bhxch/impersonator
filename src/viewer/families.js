@@ -313,6 +313,7 @@
         if (o.side === 'upstreamRequest') {
             if (o.backendProtocol === 'anthropic') return 'anthropic';
             if (o.backendProtocol === 'openai') return 'openai-chat';
+            if (o.backendProtocol === 'openai-responses') return 'openai-responses';
         }
         return detectFamily(text);
     }

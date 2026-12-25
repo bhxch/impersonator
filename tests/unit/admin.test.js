@@ -192,12 +192,14 @@ describe('resolvePlayground', () => {
     const BACKENDS = {
         'glm-b': { target: 'https://newapi.example.com', protocol: 'openai' },
         'ds-b': { target: 'https://ds.example.com/v1', protocol: 'anthropic' },
+        'resp-b': { target: 'https://gw.example/v1', protocol: 'openai-responses' },
     };
     const ENDPOINTS = [
         { path: '/glm', default_backend: 'glm-b', protocol: 'anthropic-compat',
           mappings: [{ pattern: 'opus|sonnet', target_backend: 'glm-b', target_model: 'glm-5.3-flash', regex: /opus|sonnet/ }] },
         { path: '/ds', default_backend: 'ds-b', protocol: 'anthropic-compat',
           mappings: [{ pattern: 'opus', target_backend: 'ds-b', regex: /opus/ }] }, // 无 target_model
+        { path: '/resp', default_backend: 'resp-b', protocol: 'anthropic-compat', mappings: [] },
     ];
     // 注：真实服务中 m.regex 由主文件预编译；单测直接手工构造。resolvePlayground 不依赖 regex 之外的字段。
 
@@ -212,7 +214,16 @@ describe('resolvePlayground', () => {
         assert.equal(r.targetBackendId, 'glm-b');
         assert.equal(r.finalModel, 'glm-5.3-flash');
         assert.equal(r.protocolConversion, true); // anthropic 入口 + openai 后端
+        assert.equal(r.conversionTarget, 'chat');
         assert.equal(r.backendTarget, 'https://newapi.example.com');
+    });
+
+    it('anthropic 入口 + openai-responses 后端：protocolConversion true 且 conversionTarget=responses', () => {
+        const r = admin.resolvePlayground(BACKENDS, ENDPOINTS, '/resp', 'gpt-5');
+        assert.equal(r.matched, false);
+        assert.equal(r.targetBackendId, 'resp-b');
+        assert.equal(r.protocolConversion, true);
+        assert.equal(r.conversionTarget, 'responses');
     });
 
     it('未命中映射：走 default_backend，模型名原样', () => {
@@ -227,6 +238,7 @@ describe('resolvePlayground', () => {
         assert.equal(r.matched, true);
         assert.equal(r.finalModel, 'claude-opus-4');
         assert.equal(r.protocolConversion, false); // anthropic 入口 + anthropic 后端
+        assert.equal(r.conversionTarget, null);
     });
 
     it('模型名为空时按空处理（与代理行为一致：不命中映射）', () => {
@@ -255,6 +267,7 @@ describe('resolvePlayground', () => {
         assert.equal(r.backendExists, false, 'constructor 不是配置的后端');
         assert.equal(r.backendTarget, null);
         assert.equal(r.protocolConversion, false, '后端不存在时不得误报协议转换');
+        assert.equal(r.conversionTarget, null);
     });
 
     it('peakCtx 判定：blocked 带命中层 label；赦免放行带 exemptUntil；下探 backend 层 label 取后端 id', () => {

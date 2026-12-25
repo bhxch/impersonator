@@ -1378,8 +1378,17 @@ try {
             hide(pgProtoBadge); // 后端不存在时 protocolConversion 恒为 false，"直连透传"徽标不渲染
         } else {
             hide(pgBackendWarn);
-            pgProtoBadge.textContent = r.protocolConversion ? 'Anthropic → OpenAI 协议转换' : '直连透传';
-            pgProtoBadge.className = r.protocolConversion ? 'badge badge-accent' : 'badge';
+            // conversionTarget 由服务端给出（'chat' | 'responses' | null）；旧响应缺该字段时
+            // 按旧语义 protocolConversion=true 即 Chat 转换兜底
+            var convTarget = r.conversionTarget || (r.protocolConversion ? 'chat' : null);
+            if (convTarget === 'responses') {
+                pgProtoBadge.textContent = 'Anthropic → OpenAI Responses 协议转换';
+            } else if (convTarget === 'chat') {
+                pgProtoBadge.textContent = 'Anthropic → OpenAI Chat 协议转换';
+            } else {
+                pgProtoBadge.textContent = '直连透传';
+            }
+            pgProtoBadge.className = convTarget ? 'badge badge-accent' : 'badge';
             show(pgProtoBadge);
         }
 
@@ -1474,7 +1483,7 @@ try {
     // 后端 protocol 决定**上游请求体**形态。二者都来自 /_admin/api/config，
     // 抓包页/归档页/大 body 页都能通过 config 轮询拿到（applyAdminState 统一落库）。
     var cfgEndpointProtocols = {}; // path → protocol（'anthropic-compat' / 'openai' / 'passthrough'）
-    var cfgBackendProtocols = {};  // backendId → protocol（'anthropic' / 'openai'）
+    var cfgBackendProtocols = {};  // backendId → protocol（'anthropic' / 'openai' / 'openai-responses'）
 
     function applyAdminState(data) {
         var a = data.admin || {};
