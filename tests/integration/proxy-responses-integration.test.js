@@ -3,7 +3,8 @@
 //
 // 覆盖:
 //   A(成功链路 + 周边): Anthropic 请求 → 上游 Responses(/v1/responses)→ 客户端 Anthropic 响应;
-//     非流式/流式、responseModel=requested、mapping target_model、mapping 切到 responses 后端、count_tokens。
+//     非流式/流式、responseModel=requested、mapping target_model、mapping 切到 responses 后端、count_tokens、
+//     抓包(protocolConverted/upstreamRequestBody/clientResponseBody/协议信号头)、Playground resolve API。
 //   B(出口形态与错误): 上游 400 JSON、stream=true + 200 错误 JSON、stream=true + 200 非 SSE 成功 JSON、
 //     仅 response.failed 的 Responses SSE;以及 Chat 转换回归(C13 头清理、C1 流式上游 4xx 回 JSON 错误体)。
 //
@@ -14,6 +15,9 @@
 
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const h = require('../helpers/mock-harness');
 const { assembleSse } = require('../../src/viewer/sse-assemble');
 const { estimateInputTokens } = require('../../src/converter');
@@ -39,6 +43,18 @@ async function postJson(url, body, headers = {}) {
     });
     const text = await res.text();
     return { res, text };
+}
+
+// 调管理接口(可选 cookie / JSON body),返回原生 Response
+function adminFetch(baseUrl, pathname, { method = 'GET', body, cookie } = {}) {
+    const headers = {};
+    if (cookie) headers.Cookie = cookie;
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    return fetch(`${baseUrl}${pathname}`, {
+        method,
+        headers,
+        body: body === undefined ? undefined : (typeof body === 'string' ? body : JSON.stringify(body)),
+    });
 }
 
 // SSE 文本 → 事件块列表(供严格断言事件序列/帧数)
@@ -88,9 +104,11 @@ describe('Responses 出口 · 成功链路与周边', () => {
         usage: { inputTokens: 11, outputTokens: 5, cachedTokens: 3 },
     };
 
-    let mock, svc;
+    let mock, svc, adminCookie, sudoCookie, captureTmp;
 
     before(async () => {
+        captureTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'imp-resp-'));
+        const captureDir = path.join(captureTmp, 'impersonator');
         mock = await h.startMockUpstream([
             { method: 'POST', path: '/v1/responses', status: 200, body: RESPONSE_JSON },
             { method: 'POST', path: '/stream/v1/responses', status: 200, sse: SSE_SPEC },
@@ -118,13 +136,22 @@ describe('Responses 出口 · 成功链路与周边', () => {
                     mappings: [{ pattern: '^claude-sw$', target_backend: 'gw', target_model: 'mapped-sw' }],
                 },
             ],
-            env: { ADMIN_PASSWORD: PASSWORD, SUDO_PASSWORD: SUDO_PASS },
+            env: {
+                ADMIN_PASSWORD: PASSWORD,
+                SUDO_PASSWORD: SUDO_PASS,
+                CAPTURE_DIR: captureDir,
+                ENV_FILE: '',
+                ENDPOINTS_FILE: '',
+            },
         });
+        adminCookie = await h.login(svc.baseUrl, PASSWORD);
+        sudoCookie = await h.sudo(svc.baseUrl, SUDO_PASS);
     });
 
     after(async () => {
         if (svc) await svc.stop();
         if (mock) await mock.close();
+        if (captureTmp) fs.rmSync(captureTmp, { recursive: true, force: true });
     });
 
     it('非流式全链:Anthropic 请求 → 上游 /v1/responses(Responses 形态)→ 客户端 Anthropic message', async () => {
@@ -331,6 +358,96 @@ describe('Responses 出口 · 成功链路与周边', () => {
         assert.match(res.headers.get('content-type') || '', /^application\/json/);
         assert.deepEqual(JSON.parse(text), { input_tokens: estimateInputTokens(body) });
         assert.equal(mock.requests().length, before, 'count_tokens 不应转发上游');
+    });
+
+    it('Playground API:openai-responses 端点返回 protocolConversion=true 且 conversionTarget=responses', async () => {
+        const res = await adminFetch(svc.baseUrl, '/_admin/api/resolve', {
+            method: 'POST',
+            cookie: adminCookie,
+            body: { endpointPath: '/resp', model: 'claude-x' },
+        });
+        assert.equal(res.status, 200);
+        const body = await res.json();
+        assert.equal(body.endpoint.path, '/resp');
+        assert.equal(body.targetBackendId, 'gw');
+        assert.equal(body.protocolConversion, true, 'openai-responses 后端应标 protocolConversion=true');
+        assert.equal(body.conversionTarget, 'responses', 'conversionTarget 应为 responses');
+    });
+
+    it('抓包：Responses 转换记录 protocolConverted/upstreamRequestBody/clientResponseBody 与协议信号头', async () => {
+        const both = `${adminCookie}; ${sudoCookie}`;
+        // 先轮询一次 stream 打开内存缓冲惰性窗口,抓包记录才会进入内存列表/详情
+        const warm = await adminFetch(svc.baseUrl, '/_admin/api/capture/stream?since=0', { cookie: adminCookie });
+        assert.equal(warm.status, 200);
+        await warm.text();
+
+        const open = await adminFetch(svc.baseUrl, '/_admin/api/capture', {
+            method: 'POST', cookie: both, body: { durationMin: 5 },
+        });
+        assert.equal(open.status, 200, '开启抓包窗口应 200');
+        const openBody = await open.json();
+        assert.equal(openBody.ok, true);
+
+        let id = null;
+        try {
+            const { res, text } = await postJson(`${svc.baseUrl}/resp/v1/messages`, {
+                model: 'claude-capture',
+                max_tokens: 32,
+                messages: [{ role: 'user', content: 'capture me' }],
+            });
+            assert.equal(res.status, 200);
+            assert.equal(JSON.parse(text).type, 'message');
+
+            await h.waitFor(async () => {
+                const stRes = await adminFetch(svc.baseUrl, '/_admin/api/capture/stream?since=0', { cookie: adminCookie });
+                assert.equal(stRes.status, 200);
+                const st = await stRes.json();
+                const entry = st.entries.find(e => e.path === '/resp/v1/messages' && e.protocolConverted === true);
+                if (!entry) throw new Error('Responses 转换抓包记录尚未进入内存列表');
+                id = entry.id;
+            }, 10000, 'Responses 转换抓包记录入内存');
+        } finally {
+            const stop = await adminFetch(svc.baseUrl, '/_admin/api/capture', {
+                method: 'POST', cookie: both, body: { enabled: false },
+            });
+            assert.equal(stop.status, 200, '停止抓包窗口应 200');
+        }
+
+        assert.ok(Number.isInteger(id), '应拿到抓包记录 id');
+        const detailRes = await adminFetch(svc.baseUrl, `/_admin/api/capture/detail?id=${id}`, { cookie: both });
+        assert.equal(detailRes.status, 200);
+        const rec = await detailRes.json();
+        assert.equal(rec.protocolConverted, true, 'protocolConverted 应为 true');
+        assert.equal(rec.path, '/resp/v1/messages');
+
+        const upstreamBody = JSON.parse(rec.upstreamRequestBody);
+        assert.equal(upstreamBody.model, 'claude-capture');
+        assert.deepEqual(upstreamBody.input, [{ role: 'user', content: 'capture me' }],
+            'upstreamRequestBody 应为转换后的 Responses 请求体');
+        assert.equal(upstreamBody.max_output_tokens, 32);
+        assert.equal(upstreamBody.store, false);
+        assert.equal('messages' in upstreamBody, false, '上游请求体不应仍是 Anthropic messages 形态');
+
+        const clientBody = JSON.parse(rec.clientResponseBody);
+        assert.equal(clientBody.type, 'message');
+        assert.equal(clientBody.role, 'assistant');
+        assert.deepEqual(clientBody.content, [
+            { type: 'thinking', thinking: '先想想', signature: '' },
+            { type: 'text', text: '你好' },
+            { type: 'tool_use', id: 'call_1', name: 'get_weather', input: { city: '北京' } },
+        ], 'clientResponseBody 应为下发客户端的 Anthropic message');
+
+        // 大 body 旁路响应头：权威后端协议信号透传 openai-responses
+        const upRes = await adminFetch(svc.baseUrl, `/_admin/api/capture/body?id=${id}&side=upstreamRequest`, { cookie: both });
+        assert.equal(upRes.status, 200);
+        assert.equal(upRes.headers.get('x-capture-backend-protocol'), 'openai-responses');
+        assert.equal(upRes.headers.get('x-capture-endpoint-protocol'), 'anthropic-compat');
+        assert.deepEqual(JSON.parse(await upRes.text()), upstreamBody);
+
+        const clientRes = await adminFetch(svc.baseUrl, `/_admin/api/capture/body?id=${id}&side=clientResponse`, { cookie: both });
+        assert.equal(clientRes.status, 200);
+        assert.equal(clientRes.headers.get('x-capture-backend-protocol'), 'openai-responses');
+        assert.deepEqual(JSON.parse(await clientRes.text()), clientBody);
     });
 });
 
