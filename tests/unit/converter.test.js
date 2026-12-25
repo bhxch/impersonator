@@ -458,7 +458,8 @@ describe('convertOpenaiToAnthropicResponse', () => {
             { finish_reason: 'stop', expected: 'end_turn' },
             { finish_reason: 'length', expected: 'max_tokens' },
             { finish_reason: 'tool_calls', expected: 'tool_use' },
-            { finish_reason: 'content_filter', expected: 'end_turn' }
+            { finish_reason: 'function_call', expected: 'tool_use' },
+            { finish_reason: 'content_filter', expected: 'refusal' }
         ];
         for (const { finish_reason, expected } of cases) {
             const res = convertOpenaiToAnthropicResponse({
@@ -1775,5 +1776,127 @@ describe('Chat 请求侧补全', () => {
         );
         const flex = convertAnthropicToOpenaiRequest({ ...base, service_tier: 'flex' });
         assert.ok(!('service_tier' in flex));
+    });
+});
+
+describe('Chat 非流式响应补全', () => {
+    const { convertOpenaiToAnthropicResponse } = converter;
+
+    it('choices 为空数组时不抛错，返回空 text 块、end_turn 与全 0 usage', () => {
+        const result = convertOpenaiToAnthropicResponse({
+            id: 'chatcmpl-empty',
+            model: 'gpt-4',
+            choices: [],
+            usage: {},
+        });
+        assert.deepEqual(result.content, [{ type: 'text', text: '' }]);
+        assert.equal(result.stop_reason, 'end_turn');
+        assert.deepEqual(result.usage, {
+            input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            output_tokens: 0,
+        });
+    });
+
+    it('content 为数组 part 时拼接各 part 的 text', () => {
+        const result = convertOpenaiToAnthropicResponse({
+            id: 'chatcmpl-parts',
+            model: 'gpt-4',
+            choices: [{
+                message: {
+                    role: 'assistant',
+                    content: [{ type: 'text', text: 'a' }, { type: 'text', text: 'b' }],
+                },
+                finish_reason: 'stop',
+            }],
+            usage: {},
+        });
+        assert.deepEqual(result.content, [{ type: 'text', text: 'ab' }]);
+    });
+
+    it('message.reasoning 作为 thinking 别名且 signature 为空串，reasoning_content 优先', () => {
+        const alias = convertOpenaiToAnthropicResponse({
+            id: 'chatcmpl-reasoning',
+            model: 'gpt-4',
+            choices: [{
+                message: { role: 'assistant', reasoning: 'R', content: 'ans' },
+                finish_reason: 'stop',
+            }],
+            usage: {},
+        });
+        assert.deepEqual(alias.content[0], { type: 'thinking', thinking: 'R', signature: '' });
+
+        const preferred = convertOpenaiToAnthropicResponse({
+            id: 'chatcmpl-reasoning-content',
+            model: 'gpt-4',
+            choices: [{
+                message: {
+                    role: 'assistant',
+                    reasoning_content: 'C',
+                    reasoning: 'R',
+                    content: 'ans',
+                },
+                finish_reason: 'stop',
+            }],
+            usage: {},
+        });
+        assert.equal(preferred.content.filter(b => b.type === 'thinking').length, 1);
+        assert.deepEqual(preferred.content[0], { type: 'thinking', thinking: 'C', signature: '' });
+    });
+
+    it('finish_reason: stop 但产出过 tool_use 时 stop_reason 为 tool_use', () => {
+        const toolCall = {
+            id: 'call_1',
+            type: 'function',
+            function: { name: 'f', arguments: '{}' },
+        };
+        for (const finish_reason of ['stop', undefined]) {
+            const result = convertOpenaiToAnthropicResponse({
+                id: 'chatcmpl-stop-tool',
+                model: 'gpt-4',
+                choices: [{
+                    message: { role: 'assistant', tool_calls: [toolCall] },
+                    finish_reason,
+                }],
+                usage: {},
+            });
+            assert.equal(result.stop_reason, 'tool_use', `finish_reason=${finish_reason}`);
+        }
+    });
+
+    it('tool_call 缺 id 生成 toolu_ 前缀；参数非 JSON 补 {}；toolNameMap 还原工具名', () => {
+        const ctx = { toolNameMap: new Map([['get_weather_abc', 'get weather!']]) };
+        const result = convertOpenaiToAnthropicResponse({
+            id: 'chatcmpl-tool-fallback',
+            model: 'gpt-4',
+            choices: [{
+                message: {
+                    role: 'assistant',
+                    tool_calls: [{
+                        type: 'function',
+                        function: { name: 'get_weather_abc', arguments: 'not json' },
+                    }],
+                },
+                finish_reason: 'tool_calls',
+            }],
+            usage: {},
+        }, undefined, ctx);
+        assert.equal(result.content.length, 1);
+        assert.equal(result.content[0].type, 'tool_use');
+        assert.match(result.content[0].id, /^toolu_/);
+        assert.equal(result.content[0].name, 'get weather!');
+        assert.deepEqual(result.content[0].input, {});
+    });
+
+    it('空响应（无 content 无 tool_calls）补空 text 块', () => {
+        const result = convertOpenaiToAnthropicResponse({
+            id: 'chatcmpl-blank',
+            model: 'gpt-4',
+            choices: [{ message: { role: 'assistant' }, finish_reason: 'stop' }],
+            usage: {},
+        });
+        assert.deepEqual(result.content, [{ type: 'text', text: '' }]);
+        assert.equal(result.stop_reason, 'end_turn');
     });
 });

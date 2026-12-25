@@ -8,7 +8,10 @@ const {
     buildAnthropicUsage,
     convertOpenaiErrorToAnthropic,
     sanitizeToolName,
-    mapServiceTier
+    mapServiceTier,
+    newToolUseId,
+    parseArguments,
+    restoreToolName
 } = require('./shared');
 
 /**
@@ -277,6 +280,17 @@ const FINISH_REASON_MAP = {
 };
 
 /**
+ * 统一判定 Chat finish_reason → Anthropic stop_reason（流式/非流式共用）。
+ * 上游 finish_reason 为 stop/缺失/其它但已经产出 tool_use 时，stop_reason 仍应为 tool_use。
+ */
+function mapChatFinishReason(finishReason, hasToolUse) {
+    if (finishReason === 'length') return 'max_tokens';
+    if (finishReason === 'content_filter') return 'refusal';
+    if (finishReason === 'tool_calls' || finishReason === 'function_call') return 'tool_use';
+    return hasToolUse ? 'tool_use' : 'end_turn';
+}
+
+/**
  * Rough estimate of input token count for an Anthropic request body.
  * Only a placeholder for message_start.usage.input_tokens in streaming — the
  * accurate value arrives later via stream_options.include_usage and is patched
@@ -292,24 +306,41 @@ function estimateInputTokens(anthropicBody) {
  * Convert an OpenAI non-streaming response to Anthropic format.
  * `model` 可选：覆盖响应中的模型名（endpoint.responseModel=requested 时传客户端请求名），
  * 缺省透传 openaiRes.model。
+ * `ctx` 可选：携带请求侧记录的工具名映射（ctx.toolNameMap），用于还原清洗后的工具原名。
  */
-function convertOpenaiToAnthropicResponse(openaiRes, model) {
-    const choice = openaiRes.choices[0];
-    const message = choice.message;
+function convertOpenaiToAnthropicResponse(openaiRes, model, ctx) {
+    const choice = openaiRes?.choices?.[0] || {};
+    const message = choice.message || {};
     const content = [];
+    let hasToolUse = false;
 
-    if (message.reasoning_content) {
-        content.push({ type: 'thinking', thinking: message.reasoning_content });
+    const reasoning = message.reasoning_content ?? message.reasoning;
+    if (typeof reasoning === 'string' && reasoning) {
+        // Anthropic thinking 块必须带 signature；上游 Chat 无签名，补空串
+        content.push({ type: 'thinking', thinking: reasoning, signature: '' });
     }
-    if (message.content) {
-        content.push({ type: 'text', text: message.content });
+    let text = message.content;
+    if (Array.isArray(text)) {
+        // 部分厂商把 content 返回为 content-part 数组，只拼接各 part 的 text
+        text = text.map(part => (typeof part?.text === 'string' ? part.text : '')).join('');
     }
-    if (message.tool_calls) {
+    if (text) {
+        content.push({ type: 'text', text });
+    }
+    if (Array.isArray(message.tool_calls)) {
         for (const tc of message.tool_calls) {
-            let input;
-            try { input = JSON.parse(tc.function.arguments); } catch { input = {}; }
-            content.push({ type: 'tool_use', id: tc.id, name: tc.function.name, input });
+            content.push({
+                type: 'tool_use',
+                id: tc.id || newToolUseId(),
+                name: restoreToolName(tc.function?.name || '', ctx),
+                input: parseArguments(tc.function?.arguments)
+            });
+            hasToolUse = true;
         }
+    }
+    // Anthropic content 不可为空：无正文无工具时补空 text 块
+    if (content.length === 0) {
+        content.push({ type: 'text', text: '' });
     }
 
     return {
@@ -317,10 +348,10 @@ function convertOpenaiToAnthropicResponse(openaiRes, model) {
         type: 'message',
         role: 'assistant',
         content,
-        model: model || openaiRes.model,
-        stop_reason: FINISH_REASON_MAP[choice.finish_reason] || 'end_turn',
+        model: model || openaiRes?.model,
+        stop_reason: mapChatFinishReason(choice.finish_reason, hasToolUse),
         stop_sequence: null,
-        usage: buildAnthropicUsage(openaiRes.usage)
+        usage: buildAnthropicUsage(openaiRes?.usage)
     };
 }
 
