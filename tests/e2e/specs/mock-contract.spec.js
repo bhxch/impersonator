@@ -158,7 +158,7 @@ test('协议转换部署:客户端 Anthropic 形态 ↔ 上游 OpenAI 形态(路
     await page.locator('#pg-model').fill('claude-anthropic-case');
     await page.locator('#pg-resolve').click();
     // UI 预告这一部署会做协议转换(徽标可见)
-    await expect(page.locator('#pg-proto-badge')).toHaveText('Anthropic → OpenAI 协议转换');
+    await expect(page.locator('#pg-proto-badge')).toHaveText('Anthropic → OpenAI Chat 协议转换');
     const finalModel = (await page.locator('#pg-final-model').textContent()).trim();
 
     // 客户端发 Anthropic 形态
@@ -172,21 +172,24 @@ test('协议转换部署:客户端 Anthropic 形态 ↔ 上游 OpenAI 形态(路
         },
     });
     expect(res.status()).toBe(200);
-    // 上游收到的是 OpenAI 形态(echo 回显上游所见的请求体)
-    const echo = await res.json();
-    const upstreamBody = JSON.parse(echo.body);
+    // 上游实收从 mock /__requests 核对:转换端点会把 echo 响应也转成 Anthropic message,
+    // 客户端侧拿不到原始 echo 对象
+    // 路径改写:Anthropic 的 /messages → OpenAI 的 /chat/completions
+    const hit = await lastUpstream('/mock/anthropic/chat/completions');
+    expect(hit, '上游须收到改写后的 OpenAI 路径').toBeTruthy();
+    // 上游收到的是 OpenAI 形态
+    const upstreamBody = JSON.parse(hit.body);
     expect(upstreamBody.messages[0], 'Anthropic 的 system 须折进 OpenAI messages').toEqual({ role: 'system', content: 'sys-prompt' });
     expect(upstreamBody.messages[1]).toEqual({ role: 'user', content: 'hi' });
     expect(upstreamBody.max_tokens).toBe(64);
     expect(upstreamBody.system, '转换后不得残留 Anthropic 的 system 顶层字段').toBeUndefined();
     expect(upstreamBody.model, '转换后的模型名仍取映射结果').toBe(finalModel);
     // 凭据归一:x-api-key → Authorization: Bearer
-    expect(echo.authorization).toBe('Bearer contract-anthropic-key');
-    expect(echo.xApiKey, '转换后 x-api-key 不得再出现在上游请求里').toBeNull();
-    // 路径改写:Anthropic 的 /messages → OpenAI 的 /chat/completions
-    const hit = await lastUpstream('/mock/anthropic/chat/completions');
-    expect(hit, '上游须收到改写后的 OpenAI 路径').toBeTruthy();
-    expect(JSON.parse(hit.body).messages[0]).toEqual({ role: 'system', content: 'sys-prompt' });
+    const keys = rawKeys(hit);
+    const authKey = keys.find(k => k.toLowerCase() === 'authorization');
+    expect(authKey, '上游须收到 authorization 头').toBeTruthy();
+    expect(rawValue(hit, authKey)).toBe('Bearer contract-anthropic-key');
+    expect(keys.some(k => k.toLowerCase() === 'x-api-key'), '转换后 x-api-key 不得再出现在上游请求里').toBe(false);
 });
 
 // ④ 上游 500 原样透传:状态码与错误体都不被代理改写
@@ -328,8 +331,9 @@ test('配置面 ≡ 数据面:配置里的端点路径代理侧都受理', async
     for (const p of paths) {
         const res = await api.get(`${PROXY}${p}/__contract-probe`);
         expect(res.status(), `端点 ${p} 须被代理受理(不得 404/502)`).toBe(200);
-        const echo = await res.json();
-        expect(echo.echo, `端点 ${p} 的请求须真的抵达上游`).toBe(true);
-        expect(echo.path).toBe(`${p}/__contract-probe`);
+        // 用 mock /__requests 核对抵达上游(转换端点会改写 echo 响应,不能靠客户端回显)
+        const hit = await lastUpstream(`${p}/__contract-probe`);
+        expect(hit, `端点 ${p} 的请求须真的抵达上游`).toBeTruthy();
+        expect(hit.method).toBe('GET');
     }
 });

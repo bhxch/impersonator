@@ -35,10 +35,10 @@ For JSON request bodies with `Content-Encoding` (gzip/deflate/br/zstd, multiple 
 When an endpoint uses `anthropic-compat`, the gateway picks the conversion target from the matched backend's `backend.protocol` (including a backend selected through model mapping):
 
 - `openai` (default): Anthropic Messages ↔ OpenAI Chat Completions; path `/messages` → `/chat/completions`
-- `openai-responses` (config alias `responses`): Anthropic Messages ↔ OpenAI Responses; path `/messages` → `/responses`; auth `x-api-key` → `Authorization: Bearer`
+- `openai-responses` (config alias `responses`): Anthropic Messages ↔ OpenAI Responses; path `/messages` → `/responses`
 - `anthropic`: native Anthropic passthrough, no conversion
 
-Non-streaming JSON, SSE streams and error bodies are all converted back to Anthropic form; `count_tokens` is estimated locally on conversion endpoints; `responseModel: requested`, model mapping, peak gating, capture and the admin surfaces keep working as usual. Converted outbound requests have Anthropic-specific and SDK headers stripped (`anthropic-version`, `anthropic-beta`, `x-stainless-*`, etc.). On the Responses response side, parsing is tolerant of simplified event streams common to third-party gateways (missing `response.created`, only `output_text.delta`, only `output_item.done`/`response.completed` carrying the full output, `[DONE]` termination, missing usage, etc.).
+Non-streaming JSON, SSE streams and error bodies are all converted back to Anthropic form; `count_tokens` is estimated locally on conversion endpoints; `responseModel: requested`, model mapping, peak gating, capture and the admin surfaces keep working as usual. For both conversion targets, outbound requests rewrite `x-api-key` to `Authorization: Bearer` (when `Authorization` is already present it is kept and `x-api-key` is removed) and strip Anthropic-specific and SDK headers (`anthropic-version`, `anthropic-beta`, `x-stainless-*`, etc.). On the Responses response side, parsing is tolerant of simplified event streams common to third-party gateways (missing `response.created`, only `output_text.delta`, only `output_item.done`/`response.completed` carrying the full output, `[DONE]` termination, missing usage, etc.).
 
 Known losses:
 
@@ -198,7 +198,7 @@ Note: with `User=` set in the unit, the service user needs read access to **ever
 | `src/capture-archive.js` | Capture archive reading module (file enumeration / async chunked scanning into an index / record retrieval / body search) |
 | `src/viewer/` | Pure-logic modules shared by browser and node (incremental JSON scanner / SSE assembler / family parsers); **must be deployed alongside `src/`** — the admin page loads them via `/_admin/viewer/<name>.js` |
 | `public/admin.html` | Admin console page (config inspection / endpoint editing / logs / request stream / archive browser / large-body page; runtime-required, deployed to `public/` alongside `src/`) |
-| `tools/mock-backend.js` | Mock upstream server with programmable responses (for tests / troubleshooting); runnable as a CLI or reused in-process via `createMockServer()` |
+| `tools/mock-backend.js` | Mock upstream server with programmable responses (for tests / troubleshooting); runnable as a CLI or reused in-process via `createMockServer()`; SSE supports the `sse.family: 'openai-responses'` event stream (Responses family in addition to Chat) |
 | `deploy/impersonator.service` | systemd service unit file |
 | `impersonator.env.example` | Configuration example (annotated) |
 | `tests/unit/converter.test.js` | Anthropic↔OpenAI Chat protocol conversion unit tests |

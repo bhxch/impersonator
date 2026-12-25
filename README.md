@@ -36,10 +36,10 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 端点为 `anthropic-compat` 时，网关按命中后端（含经模型映射切换到的后端）的 `backend.protocol` 决定转换目标：
 
 - `openai`（默认）：Anthropic Messages ↔ OpenAI Chat Completions，路径 `/messages` → `/chat/completions`
-- `openai-responses`（配置别名 `responses`）：Anthropic Messages ↔ OpenAI Responses，路径 `/messages` → `/responses`，鉴权 `x-api-key` → `Authorization: Bearer`
+- `openai-responses`（配置别名 `responses`）：Anthropic Messages ↔ OpenAI Responses，路径 `/messages` → `/responses`
 - `anthropic`：Anthropic 原生透传，不转换
 
-非流式 JSON、SSE 流与错误体均转回 Anthropic 形态；`count_tokens` 在转换端点本地估算；`responseModel: requested`、模型映射、高峰闸门、抓包与管理面照常工作。转换出站请求会清理 Anthropic 专属及 SDK 特征头（`anthropic-version`、`anthropic-beta`、`x-stainless-*` 等）。Responses 响应侧对第三方网关常见的简化事件流做宽容解析（缺 `response.created`、仅 `output_text.delta`、仅 `output_item.done`/`response.completed` 带完整 output、`[DONE]` 收尾、缺 usage 等均可处理）。
+非流式 JSON、SSE 流与错误体均转回 Anthropic 形态；`count_tokens` 在转换端点本地估算；`responseModel: requested`、模型映射、高峰闸门、抓包与管理面照常工作。两种转换的出站请求均将 `x-api-key` 改写为 `Authorization: Bearer`（已有 `Authorization` 时保留之并删除 `x-api-key`），并清理 Anthropic 专属及 SDK 特征头（`anthropic-version`、`anthropic-beta`、`x-stainless-*` 等）。Responses 响应侧对第三方网关常见的简化事件流做宽容解析（缺 `response.created`、仅 `output_text.delta`、仅 `output_item.done`/`response.completed` 带完整 output、`[DONE]` 收尾、缺 usage 等均可处理）。
 
 已知损失：
 
@@ -214,7 +214,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 | `src/capture-archive.js` | 抓包归档读取模块（文件枚举 / 异步分片扫描建索引 / 记录取数 / 正文搜索） |
 | `src/viewer/` | 浏览器与 node 共用的纯逻辑模块（JSON 增量扫描器 / SSE 组装器 / 族解析器）；**须随 `src/` 一并部署**，管理台经 `/_admin/viewer/<name>.js` 加载 |
 | `public/admin.html` | 管理控制台页面（配置查看 / 端点编辑 / 日志 / 请求流 / 归档浏览 / 大 body 独立页；运行期必须，随 `src/` 部署于 `public/`） |
-| `tools/mock-backend.js` | 可预置响应的 mock 上游服务（测试 / 排障用）；既可当 CLI 起，也可 `createMockServer()` 内联复用 |
+| `tools/mock-backend.js` | 可预置响应的 mock 上游服务（测试 / 排障用）；既可当 CLI 起，也可 `createMockServer()` 内联复用；SSE 支持 `sse.family: 'openai-responses'` 事件流（在 Chat 之外新增 Responses 族） |
 | `deploy/impersonator.service` | systemd 服务单元文件 |
 | `impersonator.env.example` | 配置示例（含注释说明） |
 | `tests/unit/converter.test.js` | Anthropic↔OpenAI Chat 协议转换单元测试 |
