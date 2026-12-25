@@ -205,9 +205,13 @@ function buildConfig(env) {
         backends[id].protocol = backends[id].protocol || 'openai';
     });
     // 后端协议别名归一：responses 是 openai-responses 的简写；未知值原样保留
+    // （按自有键查表，避免 constructor/toString 等原型键命中函数）
     const BACKEND_PROTOCOL_ALIASES = { responses: 'openai-responses' };
     Object.keys(backends).forEach(id => {
-        backends[id].protocol = BACKEND_PROTOCOL_ALIASES[backends[id].protocol] || backends[id].protocol;
+        const protocol = backends[id].protocol;
+        backends[id].protocol = Object.hasOwn(BACKEND_PROTOCOL_ALIASES, protocol)
+            ? BACKEND_PROTOCOL_ALIASES[protocol]
+            : protocol;
     });
     // 端点协议值归一：所有历史拼写（openai/anthropic/anthropic2openai）→ 现行值（读取兼容，
     // 网页保存落盘即现行值）；未知值按 passthrough 处理（与旧「非 anthropic 即透传」行为一致）。
@@ -221,7 +225,9 @@ function buildConfig(env) {
         'anthropic-compat': 'anthropic-compat',
     };
     endpoints.forEach(ep => {
-        ep.protocol = PROTOCOL_ALIASES[ep.protocol] || 'passthrough';
+        ep.protocol = Object.hasOwn(PROTOCOL_ALIASES, ep.protocol)
+            ? PROTOCOL_ALIASES[ep.protocol]
+            : 'passthrough';
         ep._peak = parsePeakConfig(ep.peak, `端点 [${ep.path}]`);
         if (ep.path === '/_admin' || ep.path.startsWith('/_admin/')) {
             console.warn(`[${new Date().toISOString()}] 端点 [${ep.path}] 与管理页面路径冲突,该端点将被管理分支遮蔽`);

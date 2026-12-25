@@ -152,6 +152,23 @@ describe('buildConfig', () => {
         assert.equal(cfg.endpoints[0].default_backend, 'gw');
     });
 
+    it('协议别名查表不受原型键影响：constructor/toString 不命中', () => {
+        const cfg = config.buildConfig({
+            BACKENDS: JSON.stringify({
+                c: { target: 'https://c.example/v1', protocol: 'constructor' },
+                s: { target: 'https://s.example/v1', protocol: 'toString' },
+            }),
+            ENDPOINTS: JSON.stringify([
+                { path: '/c', default_backend: 'c', protocol: 'constructor' },
+                { path: '/s', default_backend: 'c', protocol: 'toString' },
+            ]),
+        });
+        assert.equal(cfg.backends.c.protocol, 'constructor');
+        assert.equal(cfg.backends.s.protocol, 'toString');
+        assert.equal(cfg.endpoints[0].protocol, 'passthrough');
+        assert.equal(cfg.endpoints[1].protocol, 'passthrough');
+    });
+
     it('/_admin 冲突警告包含端点 path', () => {
         const origWarn = console.warn;
         const warns = [];
