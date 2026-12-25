@@ -1319,6 +1319,7 @@ function attachTee(src, maxBody) {
 
 const server = http.createServer(async (req, res) => {
     const cfg = config; // 请求级配置快照:整条请求链路只用 cfg.*,跨 await 不受重载影响
+    let convTarget = null; // null | 'chat' | 'responses'（响应回调闭包要用）
     let needsConversion = false;
     let anthropicInputTokens = 0;
     let bodyJson = null; // 仅档3b/档3 组合（转换路径）持有解析对象；档1/2/3a 恒 null
@@ -1411,7 +1412,7 @@ const server = http.createServer(async (req, res) => {
     const isJsonPost = req.method === 'POST' && (req.headers['content-type'] || '').includes('application/json');
     const hasMappings = Array.isArray(endpoint.mappings) && endpoint.mappings.length > 0;
     const defaultBackendCfg = Object.hasOwn(cfg.backends, endpoint.default_backend) ? cfg.backends[endpoint.default_backend] : undefined;
-    const defaultConverts = endpoint.protocol === 'anthropic-compat' && defaultBackendCfg?.protocol === 'openai';
+    const defaultConverts = converter.conversionTarget(endpoint, defaultBackendCfg) !== null;
     const wantsModelFromBody = endpoint.responseModel === 'requested' && !requestedModel;
     const needsBody = isJsonPost && (hasMappings || wantsModelFromBody || defaultConverts);
     // mapping 作用域提升：仅 needsBody 解析成功时赋值，其余路径恒 null，
@@ -1566,7 +1567,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     // [C-2] 协议转换
-    needsConversion = endpoint.protocol === 'anthropic-compat' && backendConfig.protocol === 'openai';
+    convTarget = converter.conversionTarget(endpoint, backendConfig);
+    needsConversion = convTarget !== null;
+    const convCtx = needsConversion ? {} : null;
 
     // [C-3] 响应模型名改写开关：responseModel=requested 且请求带模型名时，
     // 将响应中的模型名改写回客户端请求名（直连与协议转换均生效）
@@ -1597,10 +1600,12 @@ const server = http.createServer(async (req, res) => {
         // 估算 input tokens（纳入 system/messages/tools），仅作 message_start 占位，
         // 真实值随后由 stream_options.include_usage 在 message_delta 回补
         anthropicInputTokens = converter.estimateInputTokens(bodyJson);
-        bodyJson = converter.convertAnthropicToOpenaiRequest(bodyJson);
+        bodyJson = convTarget === 'chat'
+            ? converter.convertAnthropicToOpenaiRequest(bodyJson, convCtx)
+            : converter.convertAnthropicToResponsesRequest(bodyJson, convCtx);
         upstreamPlain = JSON.stringify(bodyJson);
         outboundBody = encodeOutbound(upstreamPlain, clientEncodings, encodingLied);
-        if (cfg.log.protocolConvert) console.log(`${logPrefix} 协议转换: Anthropic→OpenAI, 入口: ${endpoint.path}, 后端: ${targetBackendId}${!(endpoint.inboundBearer || endpoint.inboundApiKey) ? `, Token: ${maskToken(authHeader || apiKeyHeader)}` : ''}`);
+        if (cfg.log.protocolConvert) console.log(`${logPrefix} 协议转换: ${convTarget === 'chat' ? 'Anthropic→OpenAI Chat' : 'Anthropic→OpenAI Responses'}, 入口: ${endpoint.path}, 后端: ${targetBackendId}${!(endpoint.inboundBearer || endpoint.inboundApiKey) ? `, Token: ${maskToken(authHeader || apiKeyHeader)}` : ''}`);
     } else if (mapping && mapping.target_model && strict && strict.valid) {
         const spliceable = strict.modelCount === 1 && strict.model && strict.model.value !== '';
         if (spliceable) {
@@ -1635,7 +1640,7 @@ const server = http.createServer(async (req, res) => {
     targetPath = backendConfig._basePath + targetPath;
     // [D-1] Anthropic 路径映射
     if (needsConversion) {
-        targetPath = targetPath.replace(/\/messages$/, '/chat/completions');
+        targetPath = targetPath.replace(/\/messages$/, convTarget === 'chat' ? '/chat/completions' : '/responses');
     }
     // 保留query string
     if (url.search) {
@@ -1669,6 +1674,19 @@ const server = http.createServer(async (req, res) => {
                 outboundHeaders['Authorization'] = `${clientAuthPrefix} ${apiKeyHeader}`;
                 const xApiKey = Object.keys(outboundHeaders).find(k => k.toLowerCase() === 'x-api-key');
                 if (xApiKey) delete outboundHeaders[xApiKey];
+            }
+        }
+        // C13：清理 Anthropic 特征请求头（两个转换目标共用）
+        for (const k of Object.keys(outboundHeaders)) {
+            const lk = k.toLowerCase();
+            if (lk === 'anthropic-version' || lk === 'anthropic-beta' || lk.startsWith('x-stainless-')) {
+                delete outboundHeaders[k];
+            }
+        }
+        // 只要出站已有 Authorization（任意大小写）就删除 x-api-key（任意大小写）
+        if (Object.keys(outboundHeaders).some(k => k.toLowerCase() === 'authorization')) {
+            for (const k of Object.keys(outboundHeaders)) {
+                if (k.toLowerCase() === 'x-api-key') delete outboundHeaders[k];
             }
         }
     }
@@ -1938,17 +1956,25 @@ const server = http.createServer(async (req, res) => {
         delete responseHeaders['transfer-encoding'];
 
         const isStreaming = bodyJson?.stream === true;
+        const upstreamIsSse = (proxyRes.headers['content-type'] || '').includes('text/event-stream');
 
-        if (isStreaming) {
+        if (isStreaming && upstreamIsSse) {
             responseHeaders['content-type'] = 'text/event-stream';
             delete responseHeaders['content-length'];
             res.writeHead(proxyRes.statusCode, responseHeaders);
             res.socket.setNoDelay(true);
             // model 传 null：跟随上游返回的真实模型名；requested 时固定用客户端请求名
-            const transformer = converter.createAnthropicStreamTransformer(
-                rewriteModel ? requestedModel : null,
-                anthropicInputTokens
-            );
+            const transformer = convTarget === 'chat'
+                ? converter.createAnthropicStreamTransformer(
+                    rewriteModel ? requestedModel : null,
+                    anthropicInputTokens,
+                    convCtx
+                )
+                : converter.createAnthropicResponsesStreamTransformer(
+                    rewriteModel ? requestedModel : null,
+                    anthropicInputTokens,
+                    convCtx
+                );
             if (wireClientTee) wireClientTee(transformer); // 客户端侧字节 = 转换后的 SSE 流
             proxyRes.pipe(transformer).pipe(res);
             if (wireResTee) wireResTee(true);
@@ -1959,29 +1985,58 @@ const server = http.createServer(async (req, res) => {
             proxyRes.on('end', () => {
                 const rawBuf = Buffer.concat(chunks);
                 const rawBody = rawBuf.toString('utf8');
+                let outBuf = rawBuf;          // 默认原样透传上游正文（非 JSON / 转换异常兜底）
+                let outContentType = null;    // null = 不改写 content-type（原样透传分支）
                 try {
-                    const openaiRes = JSON.parse(rawBody);
-                    let responseStr;
-                    // 错误状态码或响应体包含 error 字段 → 错误格式转换
-                    if (proxyRes.statusCode >= 400 || openaiRes.error) {
-                        responseStr = JSON.stringify(converter.convertOpenaiErrorToAnthropic(openaiRes, proxyRes.statusCode));
-                    } else {
-                        // 第二参数覆盖响应模型名：requested 时用客户端请求名，缺省透传上游名
-                        responseStr = JSON.stringify(converter.convertOpenaiToAnthropicResponse(
-                            openaiRes,
-                            rewriteModel ? requestedModel : undefined
-                        ));
+                    let parsed = null;
+                    let parsedOk = true;
+                    try { parsed = JSON.parse(rawBody); } catch { parsedOk = false; }
+                    if (parsedOk) {
+                        const isError = proxyRes.statusCode >= 400
+                            || (parsed && (parsed.error || parsed.type === 'error'));
+                        if (isError) {
+                            const errObj = converter.convertUpstreamErrorToAnthropic(parsed, proxyRes.statusCode);
+                            if (isStreaming && proxyRes.statusCode < 400) {
+                                // 流式请求 + 2xx 错误体：单条 SSE error 事件，不补 message_start
+                                outBuf = Buffer.from(converter.formatSSE('error', errObj));
+                                outContentType = 'text/event-stream';
+                            } else {
+                                // status>=400 或非流式：Anthropic 错误 JSON，状态码保持上游值
+                                outBuf = Buffer.from(JSON.stringify(errObj));
+                                outContentType = 'application/json';
+                            }
+                        } else {
+                            const message = convTarget === 'chat'
+                                ? converter.convertOpenaiToAnthropicResponse(
+                                    parsed,
+                                    rewriteModel ? requestedModel : undefined,
+                                    convCtx
+                                )
+                                : converter.convertResponsesToAnthropicResponse(
+                                    parsed,
+                                    rewriteModel ? requestedModel : undefined,
+                                    convCtx
+                                );
+                            if (isStreaming) {
+                                // 流式请求但上游忽略 stream 回了非 SSE 成功 JSON：展开为完整 Anthropic SSE
+                                outBuf = Buffer.from(converter.anthropicMessageToSse(message));
+                                outContentType = 'text/event-stream';
+                            } else {
+                                outBuf = Buffer.from(JSON.stringify(message));
+                                outContentType = 'application/json';
+                            }
+                        }
+                        delete responseHeaders['content-length'];
                     }
-                    delete responseHeaders['content-length'];
-                    responseHeaders['content-type'] = 'application/json';
-                    res.writeHead(proxyRes.statusCode, responseHeaders);
-                    if (captureClientBody) captureClientBody(Buffer.from(responseStr)); // 客户端侧字节 = 转换产物
-                    res.end(responseStr);
                 } catch {
-                    res.writeHead(proxyRes.statusCode, responseHeaders);
-                    if (captureClientBody) captureClientBody(Buffer.from(rawBody)); // 转换失败：客户端收到上游原文
-                    res.end(rawBody);
+                    // 整段转换异常兜底：回退原样透传上游正文
+                    outBuf = rawBuf;
+                    outContentType = null;
                 }
+                if (outContentType) responseHeaders['content-type'] = outContentType;
+                res.writeHead(proxyRes.statusCode, responseHeaders);
+                if (captureClientBody) captureClientBody(outBuf); // 客户端侧字节 = 转换产物/兜底原文
+                res.end(outBuf);
                 if (captureBufferedBody) captureBufferedBody(rawBuf); // 抓原始上游响应体，非转换产物
             });
         }

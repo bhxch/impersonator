@@ -28,6 +28,11 @@
 //        stopReason   message_delta 的结束原因(缺省 end_turn)
 //        unknownEvent 非空时在流中段(content_block_stop 与 message_delta 之间)补一个该名字的
 //                     事件(组装器不认 → 产生"未纳入组装"告警,且后续事件仍被组装)
+//   ③ family="openai-responses":OpenAI Responses 真形态事件流 —— response.created /
+//      reasoning / message / function_call 的 output_item 事件 / response.completed。
+//      可选字段:count 文本与思考分片数(缺省 1)、text 正文、reasoning 思考摘要、
+//      toolCalls [{name,arguments}]、model、id、usage {inputTokens,outputTokens,cachedTokens}
+//      (缺省 input=10、output=text 长度、cached=0)
 //
 // 内建管理端点(/__ 前缀,不参与规则匹配,供测试断言):
 //   GET  /__health                → {ok:true}
@@ -134,6 +139,166 @@ function anthropicSseBlocks(sse) {
     return blocks;
 }
 
+// OpenAI Responses 真形态事件流(族识别靠事件名/type,组装靠事件结构)
+// 字段:count 文本/思考分片数;text 正文;reasoning 思考摘要;toolCalls [{name,arguments}];
+//       model/id;usage {inputTokens,outputTokens,cachedTokens}(缺省 input=10、output=text 长度、cached=0)
+function responsesSseBlocks(sse) {
+    const {
+        count = 1,
+        text = '',
+        reasoning = '',
+        toolCalls = [],
+        model = 'mock-model',
+        id = 'resp_mock',
+        usage = {},
+    } = sse;
+    const body = typeof text === 'string' ? text : '';
+    const think = typeof reasoning === 'string' ? reasoning : '';
+    const calls = Array.isArray(toolCalls) ? toolCalls : [];
+    const u = usage || {};
+    const inputTokens = u.inputTokens !== undefined ? u.inputTokens : 10;
+    const outputTokens = u.outputTokens !== undefined ? u.outputTokens : body.length;
+    const cachedTokens = u.cachedTokens !== undefined ? u.cachedTokens : 0;
+
+    const blocks = [];
+    const output = [];
+    let outputIndex = 0;
+
+    blocks.push(sseBlock('response.created', {
+        type: 'response.created',
+        response: { id, object: 'response', model, status: 'in_progress' },
+    }));
+
+    if (think) {
+        const itemId = 'rs_' + id;
+        const summary = [{ type: 'summary_text', text: think }];
+        blocks.push(sseBlock('response.output_item.added', {
+            type: 'response.output_item.added',
+            output_index: outputIndex,
+            item: { id: itemId, type: 'reasoning', summary: [] },
+        }));
+        for (const piece of splitText(think, count)) {
+            if (!piece) continue; // 空增量不发(与 anthropicSseBlocks 同口径)
+            blocks.push(sseBlock('response.reasoning_summary_text.delta', {
+                type: 'response.reasoning_summary_text.delta',
+                item_id: itemId,
+                output_index: outputIndex,
+                summary_index: 0,
+                delta: piece,
+            }));
+        }
+        blocks.push(sseBlock('response.output_item.done', {
+            type: 'response.output_item.done',
+            output_index: outputIndex,
+            item: { id: itemId, type: 'reasoning', summary },
+        }));
+        output.push({ id: itemId, type: 'reasoning', summary });
+        outputIndex++;
+    }
+
+    const msgId = 'msg_' + id;
+    const msgContent = [{ type: 'output_text', text: body, annotations: [] }];
+    blocks.push(sseBlock('response.output_item.added', {
+        type: 'response.output_item.added',
+        output_index: outputIndex,
+        item: { id: msgId, type: 'message', role: 'assistant', status: 'in_progress', content: [] },
+    }));
+    blocks.push(sseBlock('response.content_part.added', {
+        type: 'response.content_part.added',
+        item_id: msgId,
+        output_index: outputIndex,
+        content_index: 0,
+        part: { type: 'output_text', text: '', annotations: [] },
+    }));
+    for (const piece of splitText(body, count)) {
+        if (!piece) continue; // 空增量不发
+        blocks.push(sseBlock('response.output_text.delta', {
+            type: 'response.output_text.delta',
+            item_id: msgId,
+            output_index: outputIndex,
+            content_index: 0,
+            delta: piece,
+        }));
+    }
+    blocks.push(sseBlock('response.output_text.done', {
+        type: 'response.output_text.done',
+        item_id: msgId,
+        output_index: outputIndex,
+        content_index: 0,
+        text: body,
+    }));
+    blocks.push(sseBlock('response.content_part.done', {
+        type: 'response.content_part.done',
+        item_id: msgId,
+        output_index: outputIndex,
+        content_index: 0,
+        part: { type: 'output_text', text: body, annotations: [] },
+    }));
+    blocks.push(sseBlock('response.output_item.done', {
+        type: 'response.output_item.done',
+        output_index: outputIndex,
+        item: { id: msgId, type: 'message', role: 'assistant', status: 'completed', content: msgContent },
+    }));
+    output.push({ id: msgId, type: 'message', role: 'assistant', status: 'completed', content: msgContent });
+    outputIndex++;
+
+    for (let i = 0; i < calls.length; i++) {
+        const call = calls[i] && typeof calls[i] === 'object' ? calls[i] : {};
+        const name = typeof call.name === 'string' ? call.name : '';
+        const args = typeof call.arguments === 'string'
+            ? call.arguments
+            : JSON.stringify(call.arguments ?? {});
+        const itemId = `fc_${id}_${i}`;
+        const callId = `call_${id}_${i}`;
+        blocks.push(sseBlock('response.output_item.added', {
+            type: 'response.output_item.added',
+            output_index: outputIndex,
+            item: { id: itemId, type: 'function_call', call_id: callId, name, arguments: '' },
+        }));
+        blocks.push(sseBlock('response.function_call_arguments.delta', {
+            type: 'response.function_call_arguments.delta',
+            item_id: itemId,
+            output_index: outputIndex,
+            call_id: callId,
+            delta: args,
+        }));
+        blocks.push(sseBlock('response.function_call_arguments.done', {
+            type: 'response.function_call_arguments.done',
+            item_id: itemId,
+            output_index: outputIndex,
+            call_id: callId,
+            arguments: args,
+        }));
+        const item = { id: itemId, type: 'function_call', call_id: callId, name, arguments: args };
+        blocks.push(sseBlock('response.output_item.done', {
+            type: 'response.output_item.done',
+            output_index: outputIndex,
+            item,
+        }));
+        output.push(item);
+        outputIndex++;
+    }
+
+    blocks.push(sseBlock('response.completed', {
+        type: 'response.completed',
+        response: {
+            id,
+            object: 'response',
+            model,
+            status: 'completed',
+            output,
+            usage: {
+                input_tokens: inputTokens,
+                input_tokens_details: { cached_tokens: cachedTokens },
+                output_tokens: outputTokens,
+                output_tokens_details: { reasoning_tokens: 0 },
+                total_tokens: inputTokens + outputTokens,
+            },
+        },
+    }));
+    return blocks;
+}
+
 // 逐块推流:按 intervalMs 写出,块写完后结束响应(客户端断连即停,防计时器悬挂)
 function streamSseBlocks(res, blocks, intervalMs) {
     let i = 0;
@@ -153,6 +318,10 @@ function sendSse(res, rule) {
     // Anthropic 真形态:族识别与组装都走真实路径
     if (sse.family === 'anthropic') {
         return streamSseBlocks(res, anthropicSseBlocks(sse), intervalMs);
+    }
+    // OpenAI Responses 真形态:族识别与组装都走真实路径
+    if (sse.family === 'openai-responses') {
+        return streamSseBlocks(res, responsesSseBlocks(sse), intervalMs);
     }
     let i = 0;
     const timer = setInterval(() => {

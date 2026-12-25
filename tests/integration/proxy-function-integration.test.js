@@ -712,7 +712,8 @@ describe('代理转发主链路 · 上游响应语义(透传/钳制/剥离/错�
     it('协议转换下上游 500 → Anthropic 错误格式,状态码保持上游值', async () => {
         const res = await post('/conv/v1/err');
         assert.equal(res.status, 500, '状态码保持上游值');
-        assert.deepEqual(await res.json(), { type: 'error', error: { type: 'server_error', message: 'boom' } });
+        // 上游 type='server_error' 不在 Anthropic 合法类型集 → 按 HTTP 500 归一为 api_error(§6)
+        assert.deepEqual(await res.json(), { type: 'error', error: { type: 'api_error', message: 'boom' } });
     });
 
     it('协议转换下上游 429 → 状态码与 Retry-After 都在,正文转 Anthropic 错误格式', async () => {
