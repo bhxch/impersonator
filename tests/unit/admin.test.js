@@ -349,6 +349,23 @@ describe('resolvePlayground', () => {
         assert.equal(r3.conversionTarget, 'chat');
         assert.equal(r3.protocolOverride, null);
     });
+
+    it('映射缺 target_backend 回退 default_backend(修复配置合法但运行期必 502)', () => {
+        const localEndpoints = [{
+            path: '/fb', default_backend: 'glm-b', protocol: 'anthropic-compat',
+            mappings: [{ pattern: 'x', regex: /x/ }],
+        }];
+        const r = admin.resolvePlayground(BACKENDS, localEndpoints, '/fb', 'x');
+        assert.equal(r.matched, true);
+        assert.equal(r.targetBackendId, 'glm-b');
+        assert.equal(r.backendExists, true);
+        assert.equal(r.conversionTarget, 'chat');
+        // 映射与 default_backend 均未指定:仍为无后端(热路径 502 的口径不变)
+        const noDef = [{ path: '/nodef', protocol: 'anthropic-compat', mappings: [{ pattern: 'x', regex: /x/ }] }];
+        const rn = admin.resolvePlayground(BACKENDS, noDef, '/nodef', 'x');
+        assert.equal(rn.targetBackendId, null);
+        assert.equal(rn.backendExists, false);
+    });
 });
 
 describe('buildPeakBindings', () => {

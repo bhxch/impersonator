@@ -1520,7 +1520,8 @@ const server = http.createServer(async (req, res) => {
 
         mapping = admin.resolveMapping(endpoint, detectedModel);
         if (mapping) {
-            targetBackendId = mapping.target_backend;
+            // 缺 target_backend 回退 default_backend，修复此前必 502
+            targetBackendId = mapping.target_backend || endpoint.default_backend;
             if (mapping.target_model) {
                 if (cfg.log.modelMapping) console.log(`${logPrefix} 模型映射: ${detectedModel} -> ${mapping.target_model}, 入口: ${endpoint.path}, 后端: ${targetBackendId}${!(endpoint.inboundBearer || endpoint.inboundApiKey) ? `, Token: ${maskToken(authHeader || apiKeyHeader)}` : ''}`);
                 // body.model 替换仅当已有解析产物（档3b / 非字符串回退）；档3a 走 splice 保字节，

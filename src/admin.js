@@ -272,7 +272,8 @@ function resolvePlayground(BACKENDS, ENDPOINTS, endpointPath, model, peakCtx) {
     const ep = ENDPOINTS.find(e => e.path === endpointPath);
     if (!ep) return { error: 'ENDPOINT_NOT_FOUND' };
     const mapping = resolveMapping(ep, model);
-    const targetBackendId = mapping ? mapping.target_backend : ep.default_backend;
+    // 缺 target_backend 回退 default_backend，修复此前必 502
+    const targetBackendId = (mapping && mapping.target_backend) || ep.default_backend;
     // 仅取自有属性：BACKENDS 来自 JSON.parse，若 targetBackendId 恰为 'constructor'
     // 等原型链属性名，直接下标会取到 Object.prototype 上的函数，导致"后端存在"误判
     const backend = Object.hasOwn(BACKENDS, targetBackendId) ? BACKENDS[targetBackendId] : undefined;
