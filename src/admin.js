@@ -191,6 +191,7 @@ function buildSanitizedConfig(BACKENDS, ENDPOINTS) {
         }])),
         endpoints: ENDPOINTS.map(ep => ({
             path: ep.path,
+            alias_target: ep.alias_target || null,
             protocol: ep.protocol || 'passthrough',
             stripPathPrefix: !!ep.stripPathPrefix,
             responseModel: ep.responseModel || 'upstream',
@@ -203,6 +204,7 @@ function buildSanitizedConfig(BACKENDS, ENDPOINTS) {
                 pattern: m.pattern,
                 target_backend: m.target_backend || null,
                 target_model: m.target_model || null,
+                target_protocol: m.target_protocol || null,
                 peak: displayPeak(m._peak),
             })),
         })),
@@ -269,8 +271,15 @@ function buildPeakBindings(BACKENDS, ENDPOINTS, peakBackendSource, peakOverridde
  * blocked=true 即真实 POST 会被 429；blocked=false 即会被赦免放行，exemptUntil 为该层赦免截止。
  */
 function resolvePlayground(BACKENDS, ENDPOINTS, endpointPath, model, peakCtx) {
-    const ep = ENDPOINTS.find(e => e.path === endpointPath);
-    if (!ep) return { error: 'ENDPOINT_NOT_FOUND' };
+    const entry = ENDPOINTS.find(e => e.path === endpointPath);
+    if (!entry) return { error: 'ENDPOINT_NOT_FOUND' };
+    let ep = entry;
+    let resolvedTargetPath = null;
+    if (typeof entry.alias_target === 'string') {
+        ep = ENDPOINTS.find(e => e.path === entry.alias_target);
+        if (!ep) return { error: 'ENDPOINT_NOT_FOUND' }; // 配置期已校验,理论不可达
+        resolvedTargetPath = ep.path;
+    }
     const mapping = resolveMapping(ep, model);
     // 缺 target_backend 回退 default_backend，修复此前必 502
     const targetBackendId = (mapping && mapping.target_backend) || ep.default_backend;
@@ -300,7 +309,7 @@ function resolvePlayground(BACKENDS, ENDPOINTS, endpointPath, model, peakCtx) {
         }
     }
     return {
-        endpoint: { path: ep.path, protocol: ep.protocol || 'passthrough' },
+        endpoint: { path: entry.path, protocol: ep.protocol || 'passthrough' },
         model: model || '',
         matched: !!mapping,
         pattern: mapping ? mapping.pattern : null,
@@ -312,6 +321,8 @@ function resolvePlayground(BACKENDS, ENDPOINTS, endpointPath, model, peakCtx) {
         protocolConversion: convTarget !== null,
         conversionTarget: convTarget || null,
         protocolOverride: (mapping && mapping.target_protocol) || null,
+        viaAlias: resolvedTargetPath !== null,
+        resolvedTargetPath,
         peak: peakVerdict,
     };
 }

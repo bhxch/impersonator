@@ -184,7 +184,22 @@ describe('buildSanitizedConfig', () => {
         assert.equal(ep.inboundBearer, 'inbo...2345'); // 前4+后4（既有掩码规则）
         assert.equal(ep.inboundApiKey, '***'); // 短值（≤2 字符）：整体掩码，不回显原字符
         assert.equal(ep.maxRetryAfter, 5); // 端点级 maxRetryAfter 进白名单
-        assert.deepEqual(ep.mappings, [{ pattern: 'opus', target_backend: 'fixed-key', target_model: 'glm-5.3-flash', peak: null }]);
+        assert.deepEqual(ep.mappings, [{ pattern: 'opus', target_backend: 'fixed-key', target_model: 'glm-5.3-flash', target_protocol: null, peak: null }]);
+    });
+
+    it('端点别名与映射协议覆盖字段输出', () => {
+        const eps = [
+            { path: '/real', default_backend: 'pass', protocol: 'passthrough', mappings: [] },
+            { path: '/door', alias_target: '/real', stripPathPrefix: true },
+        ];
+        const out = admin.buildSanitizedConfig(BACKENDS, eps).endpoints;
+        assert.equal(out[1].alias_target, '/real');
+        assert.equal(out[0].alias_target, null);
+        const ep = admin.buildSanitizedConfig(BACKENDS, [{
+            path: '/m', default_backend: 'pass', protocol: 'anthropic-compat',
+            mappings: [{ pattern: 'p', target_backend: 'pass', target_protocol: 'openai-responses', regex: /p/ }],
+        }]).endpoints[0];
+        assert.equal(ep.mappings[0].target_protocol, 'openai-responses');
     });
 });
 
@@ -365,6 +380,26 @@ describe('resolvePlayground', () => {
         const rn = admin.resolvePlayground(BACKENDS, noDef, '/nodef', 'x');
         assert.equal(rn.targetBackendId, null);
         assert.equal(rn.backendExists, false);
+    });
+
+    it('别名入口:先解析目标端点再模拟,viaAlias/resolvedTargetPath 输出', () => {
+        const localEndpoints = [
+            { path: '/real', default_backend: 'glm-b', protocol: 'anthropic-compat',
+              mappings: [{ pattern: 'opus', target_backend: 'glm-b', target_model: 'glm-5.3-flash', regex: /opus/ }] },
+            { path: '/door', alias_target: '/real', stripPathPrefix: true },
+        ];
+        const r = admin.resolvePlayground(BACKENDS, localEndpoints, '/door', 'claude-opus-4');
+        assert.equal(r.viaAlias, true);
+        assert.equal(r.resolvedTargetPath, '/real');
+        assert.equal(r.endpoint.path, '/door');
+        assert.equal(r.endpoint.protocol, 'anthropic-compat'); // 生效协议取目标端点
+        assert.equal(r.matched, true);
+        assert.equal(r.pattern, 'opus');
+        assert.equal(r.finalModel, 'glm-5.3-flash');
+        assert.equal(r.conversionTarget, 'chat');
+        const direct = admin.resolvePlayground(BACKENDS, localEndpoints, '/real', 'claude-opus-4');
+        assert.equal(direct.viaAlias, false);
+        assert.equal(direct.resolvedTargetPath, null);
     });
 });
 
