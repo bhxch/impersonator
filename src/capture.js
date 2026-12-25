@@ -150,7 +150,7 @@ const TIMER_SLICE_MS = 24 * 60 * 60 * 1000;
 // captureFile：落盘时回填的文件名（归档页按 (file, id) 定位）——列表页据此给
 // 「归档深链」入口。未落盘的记录没有该字段（ingest 早退），故是"有值才带"。
 const META_FIELDS = [
-    'v', 't', 'id', 'method', 'path', 'endpoint', 'backend',
+    'v', 't', 'id', 'method', 'path', 'endpoint', 'backend', 'resolvedAliasTarget',
     'modelRequested', 'modelFinal', 'status', 'protocolConverted',
     'stream', 'durationMs', 'requestBodyTruncated', 'responseBodyTruncated',
     'captureFile',

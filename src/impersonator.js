@@ -1147,7 +1147,11 @@ async function handleAdminRequest(req, res, pathname, cfg) {
             // （典型 Anthropic 请求体无 system/tools/thinking → 判据返回 null → 每次
             // 都要手动选族）。记录里有 endpoint（路径）与 backend（id），据此查当前
             // 配置的协议——这是权威信号（入站形态由端点协议定，上游形态由后端协议定）。
-            const epCfg = rec.endpoint ? cfg.endpoints.find(ep => ep.path === rec.endpoint) : null;
+            const epCfgRaw = rec.endpoint ? cfg.endpoints.find(ep => ep.path === rec.endpoint) : null;
+            // 别名端点(薄指针):入站协议取目标端点,使信号头反映别名目标的协议
+            const epCfg = (epCfgRaw && typeof epCfgRaw.alias_target === 'string' && epCfgRaw.alias_target)
+                ? (cfg.endpoints.find(e => e.path === epCfgRaw.alias_target) || null)
+                : epCfgRaw;
             const beCfg = (rec.backend && Object.hasOwn(cfg.backends, rec.backend))
                 ? cfg.backends[rec.backend] : null;
             res.writeHead(200, {
@@ -1382,7 +1386,7 @@ const server = http.createServer(async (req, res) => {
     const authHeader = req.headers['authorization'];
     const apiKeyHeader = req.headers['x-api-key'];
 
-    const endpoint = cfg.endpoints.find(ep => {
+    const entryEndpoint = cfg.endpoints.find(ep => {
         if (!pathname.startsWith(ep.path)) return false;
         // 端点无认证配置时，仅按路径匹配（透传模式）
         if (!ep.inboundBearer && !ep.inboundApiKey) return true;
@@ -1394,11 +1398,27 @@ const server = http.createServer(async (req, res) => {
         return false;
     });
 
-    if (!endpoint) {
+    if (!entryEndpoint) {
         const pathExists = cfg.endpoints.some(ep => pathname.startsWith(ep.path));
         res.writeHead(pathExists ? 401 : 404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: pathExists ? "Unauthorized" : "Endpoint not found" }));
         return;
+    }
+
+    // 别名(薄指针):行为字段(protocol 模式/mappings/default_backend/responseModel/peak/maxRetryAfter)
+    // 取目标端点;入口端点贡献 path/stripPathPrefix/入站鉴权与观测标签
+    let endpoint = entryEndpoint;
+    let resolvedAliasTarget = null;
+    if (typeof entryEndpoint.alias_target === 'string') {
+        const aliasTarget = cfg.endpoints.find(ep => ep.path === entryEndpoint.alias_target);
+        if (!aliasTarget) { // 配置期已校验,理论不可达;防御式兜底不放行
+            console.error(`${logPrefix} 别名目标未找到: ${entryEndpoint.path} -> ${entryEndpoint.alias_target}`);
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Alias target not configured' }));
+            return;
+        }
+        endpoint = aliasTarget;
+        resolvedAliasTarget = aliasTarget.path;
     }
 
     // [C] 请求体三档：快路径（不读 body，字节透传）/ 档2（只取 model，原字节转发）/
@@ -1523,7 +1543,7 @@ const server = http.createServer(async (req, res) => {
             // 缺 target_backend 回退 default_backend，修复此前必 502
             targetBackendId = mapping.target_backend || endpoint.default_backend;
             if (mapping.target_model) {
-                if (cfg.log.modelMapping) console.log(`${logPrefix} 模型映射: ${detectedModel} -> ${mapping.target_model}, 入口: ${endpoint.path}, 后端: ${targetBackendId}${!(endpoint.inboundBearer || endpoint.inboundApiKey) ? `, Token: ${maskToken(authHeader || apiKeyHeader)}` : ''}`);
+                if (cfg.log.modelMapping) console.log(`${logPrefix} 模型映射: ${detectedModel} -> ${mapping.target_model}, 入口: ${entryEndpoint.path}, 后端: ${targetBackendId}${!(entryEndpoint.inboundBearer || entryEndpoint.inboundApiKey) ? `, Token: ${maskToken(authHeader || apiKeyHeader)}` : ''}`);
                 // body.model 替换仅当已有解析产物（档3b / 非字符串回退）；档3a 走 splice 保字节，
                 // 重复键（值全为字符串）在 [C-2] 回退改写，档2 不改写
                 if (bodyJson && bodyJson.model) bodyJson.model = mapping.target_model;
@@ -1608,7 +1628,7 @@ const server = http.createServer(async (req, res) => {
             : converter.convertAnthropicToResponsesRequest(bodyJson, convCtx);
         upstreamPlain = JSON.stringify(bodyJson);
         outboundBody = encodeOutbound(upstreamPlain, clientEncodings, encodingLied);
-        if (cfg.log.protocolConvert) console.log(`${logPrefix} 协议转换: ${convTarget === 'chat' ? 'Anthropic→OpenAI Chat' : 'Anthropic→OpenAI Responses'}, 入口: ${endpoint.path}, 后端: ${targetBackendId}${!(endpoint.inboundBearer || endpoint.inboundApiKey) ? `, Token: ${maskToken(authHeader || apiKeyHeader)}` : ''}`);
+        if (cfg.log.protocolConvert) console.log(`${logPrefix} 协议转换: ${convTarget === 'chat' ? 'Anthropic→OpenAI Chat' : 'Anthropic→OpenAI Responses'}, 入口: ${entryEndpoint.path}, 后端: ${targetBackendId}${!(entryEndpoint.inboundBearer || entryEndpoint.inboundApiKey) ? `, Token: ${maskToken(authHeader || apiKeyHeader)}` : ''}`);
     } else if (mapping && mapping.target_model && strict && strict.valid) {
         const spliceable = strict.modelCount === 1 && strict.model && strict.model.value !== '';
         if (spliceable) {
@@ -1635,10 +1655,11 @@ const server = http.createServer(async (req, res) => {
     }
 
     // [D] 计算目标路径
-    // endpoint.stripPathPrefix: 是否从请求路径中剥离endpoint.path前缀（默认false）
+    // entryEndpoint.stripPathPrefix: 是否从请求路径中剥离 entryEndpoint.path 前缀（默认false）
+    // 路径剥离按入口端点(别名按自身 path 剥离)
     let targetPath = pathname;
-    if (endpoint.stripPathPrefix && endpoint.path && targetPath.startsWith(endpoint.path)) {
-        targetPath = targetPath.slice(endpoint.path.length);
+    if (entryEndpoint.stripPathPrefix && entryEndpoint.path && targetPath.startsWith(entryEndpoint.path)) {
+        targetPath = targetPath.slice(entryEndpoint.path.length);
     }
     targetPath = backendConfig._basePath + targetPath;
     // [D-1] Anthropic 路径映射
@@ -1757,8 +1778,9 @@ const server = http.createServer(async (req, res) => {
                     id: capCtx.id,
                     method: req.method,
                     path: pathname,
-                    endpoint: endpoint.path,
+                    endpoint: entryEndpoint.path,
                     backend: targetBackendId,
+                    resolvedAliasTarget,
                     modelRequested: requestedModel || null,
                     // modelFinal = 上游实际收到的模型名口径：转换/档3b 看 bodyJson.model（已含映射替换），
                     // 档3a splice 看 modelFinalOverride（bodyJson 为 null），其余（含档2/快路径）退 detectedModel
@@ -1832,7 +1854,7 @@ const server = http.createServer(async (req, res) => {
 
         // [G] 429/529 限流/过载日志 + Retry-After 覆写
         if (proxyRes.statusCode === 429 || proxyRes.statusCode === 529) {
-            const isPassthrough = !(endpoint.inboundBearer || endpoint.inboundApiKey);
+            const isPassthrough = !(entryEndpoint.inboundBearer || entryEndpoint.inboundApiKey);
             const tokenInfo = isPassthrough ? maskToken(authHeader || apiKeyHeader) : '';
             const retryAfter = proxyRes.headers['retry-after'];
             let retryInfo = '无';
@@ -1858,7 +1880,7 @@ const server = http.createServer(async (req, res) => {
                     if (cfg.log.rateLimit) retryInfo += ` -> ${maxRetry}s`;
                 }
             }
-            if (cfg.log.rateLimit) console.warn(`${logPrefix} 限流/过载: 后端返回 ${proxyRes.statusCode}, Retry-After: ${retryInfo}, 模型: ${detectedModel || 'unknown'}, 入口: ${endpoint.path}, 后端: ${targetBackendId}${isPassthrough ? `, Token: ${tokenInfo}` : ''}`);
+            if (cfg.log.rateLimit) console.warn(`${logPrefix} 限流/过载: 后端返回 ${proxyRes.statusCode}, Retry-After: ${retryInfo}, 模型: ${detectedModel || 'unknown'}, 入口: ${entryEndpoint.path}, 后端: ${targetBackendId}${isPassthrough ? `, Token: ${tokenInfo}` : ''}`);
         }
 
         // 响应侧旁路收集（仅 capturing 时非 null，off 请求零闭包分配）：tee 出口挂 capped
