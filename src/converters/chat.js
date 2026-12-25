@@ -781,6 +781,8 @@ function convertAnthropicToOpenaiRequest(anthropicBody, ctx) {
         }
         if (toolChoice) openaiBody.tool_choice = toolChoice;
         const rawChoice = anthropicBody.tool_choice;
+        // choice 因引用未声明/被改名工具而被丢弃时，仍有意保留 parallel_tool_calls:false：
+        // 「禁并行」是独立意图，OpenAI 支持无 tool_choice 单独下发，删掉反而丢语义
         if (rawChoice && typeof rawChoice === 'object'
                 && rawChoice.disable_parallel_tool_use === true
                 && toolChoice !== 'none') {
