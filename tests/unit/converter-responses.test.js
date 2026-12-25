@@ -2203,6 +2203,28 @@ describe('createAnthropicResponsesStreamTransformer tolerance and error paths', 
         assert.equal(starts(out).length, 2);
     });
 
+    it('should not claim a done single fallback record across items', async () => {
+        const itemA = {
+            id: 'msg_A', type: 'message', role: 'assistant',
+            content: [{ type: 'output_text', text: 'A' }]
+        };
+        const events = [
+            sse('response.output_text.delta', { delta: 'A' }),
+            sse('response.output_item.done', { item: itemA }),
+            sse('response.output_text.delta', { output_index: 1, content_index: 0, delta: 'B' })
+        ];
+
+        const { raw, events: out } = await run(events, null, 2);
+
+        const assembled = assembleSse(raw, {});
+        assert.equal(assembled.ok, true);
+        assert.deepEqual(assembled.result.content, [
+            { type: 'text', text: 'A' },
+            { type: 'text', text: 'B' }
+        ]);
+        assert.equal(starts(out).length, 2);
+    });
+
     it('should not claim a reasoning record for an envelope-less text delta', async () => {
         const events = [
             sse('response.output_item.added', {

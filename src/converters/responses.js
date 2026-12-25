@@ -550,7 +550,7 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
             if (outIdx !== null && rec.outputIndex !== null && rec.outputIndex !== outIdx) return false;
             return true;
         };
-        if (singleRec && compatible(singleRec)) return singleRec;
+        if (singleRec && compatible(singleRec) && (!singleRec.done || allowDoneClaim)) return singleRec;
         const sharesDimension = rec =>
             (itemId !== null && rec.itemId === itemId)
             || (outIdx !== null && rec.outputIndex === outIdx);
