@@ -1,6 +1,29 @@
 // converters/shared.js — Chat/Responses 转换共用基础件
 const crypto = require('crypto');
 
+// ---- 通用助手 ----
+
+function isPlainObject(v) {
+    return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+/**
+ * 系统提示内容（顶层 system 或 messages[] 里的 role=system 消息）→ 纯文本。
+ * 真实抓包（wsl）里 Anthropic 请求的 messages[] 含 role=system 消息，内容通常为
+ * 字符串或 text 块数组；OpenAI Chat 支持 role=system 消息，不能丢。
+ */
+function anthropicSystemText(content) {
+    if (typeof content === 'string') return content;
+    if (Array.isArray(content)) {
+        return content
+            .filter(b => b && b.type === 'text')
+            .map(b => (typeof b.text === 'string' ? b.text : ''))
+            .join('\n');
+    }
+    if (content === null || content === undefined) return '';
+    return String(content);
+}
+
 // ---- 目标分派 ----
 
 /**
@@ -362,6 +385,8 @@ function anthropicMessageToSse(message) {
 }
 
 module.exports = {
+    isPlainObject,
+    anthropicSystemText,
     conversionTarget,
     formatSSE,
     newMessageId,

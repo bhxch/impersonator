@@ -2,6 +2,8 @@
 const { Transform } = require('stream');
 const crypto = require('crypto');
 const {
+    isPlainObject,
+    anthropicSystemText,
     formatSSE,
     normalizeStrictSchema,
     convertThinkingConfig,
@@ -153,23 +155,6 @@ function splitToolResultContent(content) {
 }
 
 /**
- * 系统提示内容（顶层 system 或 messages[] 里的 role=system 消息）→ 纯文本。
- * 真实抓包（wsl）里 Anthropic 请求的 messages[] 含 role=system 消息，内容通常为
- * 字符串或 text 块数组；OpenAI Chat 支持 role=system 消息，不能丢。
- */
-function anthropicSystemText(content) {
-    if (typeof content === 'string') return content;
-    if (Array.isArray(content)) {
-        return content
-            .filter(b => b && b.type === 'text')
-            .map(b => (typeof b.text === 'string' ? b.text : ''))
-            .join('\n');
-    }
-    if (content === null || content === undefined) return '';
-    return String(content);
-}
-
-/**
  * Convert Anthropic messages array to OpenAI messages array.
  * Handles tool_result expansion into separate messages, extracting media
  * (image/document) from tool_result contents into a following user message.
@@ -232,10 +217,6 @@ function convertAnthropicMessages(messages, ctx) {
         }
     }
     return result;
-}
-
-function isPlainObject(v) {
-    return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
 
 /**

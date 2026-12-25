@@ -1,6 +1,8 @@
 // converters/responses.js — Anthropic ↔ OpenAI Responses 协议转换
 const { Transform } = require('stream');
 const {
+    isPlainObject,
+    anthropicSystemText,
     sanitizeToolName,
     convertThinkingConfig,
     normalizeStrictSchema,
@@ -14,25 +16,6 @@ const {
     convertUpstreamErrorToAnthropic,
     errorFromRawPayload
 } = require('./shared');
-
-function isPlainObject(v) {
-    return v !== null && typeof v === 'object' && !Array.isArray(v);
-}
-
-/**
- * 系统提示内容 → 纯文本（与 chat.js anthropicSystemText 同口径）。
- */
-function systemText(content) {
-    if (typeof content === 'string') return content;
-    if (Array.isArray(content)) {
-        return content
-            .filter(b => b && b.type === 'text')
-            .map(b => (typeof b.text === 'string' ? b.text : ''))
-            .join('\n');
-    }
-    if (content === null || content === undefined) return '';
-    return String(content);
-}
 
 /**
  * 单个内容块（text / image / document）→ Responses content part；
@@ -232,7 +215,7 @@ function convertAnthropicToResponsesRequest(anthropicBody, ctx) {
         input: convertMessagesToInput(body.messages, ctx)
     };
 
-    const instructions = systemText(body.system);
+    const instructions = anthropicSystemText(body.system);
     if (instructions) result.instructions = instructions;
 
     // tools / tool_choice / parallel_tool_calls 仅在最终有有效函数工具时下发
@@ -561,7 +544,7 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
         return null;
     }
 
-    function resolveItem(event, { create = true, kind = null, allowDoneClaim = false } = {}) {
+    function resolveItem(event, { kind = null, allowDoneClaim = false } = {}) {
         const eventItem = isPlainObject(event.item) ? event.item : null;
         const itemId = (typeof event.item_id === 'string' && event.item_id)
             || (eventItem && typeof eventItem.id === 'string' && eventItem.id)
@@ -573,7 +556,6 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
         if (itemId) rec = itemsById.get(itemId) || null;
         if (!rec && outIdx !== null) rec = itemsByOutputIndex.get(outIdx) || null;
         if (!rec) rec = findClaimableRecord(itemId, outIdx, kindHint, allowDoneClaim);
-        if (!rec && !create) return null;
         if (!rec) {
             const key = itemId ? 'id:' + itemId
                 : outIdx !== null ? 'idx:' + outIdx : 'single';
@@ -813,11 +795,7 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
 
     function closeAllOpenBlocks(stream) {
         const indices = Array.from(openBlocks).sort((a, b) => a - b);
-        for (const index of indices) {
-            const block = blocksByIndex.get(index);
-            if (block) closeBlock(stream, block);
-            else openBlocks.delete(index);
-        }
+        for (const index of indices) closeBlock(stream, blocksByIndex.get(index));
     }
 
     function handleItemAdded(stream, json) {
@@ -827,7 +805,6 @@ function createAnthropicResponsesStreamTransformer(model, inputTokens, ctx) {
         mergeItemMeta(rec, item);
         rec.added = true;
         if (item.type === 'function_call' || rec.type === 'function_call') {
-            if (item.type === 'function_call') rec.type = 'function_call';
             const block = ensureToolBlock(rec, item);
             openToolBlock(stream, block);
             flushPendingArgs(stream, rec, block);
