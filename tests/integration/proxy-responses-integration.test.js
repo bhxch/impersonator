@@ -333,12 +333,19 @@ describe('Responses 出口 · 成功链路与周边', () => {
 
     it('mapping 切到 openai-responses 后端:默认 chat 端点命中映射后走 /responses', async () => {
         const before = mock.requests().length;
-        const { res } = await postJson(`${svc.baseUrl}/mapsw/v1/messages`, {
+        const { res, text } = await postJson(`${svc.baseUrl}/mapsw/v1/messages`, {
             model: 'claude-sw',
             max_tokens: 16,
             messages: [{ role: 'user', content: 'hi' }],
         });
         assert.equal(res.status, 200);
+        const client = JSON.parse(text);
+        assert.equal(client.type, 'message', '响应应由 Responses 转换器产出为 Anthropic message');
+        assert.deepEqual(client.content, [
+            { type: 'thinking', thinking: '先想想', signature: '' },
+            { type: 'text', text: '你好' },
+            { type: 'tool_use', id: 'call_1', name: 'get_weather', input: { city: '北京' } },
+        ], 'Responses 转换器保留 reasoning summary + output_text + function_call（Chat 转换器不会产出此结构）');
         const reqs = mock.requests();
         assert.equal(reqs.length, before + 1);
         const up = reqs[reqs.length - 1];

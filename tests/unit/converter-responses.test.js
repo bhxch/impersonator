@@ -377,6 +377,21 @@ describe('convertAnthropicToResponsesRequest', () => {
             assert.equal(auto.tool_choice, 'auto');
             assert.equal(auto.parallel_tool_calls, false);
 
+            const anyDisable = convertAnthropicToResponsesRequest({
+                ...base,
+                tool_choice: { type: 'any', disable_parallel_tool_use: true }
+            });
+            assert.equal(anyDisable.tool_choice, 'required');
+            assert.equal(anyDisable.parallel_tool_calls, false);
+
+            const toolDisable = convertAnthropicToResponsesRequest({
+                ...base,
+                tools: [{ name: 'f', input_schema: { type: 'object' } }],
+                tool_choice: { type: 'tool', name: 'f', disable_parallel_tool_use: true }
+            });
+            assert.deepEqual(toolDisable.tool_choice, { type: 'function', name: 'f' });
+            assert.equal(toolDisable.parallel_tool_calls, false);
+
             const none = convertAnthropicToResponsesRequest({
                 ...base,
                 tool_choice: { type: 'none', disable_parallel_tool_use: true }
@@ -1323,6 +1338,39 @@ describe('createAnthropicResponsesStreamTransformer', () => {
         assert.equal(out[0].data.message.model, 'up-model');
     });
 
+    it('should emit the full message_start shape', async () => {
+        const item = {
+            id: 'msg_1', type: 'message', role: 'assistant',
+            content: [{ type: 'output_text', text: 'ok' }]
+        };
+        const events = [
+            sse('response.created', {
+                response: { id: 'resp_1', model: 'up-model', status: 'in_progress', output: [] }
+            }),
+            sse('response.completed', {
+                response: {
+                    status: 'completed', output: [item],
+                    usage: { input_tokens: 5, output_tokens: 2 }
+                }
+            })
+        ];
+
+        const { events: out } = await run(events, null, 25);
+
+        assert.equal(out[0].event, 'message_start');
+        const { id, ...rest } = out[0].data.message;
+        assert.match(id, /^msg_/);
+        assert.deepEqual(rest, {
+            type: 'message',
+            role: 'assistant',
+            content: [],
+            model: 'up-model',
+            stop_reason: null,
+            stop_sequence: null,
+            usage: { input_tokens: 25, output_tokens: 1 }
+        });
+    });
+
     it('should allocate thinking and text as separate blocks indexed 0 and 1', async () => {
         const reasoningItem = {
             id: 'rs_1',
@@ -1587,6 +1635,41 @@ describe('createAnthropicResponsesStreamTransformer tolerance and error paths', 
         assert.equal(textDeltas[0].data.delta.text, 'Hello');
     });
 
+    it('should join refusal.delta and refusal.done without duplicating text', async () => {
+        const events = [
+            sse('response.refusal.delta', {
+                item_id: 'msg_1', output_index: 0, content_index: 0, delta: 'cannot'
+            }),
+            sse('response.refusal.done', {
+                item_id: 'msg_1', output_index: 0, content_index: 0, refusal: 'cannot comply'
+            })
+        ];
+
+        const { events: out } = await run(events, null, 2);
+
+        assert.equal(
+            deltas(out, 'text_delta').map(d => d.data.delta.text).join(''),
+            'cannot comply'
+        );
+        assert.equal(starts(out).length, 1);
+    });
+
+    it('should emit full refusal text from refusal.done when no delta arrived', async () => {
+        const events = [
+            sse('response.refusal.done', {
+                item_id: 'msg_1', output_index: 0, content_index: 0, refusal: 'cannot comply'
+            })
+        ];
+
+        const { events: out } = await run(events, null, 2);
+
+        assert.equal(
+            deltas(out, 'text_delta').map(d => d.data.delta.text).join(''),
+            'cannot comply'
+        );
+        assert.equal(starts(out).length, 1);
+    });
+
     it('should emit function_call arguments once when only function_call_arguments.done is sent', async () => {
         const item = {
             id: 'fc_1', type: 'function_call', call_id: 'call_1',
@@ -1732,6 +1815,27 @@ describe('createAnthropicResponsesStreamTransformer tolerance and error paths', 
         );
     });
 
+    it('should stream reasoning_text.delta into a thinking block', async () => {
+        const events = [
+            sse('response.reasoning_text.delta', {
+                item_id: 'rs_1', output_index: 0, content_index: 0, delta: 'R1'
+            }),
+            sse('response.reasoning_text.delta', {
+                item_id: 'rs_1', output_index: 0, content_index: 0, delta: 'R2'
+            })
+        ];
+
+        const { events: out } = await run(events, null, 2);
+
+        const blockStarts = starts(out);
+        assert.equal(blockStarts.length, 1);
+        assert.equal(blockStarts[0].data.content_block.type, 'thinking');
+        assert.equal(
+            deltas(out, 'thinking_delta').map(d => d.data.delta.thinking).join(''),
+            'R1R2'
+        );
+    });
+
     it('should not open a thinking block for an empty reasoning item', async () => {
         const item = { id: 'rs_1', type: 'reasoning', summary: [] };
         const events = [
@@ -1827,6 +1931,62 @@ describe('createAnthropicResponsesStreamTransformer tolerance and error paths', 
         assert.equal(out[out.length - 1].data.error.type, 'overloaded_error');
         assert.equal(out.some(e => e.event === 'message_delta'), false);
         assert.equal(out.some(e => e.event === 'message_stop'), false);
+    });
+
+    it('should ignore error events after response.completed', async () => {
+        const item = {
+            id: 'msg_1', type: 'message', role: 'assistant',
+            content: [{ type: 'output_text', text: 'ok' }]
+        };
+        const events = [
+            sse('response.completed', {
+                response: {
+                    status: 'completed', output: [item],
+                    usage: { input_tokens: 1, output_tokens: 1 }
+                }
+            }),
+            sse('error', { error: { message: 'late', type: 'api_error' } })
+        ];
+
+        const { events: out } = await run(events, null, 2);
+
+        assert.equal(out.some(e => e.event === 'error'), false);
+        assert.equal(out[out.length - 1].event, 'message_stop');
+    });
+
+    it('should treat response.done as an alias of response.completed', async () => {
+        const item = {
+            id: 'msg_1', type: 'message', role: 'assistant',
+            content: [{ type: 'output_text', text: 'hi' }]
+        };
+        const events = [
+            sse('response.done', {
+                response: {
+                    status: 'completed', output: [item],
+                    usage: {
+                        input_tokens: 4,
+                        input_tokens_details: { cached_tokens: 1 },
+                        output_tokens: 2
+                    }
+                }
+            })
+        ];
+
+        const { events: out } = await run(events, null, 9);
+
+        assert.equal(
+            deltas(out, 'text_delta').map(d => d.data.delta.text).join(''),
+            'hi'
+        );
+        const msgDelta = out.find(e => e.event === 'message_delta');
+        assert.equal(msgDelta.data.delta.stop_reason, 'end_turn');
+        assert.deepEqual(msgDelta.data.usage, {
+            input_tokens: 3,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 1,
+            output_tokens: 2
+        });
+        assert.equal(out[out.length - 1].event, 'message_stop');
     });
 
     it('should finalize on EOF mid-stream when no completed event arrives', async () => {

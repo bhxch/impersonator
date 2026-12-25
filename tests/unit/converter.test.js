@@ -1597,6 +1597,20 @@ describe('Chat 请求侧补全', () => {
         assert.equal(auto.tool_choice, 'auto');
         assert.equal(auto.parallel_tool_calls, false);
 
+        const anyDisable = convertAnthropicToOpenaiRequest({
+            ...base,
+            tool_choice: { type: 'any', disable_parallel_tool_use: true },
+        });
+        assert.equal(anyDisable.tool_choice, 'required');
+        assert.equal(anyDisable.parallel_tool_calls, false);
+
+        const toolDisable = convertAnthropicToOpenaiRequest({
+            ...base,
+            tool_choice: { type: 'tool', name: 'f', disable_parallel_tool_use: true },
+        });
+        assert.deepEqual(toolDisable.tool_choice, { type: 'function', function: { name: 'f' } });
+        assert.equal(toolDisable.parallel_tool_calls, false);
+
         const none = convertAnthropicToOpenaiRequest({
             ...base,
             tool_choice: { type: 'none', disable_parallel_tool_use: true },
@@ -1977,10 +1991,8 @@ describe('Chat 流式 transformer 补全', () => {
     it('空输入流也先发 message_start，再以 end_turn 结束', async () => {
         const events = await transform([]);
         const types = events.map(e => e.event);
-        assert.ok(types.includes('message_start'));
-        assert.ok(types.includes('message_delta'));
-        assert.ok(types.includes('message_stop'));
-        assert.ok(types.indexOf('message_start') < types.indexOf('message_delta'));
+        assert.deepEqual(types, ['message_start', 'message_delta', 'message_stop']);
+        assert.equal(types[types.length - 1], 'message_stop');
         const msgDelta = events.find(e => e.event === 'message_delta');
         assert.equal(msgDelta.data.delta.stop_reason, 'end_turn');
     });
@@ -2012,6 +2024,19 @@ describe('Chat 流式 transformer 补全', () => {
         const errEvent = events.find(e => e.event === 'error');
         assert.ok(errEvent, 'should have event: error');
         assert.equal(errEvent.data.error.message, 'boom');
+        assert.equal(errEvent.data.error.type, 'api_error');
+        const types = events.map(e => e.event);
+        assert.ok(!types.includes('message_delta'));
+        assert.ok(!types.includes('message_stop'));
+    });
+
+    it('流内 data 的 parsed.type === "error"（无 error 字段）也输出 event: error 且不发 message_delta/message_stop', async () => {
+        const events = await transform([
+            'data: {"type":"error","message":"oops"}\n\n',
+        ]);
+        const errEvent = events.find(e => e.event === 'error');
+        assert.ok(errEvent, 'should have event: error');
+        assert.equal(errEvent.data.error.message, 'oops');
         assert.equal(errEvent.data.error.type, 'api_error');
         const types = events.map(e => e.event);
         assert.ok(!types.includes('message_delta'));

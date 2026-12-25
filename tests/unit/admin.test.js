@@ -226,6 +226,16 @@ describe('resolvePlayground', () => {
         assert.equal(r.conversionTarget, 'responses');
     });
 
+    it('非 anthropic-compat 入口 + openai-responses 后端：不触发协议转换', () => {
+        const localEndpoints = [{
+            path: '/pass', default_backend: 'resp-b', protocol: 'passthrough', mappings: [],
+        }];
+        const r = admin.resolvePlayground(BACKENDS, localEndpoints, '/pass', 'gpt-5');
+        assert.equal(r.targetBackendId, 'resp-b');
+        assert.equal(r.protocolConversion, false);
+        assert.equal(r.conversionTarget, null);
+    });
+
     it('未命中映射：走 default_backend，模型名原样', () => {
         const r = admin.resolvePlayground(BACKENDS, ENDPOINTS, '/glm', 'glm-5.3-flash');
         assert.equal(r.matched, false);
@@ -384,6 +394,11 @@ describe('admin.html 静态校验', () => {
         assert.ok(!/\.(innerHTML|outerHTML|insertAdjacentHTML)\s*=/.test(code), '不得对 HTML 注入属性赋值');
         assert.ok(!/document\.write\s*\(/.test(code), '不得使用 document.write');
         assert.ok(!/\beval\s*\(/.test(code), '不得使用 eval');
+    });
+
+    it('包含协议转换徽标文案（Anthropic → OpenAI Chat / Responses）', () => {
+        assert.ok(html.includes('Anthropic → OpenAI Chat 协议转换'), '缺少 Chat 协议转换徽标文案');
+        assert.ok(html.includes('Anthropic → OpenAI Responses 协议转换'), '缺少 Responses 协议转换徽标文案');
     });
 
     it('HTML 不引用外部资源（零依赖契约）', () => {
