@@ -105,6 +105,8 @@ function mergeEnvFirstWins(baseEnv, layers) {
 
 // responseModel 合法取值:upstream=透传上游返回的模型名(默认) / requested=改写为客户端请求名
 const RESPONSE_MODEL_MODES = ['upstream', 'requested'];
+// 映射级协议覆盖合法取值(经别名归一后)
+const MAP_PROTOCOLS = ['openai', 'anthropic', 'openai-responses'];
 
 /**
  * 数值 env 解析:未设置静默取默认;设置但非法(非严格整数形态如 '100abc'/'1e3',或 strict 时越出 [min,max])
@@ -279,6 +281,16 @@ function buildConfig(env) {
                     m.regex = new RegExp(m.pattern);
                 } catch (e) {
                     throw new Error(`端点 [${ep.path}] mappings 正则编译失败 [${m.pattern}]: ${e.message}`);
+                }
+                if (m.target_protocol == null) {
+                    delete m.target_protocol; // 缺省/null = 跟随后端 protocol
+                } else {
+                    const tp = Object.hasOwn(BACKEND_PROTOCOL_ALIASES, m.target_protocol)
+                        ? BACKEND_PROTOCOL_ALIASES[m.target_protocol] : m.target_protocol;
+                    if (!MAP_PROTOCOLS.includes(tp)) {
+                        throw new Error(`端点 [${ep.path}] 映射 [${m.pattern}] target_protocol 取值无效: ${m.target_protocol}`);
+                    }
+                    m.target_protocol = tp;
                 }
             });
         }

@@ -268,6 +268,27 @@ describe('buildConfig', () => {
         const clamped = config.buildConfig({ CAPTURE_KEEP_DAYS: '-5' });
         assert.equal(clamped.capture.keepDays, 1, '严格通过后负整数仍走钳制下界');
     });
+    it('映射协议覆盖 target_protocol:responses 简写归一 / null 缺省移除 / 非法拒载', () => {
+        const cfg = config.buildConfig({
+            BACKENDS: JSON.stringify({ api: { target: 'https://api.example.com/v1/' } }),
+            ENDPOINTS: JSON.stringify([{ path: '/x', default_backend: 'api', mappings: [
+                { pattern: 'a', target_backend: 'api', target_protocol: 'responses' },
+                { pattern: 'b', target_backend: 'api', target_protocol: null },
+                { pattern: 'c', target_backend: 'api', target_protocol: 'anthropic' },
+                { pattern: 'd', target_backend: 'api' },
+            ] }]),
+        });
+        const ms = cfg.endpoints[0].mappings;
+        assert.equal(ms[0].target_protocol, 'openai-responses');
+        assert.ok(!('target_protocol' in ms[1]), 'null 视为缺省并移除键');
+        assert.equal(ms[2].target_protocol, 'anthropic');
+        assert.ok(!('target_protocol' in ms[3]));
+        assert.throws(() => config.buildConfig({
+            BACKENDS: JSON.stringify({ api: { target: 'https://api.example.com/v1/' } }),
+            ENDPOINTS: JSON.stringify([{ path: '/x', default_backend: 'api', mappings: [
+                { pattern: 'a', target_backend: 'api', target_protocol: 'gemini' }] }]),
+        }), /target_protocol 取值无效/);
+    });
 });
 
 describe('mergeEnvFirstWins', () => {

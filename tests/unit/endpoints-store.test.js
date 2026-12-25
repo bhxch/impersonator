@@ -37,9 +37,10 @@ describe('mergeCredentials', () => {
 
 describe('reshapeWhitelist', () => {
     it('白名单整形剥离杂字段与 matchPath', () => {
-        const out = store.reshapeWhitelist([{ path:'/a', matchPath:'/a', evil:'x', peak:null, mappings:[{pattern:'p', target_backend:'b', extra:1}] }]);
+        const out = store.reshapeWhitelist([{ path:'/a', matchPath:'/a', evil:'x', peak:null, mappings:[{pattern:'p', target_backend:'b', target_protocol:'responses', extra:1}] }]);
         assert.deepEqual(Object.keys(out[0]).sort(), ['default_backend','inboundApiKey','inboundBearer','mappings','maxRetryAfter','path','peak','protocol','responseModel','stripPathPrefix']);
-        assert.deepEqual(Object.keys(out[0].mappings[0]), ['pattern','target_backend','target_model','peak']);
+        assert.deepEqual(Object.keys(out[0].mappings[0]), ['pattern','target_backend','target_model','target_protocol','peak']);
+        assert.equal(out[0].mappings[0].target_protocol, 'responses');
     });
 });
 
@@ -85,7 +86,7 @@ describe('ENDPOINTS_FILE 对象形态', () => {
     it('reshapeWhitelist 透传 peak、剥离杂字段（更新既有键序断言含 peak）', () => {
         const out = store.reshapeWhitelist([{ path: '/a', peak: { tz: 'UTC' }, evil: 1, mappings: [{ pattern: 'p', peak: null, extra: 1 }] }]);
         assert.deepEqual(Object.keys(out[0]).sort(), ['default_backend','inboundApiKey','inboundBearer','mappings','maxRetryAfter','path','peak','protocol','responseModel','stripPathPrefix']);
-        assert.deepEqual(Object.keys(out[0].mappings[0]).sort(), ['pattern','peak','target_backend','target_model']);
+        assert.deepEqual(Object.keys(out[0].mappings[0]).sort(), ['pattern','peak','target_backend','target_model','target_protocol']);
     });
 });
 
