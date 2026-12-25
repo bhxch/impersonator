@@ -1731,9 +1731,21 @@ describe('Chat 请求侧补全', () => {
         assert.equal(titled.file.filename, 'report.pdf');
     });
 
-    it('url document 与 file 源 image 跳过，不产生坏字段', () => {
-        assert.equal(
+    it('url document 降级为 [document] 占位文本；file 源 image 仍跳过', () => {
+        assert.deepEqual(
             convertContentBlock({ type: 'document', source: { type: 'url', url: 'https://example.com/d.pdf' } }),
+            { type: 'text', text: '[document] https://example.com/d.pdf' }
+        );
+        assert.deepEqual(
+            convertContentBlock({
+                type: 'document',
+                title: 'report.pdf',
+                source: { type: 'url', url: 'https://example.com/d.pdf' },
+            }),
+            { type: 'text', text: '[document] report.pdf' }
+        );
+        assert.equal(
+            convertContentBlock({ type: 'document', source: { type: 'url' } }),
             null
         );
         assert.equal(
@@ -1748,7 +1760,13 @@ describe('Chat 请求侧补全', () => {
                 { type: 'image', source: { type: 'file', file_id: 'f1' } },
             ],
         }]);
-        assert.deepEqual(result, [{ role: 'user', content: 'see' }]);
+        assert.deepEqual(result, [{
+            role: 'user',
+            content: [
+                { type: 'text', text: 'see' },
+                { type: 'text', text: '[document] https://example.com/d.pdf' },
+            ],
+        }]);
     });
 
     it('tool_result 内 document 按 C8 规则进入后续 user 消息', () => {
@@ -1770,6 +1788,24 @@ describe('Chat 请求侧补全', () => {
             type: 'file',
             file: { filename: 'document.pdf', file_data: 'data:application/pdf;base64,pdf' },
         }]);
+    });
+
+    it('tool_result 内 url document 占位归入 tool 消息文本，不产生后续 user 消息', () => {
+        const result = convertAnthropicMessages([{
+            role: 'user',
+            content: [{
+                type: 'tool_result',
+                tool_use_id: 'c_doc_url',
+                content: [{
+                    type: 'document',
+                    title: 'spec',
+                    source: { type: 'url', url: 'https://example.com/s.pdf' },
+                }],
+            }],
+        }]);
+        assert.equal(result.length, 1);
+        assert.equal(result[0].role, 'tool');
+        assert.equal(result[0].content, '[document] spec');
     });
 
     it('tool_result 内纯文本 document 归入 tool 消息文本，不产生后续 user 消息', () => {

@@ -60,6 +60,12 @@ function convertContentBlock(block) {
                 }
             };
         }
+        // url 源是 Anthropic 合法输入（Responses 侧有 input_file.file_url 对应物），
+        // 但 Chat 协议无对应表达：降级为占位文本，不静默丢弃、不产出空 content
+        if (source.type === 'url') {
+            if (typeof source.url !== 'string') return null;
+            return { type: 'text', text: '[document] ' + (block.title || source.url) };
+        }
         return null;
     }
     return null;
