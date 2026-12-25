@@ -7,6 +7,7 @@ const {
     convertThinkingConfig,
     buildAnthropicUsage,
     convertOpenaiErrorToAnthropic,
+    convertUpstreamErrorToAnthropic,
     sanitizeToolName,
     mapServiceTier,
     newToolUseId,
@@ -272,13 +273,6 @@ function convertAnthropicToolChoice(toolChoice, ctx) {
     return undefined;
 }
 
-const FINISH_REASON_MAP = {
-    stop: 'end_turn',
-    length: 'max_tokens',
-    tool_calls: 'tool_use',
-    content_filter: 'end_turn'
-};
-
 /**
  * 统一判定 Chat finish_reason → Anthropic stop_reason（流式/非流式共用）。
  * 上游 finish_reason 为 stop/缺失/其它但已经产出 tool_use 时，stop_reason 仍应为 tool_use。
@@ -363,14 +357,17 @@ const EMPTY_BUF = Buffer.alloc(0);
  * split across chunk boundaries. Direct push avoids batch join overhead.
  *
  * `model`: 固定写到 message_start 的模型名；传 null 则跟随上游 chunk 中的真实模型名。
+ * `ctx` 可选：携带请求侧记录的工具名映射（ctx.toolNameMap），用于还原清洗后的工具原名。
  */
-function createAnthropicStreamTransformer(model, inputTokens) {
+function createAnthropicStreamTransformer(model, inputTokens, ctx) {
     const msgId = 'msg_' + crypto.randomUUID().replace(/-/g, '').slice(0, 24);
     let sentStart = false;
     let contentBlockIndex = -1;
     let currentBlockType = null;
     let outputTokens = 0;
     let streamDone = false;
+    let errored = false;           // 流内错误：终止后续处理且不发 message_delta/message_stop
+    let sawToolUse = false;        // 出现过 tool_calls delta：finish_reason 缺失/stop 时也判 tool_use
     let upstreamUsage = null;      // include_usage 末尾 chunk 的真实 usage
     let upstreamModel = null;      // model=null 时从上游 chunk 捕获的真实模型名
     let pendingStopReason = null;  // finish_reason 暂存，延迟到 usage chunk/[DONE]/flush 再结束
@@ -398,26 +395,48 @@ function createAnthropicStreamTransformer(model, inputTokens) {
         try { JSON.parse(raw); return true; } catch { return false; }
     }
 
+    // 未发过 message_start 时补发一次：零事件流 / 仅 usage 流也保证先有 message_start
+    function ensureStart(stream) {
+        if (sentStart) return;
+        sentStart = true;
+        stream.push(formatSSE('message_start', {
+            type: 'message_start',
+            message: {
+                id: msgId, type: 'message', role: 'assistant', content: [],
+                model: model || upstreamModel || 'unknown',
+                stop_reason: null, stop_sequence: null,
+                usage: { input_tokens: inputTokens || 0, output_tokens: 1 }
+            }
+        }));
+    }
+
     // 结束流：发 content_block_stop(所有未关闭块) + message_delta(真实 usage) + message_stop。
     // 刻意延迟到此处(而非 finish_reason 时)是为了纳入 OpenAI stream_options.include_usage
     // 在末尾 chunk 返回的真实 usage(prompt_tokens / completion_tokens / cached_tokens)，
     // 让官方 SDK 能在 message_delta 拿到准确的 input/output tokens。
     function finalize(stream, stopReason) {
+        if (errored) return;
         if (streamDone) return;
         streamDone = true;
+        ensureStart(stream);
         closeAllOpenBlocks(stream);
         // 有真实 usage 则用(并扣除缓存)，否则退回到 delta 块计数累加值
         const usage = upstreamUsage ? buildAnthropicUsage(upstreamUsage) : { output_tokens: outputTokens };
         stream.push(formatSSE('message_delta', {
             type: 'message_delta',
-            delta: { stop_reason: stopReason || 'end_turn', stop_sequence: null },
+            delta: {
+                stop_reason: stopReason || (sawToolUse ? 'tool_use' : 'end_turn'),
+                stop_sequence: null
+            },
             usage
         }));
         stream.push(formatSSE('message_stop', { type: 'message_stop' }));
     }
 
     function processSSEBlock(block, stream) {
+        if (errored) return;
         const lines = block.split('\n');
+        const isErrorEvent = lines.some(line => /^event:\s*error$/.test(line.trim()));
         for (const line of lines) {
             if (!line.startsWith('data: ')) continue;
             const data = line.slice(6).trim();
@@ -427,6 +446,13 @@ function createAnthropicStreamTransformer(model, inputTokens) {
             }
             let parsed;
             try { parsed = JSON.parse(data); } catch { continue; }
+
+            // 流内错误（OpenAI/厂商在 SSE 中返回 error 体，或 event: error）：输出 error 事件并终止
+            if (parsed.error || parsed.type === 'error' || isErrorEvent) {
+                errored = true;
+                stream.push(formatSSE('error', convertUpstreamErrorToAnthropic(parsed, undefined)));
+                return;
+            }
 
             // 捕获 include_usage 末尾 chunk 的 usage(choices 可能为空数组)
             if (parsed.usage) {
@@ -440,24 +466,13 @@ function createAnthropicStreamTransformer(model, inputTokens) {
             const choice = parsed.choices?.[0];
             if (!choice) continue;
 
-            if (!sentStart) {
-                sentStart = true;
-                stream.push(formatSSE('message_start', {
-                    type: 'message_start',
-                    message: {
-                        id: msgId, type: 'message', role: 'assistant', content: [],
-                        model: model || upstreamModel || 'unknown',
-                        stop_reason: null, stop_sequence: null,
-                        usage: { input_tokens: inputTokens || 0, output_tokens: 1 }
-                    }
-                }));
-            }
+            ensureStart(stream);
 
             const delta = choice.delta || {};
 
             if (choice.finish_reason) {
                 // 暂存 stop_reason，不立即结束：等后续 usage chunk / [DONE] / flush
-                pendingStopReason = FINISH_REASON_MAP[choice.finish_reason] || 'end_turn';
+                pendingStopReason = mapChatFinishReason(choice.finish_reason, sawToolUse);
                 continue;
             }
 
@@ -470,7 +485,7 @@ function createAnthropicStreamTransformer(model, inputTokens) {
                     openBlocks.add(contentBlockIndex);
                     stream.push(formatSSE('content_block_start', {
                         type: 'content_block_start', index: contentBlockIndex,
-                        content_block: { type: 'thinking', thinking: '' }
+                        content_block: { type: 'thinking', thinking: '', signature: '' }
                     }));
                 }
                 stream.push(formatSSE('content_block_delta', {
@@ -499,6 +514,7 @@ function createAnthropicStreamTransformer(model, inputTokens) {
             }
 
             if (delta.tool_calls) {
+                if (delta.tool_calls.length > 0) sawToolUse = true;
                 for (const tc of delta.tool_calls) {
                     const tcIdx = typeof tc.index === 'number' ? tc.index : 0;
                     let tb = toolBlocks.get(tcIdx);
@@ -514,7 +530,12 @@ function createAnthropicStreamTransformer(model, inputTokens) {
                             openBlocks.add(contentBlockIndex);
                             stream.push(formatSSE('content_block_start', {
                                 type: 'content_block_start', index: contentBlockIndex,
-                                content_block: { type: 'tool_use', id: tc.id || '', name: tc.function.name, input: {} }
+                                content_block: {
+                                    type: 'tool_use',
+                                    id: tc.id || newToolUseId(),
+                                    name: restoreToolName(tc.function.name, ctx),
+                                    input: {}
+                                }
                             }));
                             tb = { blockIndex: contentBlockIndex, args: '' };
                             toolBlocks.set(tcIdx, tb);
@@ -532,7 +553,12 @@ function createAnthropicStreamTransformer(model, inputTokens) {
                                 openBlocks.add(contentBlockIndex);
                                 stream.push(formatSSE('content_block_start', {
                                     type: 'content_block_start', index: contentBlockIndex,
-                                    content_block: { type: 'tool_use', id: tc.id || '', name: '', input: {} }
+                                    content_block: {
+                                        type: 'tool_use',
+                                        id: tc.id || newToolUseId(),
+                                        name: '',
+                                        input: {}
+                                    }
                                 }));
                                 tb = { blockIndex: contentBlockIndex, args: '' };
                                 toolBlocks.set(tcIdx, tb);
@@ -556,7 +582,7 @@ function createAnthropicStreamTransformer(model, inputTokens) {
             tail = EMPTY_BUF;
 
             let offset = 0;
-            while (!streamDone) {
+            while (!streamDone && !errored) {
                 const sep = data.indexOf('\n\n', offset);
                 if (sep === -1) {
                     tail = offset > 0 ? Buffer.from(data.subarray(offset)) : data;
@@ -572,7 +598,7 @@ function createAnthropicStreamTransformer(model, inputTokens) {
             cb();
         },
         flush(cb) {
-            if (tail.length > 0 && !streamDone) {
+            if (tail.length > 0 && !streamDone && !errored) {
                 const remaining = tail.toString('utf8').trim();
                 if (remaining) processSSEBlock(remaining, this);
             }

@@ -1900,3 +1900,152 @@ describe('Chat 非流式响应补全', () => {
         assert.equal(result.stop_reason, 'end_turn');
     });
 });
+
+describe('Chat 流式 transformer 补全', () => {
+    const { createAnthropicStreamTransformer } = converter;
+    const { Readable } = require('stream');
+
+    async function collectStream(readable) {
+        const chunks = [];
+        for await (const chunk of readable) { chunks.push(chunk.toString()); }
+        return chunks.join('');
+    }
+
+    function parseSSEEvents(raw) {
+        const events = [];
+        const blocks = raw.split('\n\n').filter(b => b.trim());
+        for (const block of blocks) {
+            const lines = block.split('\n');
+            let eventType = 'message';
+            let data = '';
+            for (const line of lines) {
+                if (line.startsWith('event: ')) eventType = line.slice(7);
+                if (line.startsWith('data: ')) data = line.slice(6);
+            }
+            if (data) events.push({ event: eventType, data: JSON.parse(data) });
+        }
+        return events;
+    }
+
+    function makeSSE(data) {
+        return `data: ${JSON.stringify(data)}\n\n`;
+    }
+
+    async function transform(chunks, ctx) {
+        const input = Readable.from(chunks);
+        const output = await collectStream(
+            input.pipe(createAnthropicStreamTransformer('gpt-4', 10, ctx))
+        );
+        return parseSSEEvents(output);
+    }
+
+    it('空输入流也先发 message_start，再以 end_turn 结束', async () => {
+        const events = await transform([]);
+        const types = events.map(e => e.event);
+        assert.ok(types.includes('message_start'));
+        assert.ok(types.includes('message_delta'));
+        assert.ok(types.includes('message_stop'));
+        assert.ok(types.indexOf('message_start') < types.indexOf('message_delta'));
+        const msgDelta = events.find(e => e.event === 'message_delta');
+        assert.equal(msgDelta.data.delta.stop_reason, 'end_turn');
+    });
+
+    it('只有 choices:[] + usage chunk 时也发 message_start 并用 usage 回补 message_delta', async () => {
+        const events = await transform([
+            makeSSE({
+                choices: [],
+                usage: {
+                    prompt_tokens: 100,
+                    completion_tokens: 20,
+                    prompt_tokens_details: { cached_tokens: 30 },
+                },
+            }),
+            'data: [DONE]\n\n',
+        ]);
+        const types = events.map(e => e.event);
+        assert.equal(types[0], 'message_start');
+        const msgDelta = events.find(e => e.event === 'message_delta');
+        assert.equal(msgDelta.data.usage.input_tokens, 70);
+        assert.equal(msgDelta.data.usage.cache_read_input_tokens, 30);
+        assert.equal(msgDelta.data.usage.output_tokens, 20);
+    });
+
+    it('流内 data: {"error":...} 输出 event: error 且不发 message_delta/message_stop', async () => {
+        const events = await transform([
+            'data: {"error":{"message":"boom","type":"server_error"}}\n\n',
+        ]);
+        const errEvent = events.find(e => e.event === 'error');
+        assert.ok(errEvent, 'should have event: error');
+        assert.equal(errEvent.data.error.message, 'boom');
+        assert.equal(errEvent.data.error.type, 'api_error');
+        const types = events.map(e => e.event);
+        assert.ok(!types.includes('message_delta'));
+        assert.ok(!types.includes('message_stop'));
+    });
+
+    it('event: error 行同样输出 event: error 且无 message_delta/message_stop', async () => {
+        const events = await transform([
+            'event: error\ndata: {"error":{"message":"e2e"}}\n\n',
+        ]);
+        const errEvent = events.find(e => e.event === 'error');
+        assert.ok(errEvent, 'should have event: error');
+        assert.equal(errEvent.data.error.message, 'e2e');
+        assert.equal(errEvent.data.error.type, 'api_error');
+        const types = events.map(e => e.event);
+        assert.ok(!types.includes('message_delta'));
+        assert.ok(!types.includes('message_stop'));
+    });
+
+    it('finish_reason: stop 且此前有 tool_calls delta → stop_reason 为 tool_use', async () => {
+        const events = await transform([
+            makeSSE({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', function: { name: 'get_weather', arguments: '{}' } }] } }] }),
+            makeSSE({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+        ]);
+        const msgDelta = events.find(e => e.event === 'message_delta');
+        assert.equal(msgDelta.data.delta.stop_reason, 'tool_use');
+    });
+
+    it('finish_reason: function_call → stop_reason 为 tool_use', async () => {
+        const events = await transform([
+            makeSSE({ choices: [{ delta: {}, finish_reason: 'function_call' }] }),
+        ]);
+        const msgDelta = events.find(e => e.event === 'message_delta');
+        assert.equal(msgDelta.data.delta.stop_reason, 'tool_use');
+    });
+
+    it('无 finish_reason、有 tool_calls、EOF → stop_reason 为 tool_use', async () => {
+        const events = await transform([
+            makeSSE({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', function: { name: 'get_weather', arguments: '{}' } }] } }] }),
+        ]);
+        const msgDelta = events.find(e => e.event === 'message_delta');
+        assert.equal(msgDelta.data.delta.stop_reason, 'tool_use');
+    });
+
+    it('tool_calls delta 无 id 时生成 toolu_ 前缀 id', async () => {
+        const events = await transform([
+            makeSSE({ choices: [{ delta: { tool_calls: [{ index: 0, function: { name: 'get_weather', arguments: '{}' } }] } }] }),
+            makeSSE({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] }),
+        ]);
+        const blockStart = events.find(e => e.event === 'content_block_start' && e.data.content_block.type === 'tool_use');
+        assert.match(blockStart.data.content_block.id, /^toolu_/);
+    });
+
+    it('thinking content_block_start 带空 signature', async () => {
+        const events = await transform([
+            makeSSE({ choices: [{ delta: { reasoning_content: 'Think' } }] }),
+            makeSSE({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+        ]);
+        const blockStart = events.find(e => e.event === 'content_block_start' && e.data.content_block.type === 'thinking');
+        assert.deepEqual(blockStart.data.content_block, { type: 'thinking', thinking: '', signature: '' });
+    });
+
+    it('ctx.toolNameMap 还原流式 tool_use 名称', async () => {
+        const ctx = { toolNameMap: new Map([['get_weather_abc', 'get weather!']]) };
+        const events = await transform([
+            makeSSE({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', function: { name: 'get_weather_abc', arguments: '{}' } }] } }] }),
+            makeSSE({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] }),
+        ], ctx);
+        const blockStart = events.find(e => e.event === 'content_block_start' && e.data.content_block.type === 'tool_use');
+        assert.equal(blockStart.data.content_block.name, 'get weather!');
+    });
+});
