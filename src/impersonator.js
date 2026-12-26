@@ -193,6 +193,17 @@ function applyNewConfig(next) {
         .filter(ep => oldAuth.has(ep.path) && oldAuth.get(ep.path) !== authState(ep))
         .map(ep => ep.path);
     if (authChanged.length) console.log(`[${new Date().toISOString()}] 鉴权变更: ${authChanged.join(' ')}`);
+    // 别名指向变更审计:旧别名(path -> alias_target)与新配置比较,指向发生变化的旧别名端点留痕
+    const aliasTargetOf = (eps) => new Map(eps
+        .filter(ep => typeof ep.alias_target === 'string' && ep.alias_target !== '')
+        .map(ep => [ep.path, ep.alias_target]));
+    const oldAliasTargets = aliasTargetOf(config.endpoints);
+    const newAliasTargets = aliasTargetOf(next.endpoints);
+    const newPathSet = new Set(next.endpoints.map(ep => ep.path));
+    const aliasChanged = [...oldAliasTargets]
+        .filter(([p, t]) => newPathSet.has(p) && newAliasTargets.get(p) !== t)
+        .map(([p, t]) => `${p} ${t} -> ${newAliasTargets.has(p) ? newAliasTargets.get(p) : '(非别名)'}`);
+    if (aliasChanged.length) console.log(`[${new Date().toISOString()}] 别名指向变更: ${aliasChanged.join(', ')}`);
     const prevHolidayRaw = config.holidaySource.raw; // 换源比对基准:须在赋值前捕获旧快照 raw
     config = next; // 单次赋值原子替换;在途请求持旧快照跑完,新请求用新配置
     revCounter++; // 新配置代数生效;上面的失败路径不经过此处,rev 保持不变

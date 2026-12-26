@@ -6,9 +6,12 @@
 //   2. 别名委托目标 mappings:target_model 改写生效,入口 path 剥离按别名;
 //   3. 免鉴权别名:无 inbound 配置任何人可敲,委托 /alt 的映射;
 //   4. 改指向:手改文件 + POST /_admin/api/endpoints/reload 即时生效;坏别名配置 reload 500 保旧;
+//      改指向成功时输出别名指向变更审计日志;
 //   5. PUT 保存链:等价默认放行、实质覆盖 400 保旧、经 PUT 切换指向生效;
 //   6. 高峰窗口共享:别名请求被目标窗口 429;按目标绑定键 once 赦免后经别名放行;
-//   7. 抓包:endpoint=入口 path,resolvedAliasTarget=目标 path;X-Capture-Endpoint-Protocol 取目标协议。
+//   7. 抓包:endpoint=入口 path,resolvedAliasTarget=目标 path;X-Capture-Endpoint-Protocol 取目标协议;
+//   8. 日志观测字段取入口鉴权状态(/keyed 入口有鉴权不记 Token;/gate 入口无鉴权记 Token);
+//   9. 别名 + 映射协议覆盖叠加:经 /danth 访问命中 /anth 的 target_protocol 映射转 Responses。
 //
 // 怎么跑(确切命令):
 //   TZ=Asia/Shanghai bun test --timeout 60000 tests/integration/alias-integration.test.js
@@ -30,6 +33,11 @@ const CHAT_OK = {
     choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
     usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
 };
+const RESP_OK = {
+    id: 'resp_1', object: 'response', model: 'up-resp-model', status: 'completed',
+    output: [{ id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok', annotations: [] }] }],
+    usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+};
 
 // 初始端点集:path 两两无前缀关系(首中匹配语义下不许有遮蔽;勿改成 /door2 这类)
 const initialEndpoints = () => [
@@ -44,9 +52,12 @@ const initialEndpoints = () => [
     },
     { path: '/door', alias_target: '/real', stripPathPrefix: true, inboundApiKey: 'door-key-12345678' },
     { path: '/gate', alias_target: '/alt', stripPathPrefix: true },
+    // 别名有鉴权、目标无鉴权:用于区分日志 Token 判定取入口还是目标(/alt 无 inbound)
+    { path: '/keyed', alias_target: '/alt', stripPathPrefix: true, inboundApiKey: 'door-key-12345678' },
     {
         path: '/anth', protocol: 'anthropic-compat', stripPathPrefix: true, default_backend: 'up',
         inboundApiKey: 'real-key-12345678',
+        mappings: [{ pattern: '^resp-', target_protocol: 'openai-responses' }],
     },
     { path: '/danth', alias_target: '/anth', stripPathPrefix: true, inboundApiKey: 'door-key-12345678' },
     {
@@ -98,6 +109,7 @@ describe('端点别名路由委托', () => {
 
         mock = await h.startMockUpstream([
             { method: 'POST', pathPrefix: '/v1/chat/completions', body: CHAT_OK },
+            { method: 'POST', pathPrefix: '/v1/responses', body: RESP_OK },
         ]);
         svc = await h.startService({
             mock, portBase: 29399, label: 'alias-integration',
@@ -138,6 +150,10 @@ describe('端点别名路由委托', () => {
     });
 
     it('别名委托目标 mappings:target_model 改写生效(入口 path 剥离按别名)', async () => {
+        mock.reset();
+        const res = await post('/door/v1/chat/completions', 'm-1', { 'x-api-key': 'door-key-12345678' });
+        assert.equal(res.status, 200);
+        await res.text();
         const up = lastUpstream();
         assert.equal(up.path, '/v1/chat/completions', '上游路径应按别名 /door 剥离前缀');
         assert.equal(JSON.parse(up.body).model, 'rewritten-real', '应命中目标 /real 的映射 target_model');
@@ -160,6 +176,9 @@ describe('端点别名路由委托', () => {
         let r = await adminFetch('POST', '/_admin/api/endpoints/reload');
         assert.equal(r.status, 200);
         await r.text();
+        await h.waitFor(() => {
+            if (!svc.stdout().includes('别名指向变更: /door /real -> /alt')) throw new Error('尚无别名指向变更日志');
+        }, 5000, '别名指向变更审计日志(/door /real -> /alt)');
         let p = await post('/door/v1/chat/completions', 'm-1', { 'x-api-key': 'door-key-12345678' });
         assert.equal(p.status, 200);
         await p.text();
@@ -186,6 +205,46 @@ describe('端点别名路由委托', () => {
         assert.equal(p.status, 200);
         await p.text();
         assert.equal(JSON.parse(lastUpstream().body).model, 'rewritten-real');
+        await h.waitFor(() => {
+            if (!svc.stdout().includes('别名指向变更: /door /alt -> /real')) throw new Error('尚无别名指向变更日志(回 /real)');
+        }, 5000, '别名指向变更审计日志(/door /alt -> /real)');
+    });
+
+    it('日志观测:Token 记录判定取入口鉴权状态', async () => {
+        mock.reset();
+        const gateBefore = svc.stdout().split('\n').filter(l => l.includes('入口: /gate')).length;
+        const keyed = await post('/keyed/v1/chat/completions', 'm-1', { 'x-api-key': 'door-key-12345678' });
+        assert.equal(keyed.status, 200);
+        await keyed.text();
+        const gate = await post('/gate/v1/chat/completions', 'm-1', { authorization: 'Bearer some-token-123456' });
+        assert.equal(gate.status, 200);
+        await gate.text();
+        let keyedLine = null, gateLine = null;
+        await h.waitFor(() => {
+            const lines = svc.stdout().split('\n');
+            keyedLine = lines.find(l => l.includes('入口: /keyed') && l.includes('模型映射:')) || null;
+            const gateLines = lines.filter(l => l.includes('入口: /gate') && l.includes('模型映射:'));
+            gateLine = gateLines.length > gateBefore ? gateLines[gateLines.length - 1] : null;
+            if (!keyedLine || !gateLine) throw new Error('模型映射日志尚未出现');
+        }, 10000, '/keyed 与 /gate 模型映射日志');
+        assert.ok(!keyedLine.includes('Token:'), '入口有鉴权不应记 Token（若误用目标 /alt 的无鉴权状态会记 Token）');
+        assert.ok(gateLine.includes('Token:'), '入口无鉴权应记 Token');
+    });
+
+    it('别名 + 映射协议覆盖叠加:经 /danth 命中 /anth 的 target_protocol 映射转 Responses', async () => {
+        mock.reset();
+        const res = await fetch(`${svc.baseUrl}/danth/v1/messages`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-api-key': 'door-key-12345678' },
+            body: JSON.stringify({ model: 'resp-1', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] }),
+        });
+        assert.equal(res.status, 200);
+        await res.text();
+        const up = lastUpstream();
+        assert.equal(up.path, '/v1/responses', '目标 /anth 的映射覆盖应把 /messages 转 /responses');
+        const sent = JSON.parse(up.body);
+        assert.ok(Array.isArray(sent.input), 'Responses 转换请求体应有 input');
+        assert.equal(sent.model, 'resp-1', '无 target_model 应保留原名');
     });
 
     it('PUT 保存链:等价默认放行、实质覆盖 400 保旧、经 PUT 切换指向生效', async () => {
