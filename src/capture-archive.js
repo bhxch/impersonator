@@ -87,7 +87,7 @@ function cacheSet(key, value) {
 
 // 归档条目字段（轻量元数据：绝不携带 header 数组与 body 全文）
 const ENTRY_FIELDS = [
-    't', 'id', 'method', 'path', 'endpoint', 'backend',
+    't', 'id', 'method', 'path', 'endpoint', 'backend', 'resolvedAliasTarget',
     'modelRequested', 'modelFinal', 'status', 'protocolConverted', 'stream', 'durationMs',
     'requestBodyBytes', 'responseBodyBytes', 'upstreamRequestBodyBytes', 'clientResponseBodyBytes',
     'requestBodyTruncated', 'responseBodyTruncated', 'clientResponseBodyTruncated',

@@ -50,7 +50,7 @@ function writeCapture(dir, name, records) {
 // 快路径命中时 body 一字节不 parse。
 const REC = (i, over = {}) => Object.assign({
     v: 1, t: `2026-12-06T00:00:0${i}.000Z`, id: i, method: 'POST', path: `/p${i}`,
-    endpoint: '/e', backend: 'b', modelRequested: 'm1', modelFinal: 'm2',
+    endpoint: '/e', backend: 'b', resolvedAliasTarget: null, modelRequested: 'm1', modelFinal: 'm2',
     status: 200, protocolConverted: false, stream: false, durationMs: 10,
     requestBodyTruncated: false, responseBodyTruncated: false,
     requestBodyBytes: 2, responseBodyBytes: 3, upstreamRequestBodyBytes: 0,
@@ -106,7 +106,7 @@ test('openArchive 扫出全部记录的轻量元数据', async () => {
 
 test('条目只带轻量元数据: 不含 header 数组与 body 原文', async () => {
     const dir = mkDir();
-    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1)]);
+    await writeCapture(dir, 'capture-20261206-001.zst', [REC(1, { resolvedAliasTarget: '/t' })]);
     const r = await archive.openArchive(dir, 'capture-20261206-001.zst', {});
     const e = r.entries[0];
     assert.strictEqual(e.requestBody, undefined);
@@ -118,6 +118,7 @@ test('条目只带轻量元数据: 不含 header 数组与 body 原文', async (
     assert.strictEqual(e.path, '/p1');
     assert.strictEqual(e.endpoint, '/e');
     assert.strictEqual(e.backend, 'b');
+    assert.strictEqual(e.resolvedAliasTarget, '/t');
     assert.strictEqual(e.modelRequested, 'm1');
     assert.strictEqual(e.modelFinal, 'm2');
     assert.strictEqual(e.protocolConverted, false);

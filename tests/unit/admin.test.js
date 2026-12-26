@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('fs');
 const path = require('path');
 const admin = require('../../src/admin');
+const peakMod = require('../../src/peak');
 
 describe('maskTokenForDisplay', () => {
     it('空值返回 null（页面标注"未配置"）', () => {
@@ -365,6 +366,18 @@ describe('resolvePlayground', () => {
         assert.equal(r3.protocolOverride, null);
     });
 
+    it('passthrough 端点带 target_protocol 映射:覆盖不生效,protocolOverride 与 conversionTarget 均为 null', () => {
+        const localEndpoints = [{
+            path: '/pass-ovr', default_backend: 'glm-b', protocol: 'passthrough',
+            mappings: [{ pattern: 'resp', target_backend: 'glm-b', target_protocol: 'openai-responses', regex: /resp/ }],
+        }];
+        const r = admin.resolvePlayground(BACKENDS, localEndpoints, '/pass-ovr', 'resp-x');
+        assert.equal(r.matched, true);
+        assert.equal(r.protocolOverride, null);
+        assert.equal(r.conversionTarget, null);
+        assert.equal(r.protocolConversion, false);
+    });
+
     it('映射缺 target_backend 回退 default_backend(修复配置合法但运行期必 502)', () => {
         const localEndpoints = [{
             path: '/fb', default_backend: 'glm-b', protocol: 'anthropic-compat',
@@ -400,6 +413,35 @@ describe('resolvePlayground', () => {
         const direct = admin.resolvePlayground(BACKENDS, localEndpoints, '/real', 'claude-opus-4');
         assert.equal(direct.viaAlias, false);
         assert.equal(direct.resolvedTargetPath, null);
+    });
+
+    it('别名 + peakCtx:按目标端点窗口判定,绑定键与 label 取目标 path', () => {
+        const PEAK_DAY = { tz: null, windows: [{ startMin: 0, endMin: 1440 }], windowsRaw: [] };
+        const peakBackends = { 'glm-b': { target: 'x', protocol: 'openai', _peak: null } };
+        const endpoints = [
+            { path: '/real', default_backend: 'glm-b', protocol: 'anthropic-compat', _peak: PEAK_DAY, mappings: [] },
+            { path: '/door', alias_target: '/real', stripPathPrefix: true },
+        ];
+        const exempt = new Map();
+        const ctx = { exemptLookup: k => exempt.get(k) || 0, nowMs: 1750000000000 };
+        const blocked = admin.resolvePlayground(peakBackends, endpoints, '/door', 'm', ctx);
+        assert.equal(blocked.viaAlias, true);
+        assert.equal(blocked.resolvedTargetPath, '/real');
+        assert.equal(blocked.peak.blocked, true);
+        assert.equal(blocked.peak.level, 'endpoint');
+        assert.equal(blocked.peak.key, peakMod.bindingKey('endpoint', '/real'), '别名共享目标绑定键');
+        assert.equal(blocked.peak.label, '/real', 'label 取目标端点 path');
+        // 按目标绑定键赦免后经别名放行
+        exempt.set(peakMod.bindingKey('endpoint', '/real'), ctx.nowMs + 60000);
+        const passed = admin.resolvePlayground(peakBackends, endpoints, '/door', 'm', ctx);
+        assert.equal(passed.peak.blocked, false);
+        assert.equal(passed.peak.key, peakMod.bindingKey('endpoint', '/real'));
+        assert.equal(passed.peak.exemptUntil, ctx.nowMs + 60000);
+    });
+
+    it('别名 alias_target 目标缺失:返回 ENDPOINT_NOT_FOUND', () => {
+        const onlyAlias = [{ path: '/door', alias_target: '/missing' }];
+        assert.deepEqual(admin.resolvePlayground(BACKENDS, onlyAlias, '/door', 'x'), { error: 'ENDPOINT_NOT_FOUND' });
     });
 });
 

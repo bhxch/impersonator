@@ -265,8 +265,20 @@ function buildPeakBindings(BACKENDS, ENDPOINTS, peakBackendSource, peakOverridde
 
 /**
  * playground 映射解析结果（只读预览，不发真实请求）。
+ *
+ * 别名解析：入口端点带 alias_target 时先按全等匹配解析目标端点（配置期已校验，目标缺失
+ * 时返回 { error: 'ENDPOINT_NOT_FOUND' }）；行为字段（mappings / default_backend / protocol /
+ * peak）一律取目标端点模拟，与热路径委托一致。返回对象保留入口信息：
+ *   - endpoint: { path: 入口（别名）path, protocol: 生效协议（别名时取目标端点） }
+ *   - viaAlias: 是否经别名委托；resolvedTargetPath: 目标端点 path（直连为 null）
+ * 映射解析：resolveMapping 按目标端点 mappings 顺序首中；命中映射缺 target_backend 时回退
+ * 目标端点 default_backend（修复此前必 502）。
+ * protocolOverride：命中映射的 target_protocol（缺省 null）；仅入口生效协议为
+ * anthropic-compat 时输出（passthrough 端点不转换，映射覆盖不生效，恒 null）。
  * peakCtx = {exemptLookup, holidayLookup, nowMs} 缺省时结果.peak 恒 null（无判定）；有则按「当前
- * 时刻发起 POST」模拟细到粗三链（holidayLookup 供 holiday:'cn' 绑定的休息日过滤，与热路径同源）：
+ * 时刻发起 POST」模拟细到粗三链（holidayLookup 供 holiday:'cn' 绑定的休息日过滤，与热路径同源）。
+ * 候选三元组（mapping → endpoint → backend）的绑定键取目标端点 path——别名与直连目标共享
+ * 同一套高峰窗口（别名请求按目标窗口 blocked 判定）：
  * peak = null（无生效 peak 在窗）| {blocked, level, key, label, exemptUntil}——
  * blocked=true 即真实 POST 会被 429；blocked=false 即会被赦免放行，exemptUntil 为该层赦免截止。
  */
@@ -320,7 +332,8 @@ function resolvePlayground(BACKENDS, ENDPOINTS, endpointPath, model, peakCtx) {
         finalModel: (mapping && mapping.target_model) ? mapping.target_model : (model || ''),
         protocolConversion: convTarget !== null,
         conversionTarget: convTarget || null,
-        protocolOverride: (mapping && mapping.target_protocol) || null,
+        // 映射覆盖仅对 anthropic-compat 端点生效(conversionTarget 同判据):passthrough 端点恒 null
+        protocolOverride: ep.protocol === 'anthropic-compat' ? ((mapping && mapping.target_protocol) || null) : null,
         viaAlias: resolvedTargetPath !== null,
         resolvedTargetPath,
         peak: peakVerdict,
