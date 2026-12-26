@@ -43,9 +43,10 @@ describe('reshapeWhitelist', () => {
         assert.equal(out[0].mappings[0].target_protocol, 'responses');
     });
     it('别名端点:alias_target 白名单保留,继承类杂字段剥离', () => {
-        const out = store.reshapeWhitelist([{ path: '/door', alias_target: '/real', inboundApiKey: 'k', mappings: [] }]);
+        const out = store.reshapeWhitelist([{ path: '/door', alias_target: '/real', inboundApiKey: 'k', mappings: [], evil: 1 }]);
         assert.equal(out[0].alias_target, '/real');
         assert.deepEqual(out[0].mappings, []);
+        assert.ok(!('evil' in out[0]), '非白名单字段应被剥离');
     });
 });
 

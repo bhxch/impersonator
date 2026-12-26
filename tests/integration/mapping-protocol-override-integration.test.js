@@ -6,16 +6,19 @@
 //   2. 映射 target_protocol=responses 且缺 target_backend → 回退 default_backend,译成 Responses;
 //   3. 映射 target_protocol=anthropic → 不转换,原样直传 /v1/messages;
 //   4. 映射切后端(up2,protocol=openai)+ target_protocol=responses → 映射级覆盖胜出;
-//   5. 端点无 default_backend 且映射缺 target_backend → 仍 502 Backend not configured(回退不兜底此类)。
+//   5. 端点无 default_backend 且映射缺 target_backend → 仍 502 Backend not configured(回退不兜底此类);
+//   6. needsBody 映射盲钉:defaultConverts=false(anthropic 后端)但带 target_protocol 映射仍由
+//      hasMappings 兜住 needsBody 并触发转换;同端点未命中覆盖映射时按 anthropic 后端原样直传。
 //
 // 怎么跑(确切命令):
 //   TZ=Asia/Shanghai bun test tests/integration/mapping-protocol-override-integration.test.js
 //
-// 端口隔离:本文件独占 29699 起的端口段(bun test 逐文件串行跑,各文件独占一段,端口互不踩)。
+// 端口隔离:本文件使用 29699 起的端口段(与 capture-api 测试顺序复用;bun test 逐文件串行跑)。
 
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const h = require('../helpers/mock-harness');
+const PORT_BASE = 29699;
 
 const CHAT_OK = { id: 'chatcmpl-1', object: 'chat.completion', created: 1, model: 'up-chat-model',
     choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
@@ -39,10 +42,11 @@ describe('映射级 target_protocol 覆盖 + target_backend 回退', () => {
             { method: 'POST', pathPrefix: '/v1/messages', body: NATIVE_OK },
         ]);
         svc = await h.startService({
-            mock, portBase: 29699, label: 'mapping-protocol-override',
+            mock, portBase: PORT_BASE, label: 'mapping-protocol-override',
             backends: {
                 up: { target: mock.baseUrl, protocol: 'openai' },
                 up2: { target: mock.baseUrl, protocol: 'openai' },
+                anth: { target: mock.baseUrl, protocol: 'anthropic' },
             },
             endpoints: [{
                 // 无 default_backend + 映射缺 target_backend:仍应 502(修复回退不兜底此类)
@@ -57,6 +61,11 @@ describe('映射级 target_protocol 覆盖 + target_backend 回退', () => {
                     { pattern: '^native-', target_protocol: 'anthropic' },
                     { pattern: '^switch-', target_backend: 'up2', target_protocol: 'responses' },
                 ],
+            }, {
+                // anthropic 后端:defaultConverts(映射盲)=false,但带 target_protocol 映射的端点
+                // 必有 mappings → needsBody 由 hasMappings 兜住,映射覆盖仍触发转换
+                path: '/xanth', protocol: 'anthropic-compat', stripPathPrefix: true, default_backend: 'anth',
+                mappings: [{ pattern: '^toresp-', target_protocol: 'openai-responses' }],
             }],
         });
     });
@@ -131,5 +140,28 @@ describe('映射级 target_protocol 覆盖 + target_backend 回退', () => {
         assert.equal(res.status, 502);
         const body = await res.json();
         assert.deepEqual(body, { error: 'Backend not configured' });
+        assert.equal(mock.requests().length, 0, '502 应本地短路,不得转发上游');
+    });
+
+    it('needsBody 映射盲钉:defaultConverts=false 时映射覆盖仍经 hasMappings 触发转换', async () => {
+        mock.reset();
+        const res = await post('toresp-1', '/xanth');
+        assert.equal(res.status, 200);
+        const up = lastUpstream();
+        assert.equal(up.path, '/v1/responses', '映射覆盖应触发 Responses 转换(needsBody 由 hasMappings 兜住)');
+        const sent = JSON.parse(up.body);
+        assert.ok(Array.isArray(sent.input), 'Responses 转换请求体应有 input');
+        await res.text();
+    });
+
+    it('同端点未命中覆盖映射:anthropic 后端不转换,原样直传 /v1/messages', async () => {
+        mock.reset();
+        const res = await post('plain-1', '/xanth');
+        assert.equal(res.status, 200);
+        const up = lastUpstream();
+        assert.equal(up.path, '/v1/messages', 'anthropic 后端不转换,路径不改写');
+        const sent = JSON.parse(up.body);
+        assert.equal(sent.model, 'plain-1');
+        await res.text();
     });
 });

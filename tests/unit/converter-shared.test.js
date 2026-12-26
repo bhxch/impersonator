@@ -21,6 +21,7 @@ describe('conversionTarget', () => {
         assert.equal(conversionTarget(ep, { protocol: 'openai' }, { target_protocol: 'anthropic' }), null);
         assert.equal(conversionTarget(ep, { protocol: 'openai' }, { pattern: 'x' }), 'chat');
         assert.equal(conversionTarget(ep, { protocol: 'openai' }, null), 'chat');
+        assert.equal(conversionTarget(ep, null, { target_protocol: 'openai' }), null, '缺后端配置仍直接 null');
         assert.equal(conversionTarget({ protocol: 'passthrough' }, { protocol: 'openai' }, { target_protocol: 'openai-responses' }), null);
     });
 });
