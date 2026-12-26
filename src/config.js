@@ -234,6 +234,9 @@ function buildConfig(env) {
         if (typeof ep.alias_target !== 'string') {
             throw new Error(`端点 [${ep.path}] alias_target 须为字符串`);
         }
+        // 别名 default_backend 空串等价缺省(与校验放行口径一致):归一为 delete,
+        // 避免后续既有后端引用检查以「引用了未定义的后端 []」误拒载。非别名端点保持既有行为
+        if (ep.default_backend === '') delete ep.default_backend;
         const overrides = [];
         if (ep.protocol != null) {
             const normalized = Object.hasOwn(PROTOCOL_ALIASES, ep.protocol)

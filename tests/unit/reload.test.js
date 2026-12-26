@@ -276,6 +276,8 @@ describe('buildConfig', () => {
                 { pattern: 'b', target_backend: 'api', target_protocol: null },
                 { pattern: 'c', target_backend: 'api', target_protocol: 'anthropic' },
                 { pattern: 'd', target_backend: 'api' },
+                { pattern: 'e', target_backend: 'api', target_protocol: 'openai' },
+                { pattern: 'f', target_backend: 'api', target_protocol: 'openai-responses' },
             ] }]),
         });
         const ms = cfg.endpoints[0].mappings;
@@ -283,11 +285,13 @@ describe('buildConfig', () => {
         assert.ok(!('target_protocol' in ms[1]), 'null 视为缺省并移除键');
         assert.equal(ms[2].target_protocol, 'anthropic');
         assert.ok(!('target_protocol' in ms[3]));
+        assert.equal(ms[4].target_protocol, 'openai', '规范值 openai 原样通过');
+        assert.equal(ms[5].target_protocol, 'openai-responses', '规范值 openai-responses 原样通过');
         assert.throws(() => config.buildConfig({
             BACKENDS: JSON.stringify({ api: { target: 'https://api.example.com/v1/' } }),
             ENDPOINTS: JSON.stringify([{ path: '/x', default_backend: 'api', mappings: [
                 { pattern: 'a', target_backend: 'api', target_protocol: 'gemini' }] }]),
-        }), /target_protocol 取值无效/);
+        }), (e) => e.message === '端点 [/x] 映射 [a] target_protocol 取值无效: gemini');
     });
     it('别名端点:等价默认字段放行,实质覆盖按原始输入拒载', () => {
         const ok = config.buildConfig({
@@ -297,10 +301,16 @@ describe('buildConfig', () => {
                 { path: '/a', alias_target: '/real' },
                 { path: '/b', alias_target: '/real', protocol: 'passthrough', mappings: [], default_backend: null, responseModel: 'upstream', peak: null, maxRetryAfter: null },
                 { path: '/c', alias_target: '/real', stripPathPrefix: true },
+                // default_backend 空串等价缺省:归一为 delete,不触发「引用了未定义的后端 []」
+                { path: '/d', alias_target: '/real', default_backend: '' },
+                // 历史拼写 protocol:'openai' 等价 passthrough,别名校验应放行
+                { path: '/e', alias_target: '/real', protocol: 'openai' },
             ]),
         });
-        assert.equal(ok.endpoints.length, 4);
+        assert.equal(ok.endpoints.length, 6);
         assert.equal(ok.endpoints[1].alias_target, '/real');
+        assert.ok(!('default_backend' in ok.endpoints[4]), '别名 default_backend 空串应归一为缺席');
+        assert.equal(ok.endpoints[5].protocol, 'passthrough');
         const mk = (aliasEp) => config.buildConfig({
             BACKENDS: JSON.stringify({ api: { target: 'https://api.example.com/v1/' } }),
             ENDPOINTS: JSON.stringify([{ path: '/real', default_backend: 'api' }, aliasEp]),
