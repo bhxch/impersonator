@@ -40,7 +40,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 - `openai-responses`（配置别名 `responses`）：Anthropic Messages ↔ OpenAI Responses，路径 `/messages` → `/responses`
 - `anthropic`：Anthropic 原生透传，不转换
 
-映射级 `target_protocol` 可取值 `openai` / `responses`（归一为 `openai-responses`）/ `anthropic`，非法值配置校验拒载，缺省 = 跟随后端 `protocol`；只影响命中该映射的请求。取 `anthropic` 时该映射不转换、原样直传（路径不改写、转换头不清理），与「anthropic-compat 端点 + anthropic 后端」行为一致。该覆盖仅在端点 `anthropic-compat` 时生效——`passthrough` 端点仍零转换。
+映射级 `target_protocol` 可取值 `openai` / `openai-responses`（输入简写 `responses` 自动归一）/ `anthropic`，非法值配置校验拒载，缺省 = 跟随后端 `protocol`；只影响命中该映射的请求。取 `anthropic` 时该映射不转换、原样直传（路径不改写、转换头不清理），与「anthropic-compat 端点 + anthropic 后端」行为一致。该覆盖仅在端点 `anthropic-compat` 时生效——`passthrough` 端点仍零转换。
 
 映射缺 `target_backend` 时现回退到端点 `default_backend`（此前这类配置合法但运行期必 502）；两者皆空时仍 502 `Backend not configured`。回退对全部缺 `target_backend` 的映射生效（不限于带 `target_protocol` 的映射），Playground 同口径。
 
@@ -65,7 +65,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 - **入站鉴权自治**：别名的 `inboundBearer` / `inboundApiKey` 独立于目标端点，未配置即免鉴权（按 path 命中，任何能访问服务的人均可敲）。⚠️ 安全提示：对外暴露时请给别名配置入站凭据，或确保其仅内网可达；切换目标端点不会改变别名自身的入站钥匙
 - **共享高峰窗口**：别名不另开高峰窗口池——经别名访问命中的端点级与映射级 peak 绑定键均取**目标端点 path**，与直连目标共享同一窗口（赦免互通）
 - **运行时改指向**：① 手改 `ENDPOINTS_FILE` 后 `systemctl reload impersonator`（SIGHUP）或调 `POST /_admin/api/endpoints/reload`（需 sudo 提权）；② 管理页端点列表中别名卡片的下拉「切换别名目标端点」→ 点工具栏「保存」（走现有 PUT 保存链）。两种方式均对后续请求立即生效
-- **观测**：日志的 `入口:` 与 Token 记录条件、抓包 `endpoint` 标签均取**别名（入口）path**（记录客户端实际敲的门）；抓包记录另带 `resolvedAliasTarget`（目标端点 path，直连为 `null`）；抓包大 body 页的 `X-Capture-Endpoint-Protocol` 取目标端点协议
+- **观测**：日志的 `入口:` 字段与抓包 `endpoint` 标签均取**别名（入口）path**（记录客户端实际敲的门）；日志的 Token 是否记录取决于入口端点是否配置入站凭据（未配置才记 Token，与目标端点无关）；抓包记录另带 `resolvedAliasTarget`（目标端点 path，直连为 `null`）；抓包大 body 页的 `X-Capture-Endpoint-Protocol` 取目标端点协议
 
 ## 管理页面
 
