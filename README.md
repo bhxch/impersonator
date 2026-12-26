@@ -14,6 +14,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 - 一台机器上不同会话可同时使用不同映射，互不干扰，无需来回切换配置
 - 模型映射与协议转换（Anthropic↔OpenAI Chat / Anthropic↔OpenAI Responses）均在网关侧完成，客户端无感
 - 端点级 `responseModel` 选项可控制响应中的模型名透传上游真实名（默认）还是回写客户端请求名，直连与协议转换均支持
+- 端点别名（`alias_target`）让多个入口共享同一份端点配置、运行时可切换指向；映射级 `target_protocol` 可为单个映射覆盖协议转换目标
 - 内嵌管理控制台 `/_admin`：脱敏查看后端/端点配置，Playground 预览模型映射解析，可选口令保护；可选 sudo 模式解锁网页端点编辑与定时抓包，另有日志与请求流实时视图，以及落盘抓包结果的归档浏览
 
 端点与映射的具体配置见 `impersonator.env.example`，多会话多端点的使用实践见
@@ -33,11 +34,15 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 
 ## 协议转换
 
-端点为 `anthropic-compat` 时，网关按命中后端（含经模型映射切换到的后端）的 `backend.protocol` 决定转换目标：
+端点为 `anthropic-compat` 时，网关按**生效协议**决定转换目标：缺省取命中后端（含经模型映射切换到的后端）的 `backend.protocol`，映射声明了 `target_protocol` 时以映射为准（优先级：映射 `target_protocol` > 后端 `protocol`）：
 
 - `openai`（默认）：Anthropic Messages ↔ OpenAI Chat Completions，路径 `/messages` → `/chat/completions`
 - `openai-responses`（配置别名 `responses`）：Anthropic Messages ↔ OpenAI Responses，路径 `/messages` → `/responses`
 - `anthropic`：Anthropic 原生透传，不转换
+
+映射级 `target_protocol` 可取值 `openai` / `responses`（归一为 `openai-responses`）/ `anthropic`，非法值配置校验拒载，缺省 = 跟随后端 `protocol`；只影响命中该映射的请求。取 `anthropic` 时该映射不转换、原样直传（路径不改写、转换头不清理），与「anthropic-compat 端点 + anthropic 后端」行为一致。该覆盖仅在端点 `anthropic-compat` 时生效——`passthrough` 端点仍零转换。
+
+映射缺 `target_backend` 时现回退到端点 `default_backend`（此前这类配置合法但运行期必 502）；两者皆空时仍 502 `Backend not configured`。回退对全部缺 `target_backend` 的映射生效（不限于带 `target_protocol` 的映射），Playground 同口径。
 
 非流式 JSON、SSE 流与错误体均转回 Anthropic 形态；`count_tokens` 在转换端点本地估算；`responseModel: requested`、模型映射、高峰闸门、抓包与管理面照常工作。两种转换的出站请求均将 `x-api-key` 改写为 `Authorization: Bearer`（已有 `Authorization` 时保留之并删除 `x-api-key`），并清理 Anthropic 专属及 SDK 特征头（`anthropic-version`、`anthropic-beta`、`x-stainless-*` 等）。Responses 响应侧对第三方网关常见的简化事件流做宽容解析（缺 `response.created`、仅 `output_text.delta`、仅 `output_item.done`/`response.completed` 带完整 output、`[DONE]` 收尾、缺 usage 等均可处理）。
 
@@ -50,6 +55,17 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 - Anthropic server / built-in tools 跳过（不映射为 Responses 内置工具）；上游 function 工具名被清洗时在响应中还原原名
 - 未知 output item 类型、未知消息块类型忽略不报错
 - 第三方网关若对 `reasoning.summary`、`text.format`、`store` 等标准字段不兼容，属该网关实现差异，网关不做自动降级重试
+
+## 端点别名（alias_target）
+
+端点配置加 `alias_target`（值 = 目标端点 path，全等匹配）即成为别名端点——它是**薄指针**，不复制配置：命中别名的请求在运行期解析到目标端点，除入口 path、入站鉴权与观测字段外，行为与直连目标端点完全一致。目标必须是非别名端点，禁止别名链与环（指向自身同样拒绝）；引用完整性在配置期校验，失败会拒绝启动/重载并保留旧配置；别名 path 与其它端点 path 呈前缀重叠时仅告警（路由按数组顺序首中，靠前者优先）。
+
+- **可配字段**：仅 `path`、`alias_target`、`stripPathPrefix`、`inboundBearer`、`inboundApiKey`。其余行为字段（`protocol`、`mappings`、`default_backend`、`responseModel`、`peak`、`maxRetryAfter`）全部继承目标端点；别名上声明其**实质覆盖值会被配置校验拒载**，等价缺省值（如 `protocol: "passthrough"`、`mappings: []`、`default_backend`/`peak`/`maxRetryAfter` 缺省或为 null、`responseModel: "upstream"`）放行（兼容管理页往返序列化）
+- **行为继承**：protocol 模式、mappings、default_backend、responseModel、peak 与 maxRetryAfter 均取目标端点；**路径剥离按别名自身 path** 与 `stripPathPrefix` 执行（默认 false）。别名与映射级协议覆盖（`target_protocol`）可叠加：经别名访问与直连目标端点行为一致
+- **入站鉴权自治**：别名的 `inboundBearer` / `inboundApiKey` 独立于目标端点，未配置即免鉴权（按 path 命中，任何能访问服务的人均可敲）。⚠️ 安全提示：对外暴露时请给别名配置入站凭据，或确保其仅内网可达；切换目标端点不会改变别名自身的入站钥匙
+- **共享高峰窗口**：别名不另开高峰窗口池——经别名访问命中的端点级与映射级 peak 绑定键均取**目标端点 path**，与直连目标共享同一窗口（赦免互通）
+- **运行时改指向**：① 手改 `ENDPOINTS_FILE` 后 `systemctl reload impersonator`（SIGHUP）或调 `POST /_admin/api/endpoints/reload`（需 sudo 提权）；② 管理页端点列表中别名卡片的下拉「切换别名目标端点」→ 点工具栏「保存」（走现有 PUT 保存链）。两种方式均对后续请求立即生效
+- **观测**：日志的 `入口:` 与 Token 记录条件、抓包 `endpoint` 标签均取**别名（入口）path**（记录客户端实际敲的门）；抓包记录另带 `resolvedAliasTarget`（目标端点 path，直连为 `null`）；抓包大 body 页的 `X-Capture-Endpoint-Protocol` 取目标端点协议
 
 ## 管理页面
 
@@ -65,7 +81,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 
 - **配置查看**：后端表格与端点卡片，所有 token 类字段（`apiKey` / `inboundBearer` / `inboundApiKey`）脱敏展示，完整值永不出服务端；`backend.target` 中的内嵌凭据同样被剥离
 - **折叠交互**：「后端」「高峰时段」两个区块的标题行带折叠钮，整块收起只留标题（折叠态记浏览器 localStorage，跨刷新保留）；「端点」标题行带「折叠全部 / 展开全部」，一键开合所有端点卡片（与卡片自身的折叠钮共享同一份按 path 的记忆；筛选激活时端点一律展开，此时两钮禁用）
-- **Playground**：选择端点、输入模型名，预览映射解析结果（命中的 pattern、目标后端、最终模型名、是否协议转换），不发真实请求，解析逻辑与代理行为一致
+- **Playground**：选择端点（含别名端点，结果给出「经别名 → /目标」委托链）、输入模型名，预览映射解析结果（命中的 pattern、目标后端、最终模型名、是否协议转换；映射 `target_protocol` 覆盖生效时标注「映射覆盖」），不发真实请求，解析逻辑与代理行为一致
 - **访问保护**：`ADMIN_PASSWORD`（可选）——配置后所有管理 API 需口令登录，JWT 会话（7 天，HttpOnly Cookie，作用域 `Path=/_admin`）；不配置则页面完全开放，**仅建议纯内网使用，经反向代理对外暴露时务必配置强口令**。登录失败有限流（同源 15 分钟内连败 5 次锁 5 分钟）。`ADMIN_COOKIE_SECURE=true` 可为会话 Cookie 加 `Secure` 标志（前置 TLS 反代时）
 
 注意：运行期必须随 `src/` 一并部署的有两处——`public/admin.html`（页面本体，主程序从自身所在 `src/` 的同级 `public/` 读取；缺失时管理页面不可用，启动与访问时有日志提示，代理功能不受影响）与 `src/viewer/`（浏览器与 node **共用**的纯逻辑模块：JSON 增量扫描器 / SSE 组装器 / 族解析器，管理台经 `/_admin/viewer/<name>.js` 加载；缺失时页面的族专用视图、SSE 组装与大 body 增量扫描不可用）。管理台 CSP 相应放宽一档为 `script-src 'unsafe-inline' 'self'`——`'self'` 只放行本服务自己提供的同源模块，页面仍不引用任何外部 CDN。端点 `path` 以 `/_admin` 开头会与管理页面冲突，属配置错误。
@@ -75,7 +91,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 配置 `SUDO_PASSWORD`（独立于查看用的 `ADMIN_PASSWORD`，建议取不同值）后，管理页面解锁写能力；未配置则维持只读，所有写接口一律 403：
 
 - **提权**：写操作前需输入 sudo 口令提权（`POST /_admin/api/sudo`），会话 15 分钟（HttpOnly Cookie，独立于登录会话），过期重新提权；提权失败与登录共享同一套 IP 限流。`ADMIN_PASSWORD` 未配置（页面开放）时写接口同样被 sudo 口令挡住——写权限有且只有这一把钥匙
-- **端点网页编辑**：新增/编辑端点与映射、按 pattern / target_model 查找替换与批量改目标后端的批量操作；端点卡片可折叠（按 path 记忆），端点与映射行可拖拽排序（鼠标拖动手柄，触屏长按后拖动；顺序写入保存链，↑/↓ 按钮保留）；保存经完整校验（凭据含掩码形态值、重复 path、坏正则、引用缺失均 400 拒绝）后 0660 原子写 `ENDPOINTS_FILE` 并热重载，全程审计日志；乐观锁（rev）防并发覆盖，过期提交返回 409 并附最新 rev
+- **端点网页编辑**：新增/编辑端点与映射、按 pattern / target_model 查找替换与批量改目标后端的批量操作；端点卡片可折叠（按 path 记忆），端点与映射行可拖拽排序（鼠标拖动手柄，触屏长按后拖动；顺序写入保存链，↑/↓ 按钮保留）；保存经完整校验（凭据含掩码形态值、重复 path、坏正则、引用缺失均 400 拒绝）后 0660 原子写 `ENDPOINTS_FILE` 并热重载，全程审计日志；乐观锁（rev）防并发覆盖，过期提交返回 409 并附最新 rev；别名端点卡片带「别名 → 目标 path」徽标与「切换别名目标端点」下拉（改完点「保存」生效），新建/编辑端点模态可选 `alias_target`（留空 = 普通端点），映射编辑器带「协议覆盖」下拉（跟随后端 / openai / openai-responses / anthropic）；保存校验同时覆盖别名可配字段与引用完整性
 - **重载配置**：工具栏「重载配置」按钮（`POST /_admin/api/endpoints/reload`）仅重读 `ENDPOINTS_FILE` 并热重载，env 层维持原认知（systemd 等托管启动下进程 env 已固化，不必也不应重读 env 文件层）——agent/脚本直接修改配置 JSON 后调它即可免 SIGHUP 生效；重载前全量校验（JSON 语法 → 配置规则），失败保旧并返回首个具体错误，页面有未保存更改时先确认丢弃
 - **抓包开关**：见下方[抓包](#抓包)章节
 
@@ -88,6 +104,8 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 - **后端**：`BACKENDS[id].peak`（env 配置）或 `ENDPOINTS_FILE` 的 `backendPeaks` 区段（文件配置）——该后端的消费请求在窗内拒答
 - **端点**：`endpoint.peak`——该入口的消费请求在窗内拒答
 - **映射**：`mapping.peak`——仅命中该映射的请求在窗内拒答
+
+经别名端点访问时，端点级与映射级绑定键均取**目标端点 path**，与直连目标共享同一高峰窗口（赦免互通）；别名自身不可配置 peak。
 
 配置形态 `{ "tz": "Asia/Shanghai", "windows": [{ "start": "08:30", "end": "00:30" }] }`：`tz` 可选（缺省服务器本地时区）；`HH:MM` 严格两位 24 小时制（拒 `8:30` / `24:00`）；窗口 1..16 个、**按溢出延伸后**两两不重叠（相邻不算）；`start` 不得等于 `end`，`start > end` 即跨午夜窗。全天拒答用双窗表达：`00:00–12:00` + `12:00–00:00`（须配 `"spillMin": 0`，任何溢出都会使延伸重叠）。
 
@@ -150,7 +168,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 - **落盘**：zstd 压缩滚动写入 `<CAPTURE_DIR>/capture-YYYYMMDD-NNN.zst`（单文件默认 100MB 滚动、跨天亦滚动），`CAPTURE_KEEP_DAYS`（默认 7 天）过期自动清理；`CAPTURE_MAX_BODY` 默认 `-1` 不截断（完整收集各侧报文），显式设正值（`[1024, 104857600]` 字节）则截断单侧报文并标记。落盘文件要在归档浏览页看，且**正在写的那个文件读不出内容**（压缩帧未收尾，详见下方「归档浏览页」一节）
 - **内存上界**：落盘写队列最多暂存 64 条未落盘记录（超限丢新记录并告警一次）。单条记录最多**四侧** body 并存：请求体 / 响应体 / 客户端响应体三侧受 `CAPTURE_MAX_BODY` 约束（默认 `-1` 不截断，完整驻留），而**上游请求体不截断**（存的是协议转换后的完整 body，量级受入站读体的 100MB 上限约束）。默认不截断时没有固定内存上界（随实际流量增长）；**需要上界时显式设 `CAPTURE_MAX_BODY` 为正字节数**：协议转换部署下单条最坏 ≈ 3 × `CAPTURE_MAX_BODY` + 100MB，队列最坏 ≈ 64 × (3 × `CAPTURE_MAX_BODY` + 100MB)（设为 1MB 时约 6.6GB；100MB 时约 25.6GB）——调大前先掂量内存预算。直连部署无客户端侧与上游请求体，仅在显式设 `CAPTURE_MAX_BODY` 为正值时成立，最坏 ≈ 64 × 2 × `CAPTURE_MAX_BODY`
 - **目录**：`CAPTURE_DIR` 建议默认 `/var/tmp/impersonator`；路径尾段恰为 `impersonator` 即视为专属目录直接使用，否则视为共享父目录、自动使用其下 `impersonator/` 子目录；目录不存在时自动创建（权限 0700）
-- **记录内容**：每条记录带 `captureFile`（落盘文件名，归档页按它定位）与三侧 body（请求体 / 上游请求体 / 响应体）。协议转换（Anthropic↔OpenAI Chat / Responses）或模型名改写时**额外记录一份客户端实际收到的响应体** `clientResponseBody`，在归档页的记录详情里作为独立 body 段列出，可与上游原始字节上下对照，看出转换改了什么；直连未改写时不重复记录（客户端字节 == 上游字节）。**各侧 body 记录的是按 `Content-Encoding` 解码后的明文**（页面/归档搜索/SSE 组装直接可用）；解码失败降级存原始字节并记 `*DecodeError` 字段；`CAPTURE_MAX_BODY` 截断按解码后字节计，默认 `-1` 不限时（带需解码编码的 body 防压缩炸弹硬上限 100MB）
+- **记录内容**：每条记录带 `captureFile`（落盘文件名，归档页按它定位）、`endpoint`（入口 path，经别名访问记别名 path）与 `resolvedAliasTarget`（别名目标端点 path，直连为 `null`）以及三侧 body（请求体 / 上游请求体 / 响应体）。协议转换（Anthropic↔OpenAI Chat / Responses）或模型名改写时**额外记录一份客户端实际收到的响应体** `clientResponseBody`，在归档页的记录详情里作为独立 body 段列出，可与上游原始字节上下对照，看出转换改了什么；直连未改写时不重复记录（客户端字节 == 上游字节）。**各侧 body 记录的是按 `Content-Encoding` 解码后的明文**（页面/归档搜索/SSE 组装直接可用）；解码失败降级存原始字节并记 `*DecodeError` 字段；`CAPTURE_MAX_BODY` 截断按解码后字节计，默认 `-1` 不限时（带需解码编码的 body 防压缩炸弹硬上限 100MB）
 - ⚠️ **隐私警告**：抓包含完整对话报文与 header（`authorization` / `cookie` 等凭据类值已掩码，报文正文原样落盘），目录权限 700 root 属主——仅 root 可读，排查完及时停止窗口并清理文件
 
 ### 归档浏览页（`/_admin/archive`）
@@ -241,6 +259,8 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 | `tests/integration/proxy-api-integration.test.js` | 代理转发契约面集成测试（走 mock 上游：错误码 / 出站头 / 路径拼装 / 模型识别 / 响应改写） |
 | `tests/integration/proxy-function-integration.test.js` | 代理转发功能测试（走 mock 上游：协议转换端到端 / 凭据生命周期 / 大响应体往返） |
 | `tests/integration/proxy-responses-integration.test.js` | openai-responses 后端协议转换端到端集成测试（走 mock 上游：非流式/流式全链 / 错误体 / 出口形态 / Chat 回归） |
+| `tests/integration/mapping-protocol-override-integration.test.js` | 映射级 target_protocol 覆盖与 target_backend 回退集成测试（走 mock 上游） |
+| `tests/integration/alias-integration.test.js` | 端点别名委托集成测试（鉴权 / 剥离 / 映射 / 高峰共享 / 改指向 / 抓包） |
 | `tests/integration/admin-api-integration.test.js` | 管理 API 契约面集成测试（逐路由 × 鉴权分级 × 参数校验矩阵） |
 | `tests/integration/capture-api-integration.test.js` | 抓包与归档 API 契约面集成测试（筛选 / 分页 / 路径穿越 / 协议信号头） |
 | `tests/integration/peak-api-integration.test.js` | 高峰闸门与赦免契约面集成测试（三层绑定 / 赦免 / 撤销 / bindings 呈现） |
