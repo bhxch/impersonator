@@ -44,7 +44,7 @@
 - Produces: `EP_FIELDS` 末尾含 `'disabled'`；`MAP_FIELDS` 末尾含 `'disabled'`。
 - Produces: `buildSanitizedConfig(...).endpoints[*].disabled: boolean`、`.mappings[*].disabled: boolean`（恒 `!!` 布尔）。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `tests/unit/reload.test.js` 的 `describe('buildConfig')` 内追加:
 
@@ -101,12 +101,12 @@ it('disabled 字段按布尔回显（缺省 false、true 原样）', () => {
 });
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `TZ=Asia/Shanghai bun test --timeout 60000 tests/unit/reload.test.js tests/unit/endpoints-store.test.js tests/unit/admin.test.js`
 Expected: FAIL（`disabled` 未被校验/白名单/回显）
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 `src/config.js`：
 - 在别名校验段之前（`const isAlias = ...` 之前）加入端点校验:
@@ -130,12 +130,12 @@ if (m.disabled !== undefined && typeof m.disabled !== 'boolean') {
 - `src/endpoints-store.js`：`EP_FIELDS` 末尾追加 `'disabled'`，`MAP_FIELDS` 末尾追加 `'disabled'`。
 - `src/admin.js` `buildSanitizedConfig`：端点输出对象加 `disabled: !!ep.disabled`；映射输出对象加 `disabled: !!m.disabled`。
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `TZ=Asia/Shanghai bun test --timeout 60000 tests/unit/reload.test.js tests/unit/endpoints-store.test.js tests/unit/admin.test.js`
 Expected: PASS
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add src/config.js src/endpoints-store.js src/admin.js tests/unit/reload.test.js tests/unit/endpoints-store.test.js tests/unit/admin.test.js
@@ -157,7 +157,7 @@ git commit -m "feat(config): 端点与映射新增 disabled 字段校验与白�
 - Produces: `resolveMapping(endpoint, modelName)` 跳过 truthy `disabled` 的映射，继续匹配后续启用映射。
 - Produces: 新集成测试文件 `tests/integration/disable-integration.test.js` 的夹具（后续 Task 3/4 复用），端口段 `PORT_BASE = 29899`。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `tests/unit/admin.test.js` 新 `describe('resolveMapping')`:
 
@@ -257,12 +257,12 @@ it('别名自身禁用与别名目标禁用均 404 Endpoint disabled', async () 
 });
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `TZ=Asia/Shanghai bun test --timeout 60000 tests/unit/admin.test.js tests/integration/disable-integration.test.js`
 Expected: FAIL（目前禁用端点会照常转发/落向后继端点；禁用映射仍被命中）
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 `src/impersonator.js`：
 - 在 `if (!entryEndpoint) { ... return; }` 之后、别名解析注释之前加:
@@ -288,12 +288,12 @@ Expected: FAIL（目前禁用端点会照常转发/落向后继端点；禁用�
 - `hasMappings` 改为: `const hasMappings = Array.isArray(endpoint.mappings) && endpoint.mappings.some(m => !m.disabled);`
 - `src/admin.js` `resolveMapping` 循环首行加 `if (m.disabled) continue;`。
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `TZ=Asia/Shanghai bun test --timeout 60000 tests/unit/admin.test.js tests/integration/disable-integration.test.js`
 Expected: PASS
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add src/impersonator.js src/admin.js tests/unit/admin.test.js tests/integration/disable-integration.test.js
@@ -314,7 +314,7 @@ git commit -m "feat(proxy): 禁用端点拒答与禁用映射跳过解析"
 - Produces: `resolvePlayground` 对禁用入口或禁用别名目标返回 `{ error: 'ENDPOINT_DISABLED' }`；`/_admin/api/resolve` 对 `ENDPOINT_DISABLED` 返回 404。
 - Produces: `buildPeakBindings` 跳过禁用端点（含其所有映射 peak）与禁用映射；`findBindingPeak` 对禁用端点/映射返回 null。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `tests/unit/admin.test.js`：
 - `describe('resolvePlayground')` 内追:
@@ -399,12 +399,12 @@ it('peak.bindings 不列禁用端点/映射；禁用绑定 once 赦免 404', asy
 });
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `TZ=Asia/Shanghai bun test --timeout 60000 tests/unit/admin.test.js tests/integration/disable-integration.test.js`
 Expected: FAIL（resolvePlayground 不返回 ENDPOINT_DISABLED；禁用绑定仍出现在 peak.bindings；resolve API 非 404）
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 `src/admin.js`：
 - `buildPeakBindings` 的 `for (const ep of ENDPOINTS)` 内首行加 `if (ep.disabled) continue;`；内层 `for (const m of ep.mappings || [])` 内首行加 `if (m.disabled) continue;`（同时跳过禁用端点的全部映射 peak）。
@@ -418,12 +418,12 @@ Expected: FAIL（resolvePlayground 不返回 ENDPOINT_DISABLED；禁用绑定仍
 if (result.error === 'ENDPOINT_NOT_FOUND' || result.error === 'ENDPOINT_DISABLED') return adminJson(res, 404, result);
 ```
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `TZ=Asia/Shanghai bun test --timeout 60000 tests/unit/admin.test.js tests/integration/disable-integration.test.js`
 Expected: PASS
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add src/admin.js src/impersonator.js tests/unit/admin.test.js tests/integration/disable-integration.test.js
@@ -445,7 +445,7 @@ git commit -m "feat(admin): Playground 与高峰绑定按禁用口径处理"
   - 映射：`映射 <path> :: <pattern> <启用|禁用>-><启用|禁用>`
   - 仅比较新旧两边都存在的端点 path；映射按 `(端点 path, pattern)` 配对（重复 pattern 按出现次序一一配对）。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 在 `tests/integration/disable-integration.test.js` 追加（每个改写文件用例在 `finally` 写回 `initialEndpoints()` 并 `POST /_admin/api/endpoints/reload` 恢复）：
 
@@ -563,24 +563,24 @@ it('禁用带 peak 的端点后：绑定消失且既有赦免被 liveKeys 清理
 });
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `TZ=Asia/Shanghai bun test --timeout 60000 tests/integration/disable-integration.test.js`
 Expected: FAIL（无 `禁用状态变更` 日志；其余 reload/PUT/清理行为此时应已可通过）
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 `src/impersonator.js` `applyNewConfig(next)`：在别名指向变更审计日志块之后、`const prevHolidayRaw = ...` 之前，计算禁用状态变化并输出日志：
 - 用旧 `config.endpoints` 建 `path -> ep` 映射；遍历 `next.endpoints`，仅处理两边都存在的 path：`!!prev.disabled !== !!ep.disabled` 时 push `端点 ${ep.path} ${prev.disabled ? '禁用' : '启用'}->${ep.disabled ? '禁用' : '启用'}`。
 - 两边都有 mappings 数组时，按 `(pattern, 该 pattern 在各自数组中的第 n 次出现)` 配对；配对到的旧/新映射 `!!disabled` 不同则 push `映射 ${ep.path} :: ${m.pattern} ${旧状态}->${新状态}`。
 - 有变化时输出 `console.log(`[${new Date().toISOString()}] 禁用状态变更: ${changes.join(', ')}`);`。
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `TZ=Asia/Shanghai bun test --timeout 60000 tests/integration/disable-integration.test.js`
 Expected: PASS
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add src/impersonator.js tests/integration/disable-integration.test.js
@@ -601,7 +601,7 @@ git commit -m "feat(reload): 记录禁用状态变更审计并补重载/保存�
 - Produces: `buildPayload()` 端点（别名/普通）与每个映射均带 `disabled: !!...`。
 - Produces: 端点编辑器 `disabled` 复选框，`applyEndpointForm(idx, pathInput, aliasSel, protoSel, stripCb, rmSel, mraInput, dbSel, credBearer, credKey, peakCtl, disabledCb)` 新签名；映射编辑器 `disabled` 复选框；别名模式下端点 `disabled` 复选框仍可见可用。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 新建 `tests/e2e/specs/admin-disable.spec.js`（`test.describe.configure({ mode: 'serial' })`；`cardOf` 按 `h3.endpoint-path` 精确匹配；`afterAll` 仿 `admin-alias-protocol.spec.js`：用 `creds` 登录+提权 → GET config → 过滤掉 `path.startsWith('/e2e-disable')` 的端点 → PUT 清理）：
 
@@ -660,12 +660,12 @@ test('编辑器 disabled 复选框：新建端点/映射落盘往返，改其他
 });
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cd tests/e2e && bunx playwright test specs/admin-disable.spec.js`
 Expected: FAIL（编辑表单没有 `disabled` 复选框；保存后 `disabled` 未落盘）
 
-- [ ] **Step 3: 实现 `public/admin.html`**
+- [x] **Step 3: 实现 `public/admin.html`**
 
 - `normalizeMap` 返回对象加 `disabled: !!m.disabled`（固定键序，放 `peak` 之后）。
 - `normalizeEp` 别名分支返回对象加 `disabled: !!e.disabled`；普通分支返回对象加 `disabled: !!e.disabled`。
@@ -674,12 +674,12 @@ Expected: FAIL（编辑表单没有 `disabled` 复选框；保存后 `disabled` 
 - `applyEndpointForm` 签名末尾加 `disabledCb`：别名分支 `normalizeEp({ ..., disabled: disabledCb.checked })`；普通分支同样加 `disabled: disabledCb.checked`。
 - `openMappingEditor`：创建 `disabledCb` 复选框（初始 `mapIdx !== null && !!m.disabled`），`formRow('disabled（禁用该映射：解析时跳过，继续后续映射或兜底 default_backend）', disabledCb)` 追加到表单；`normalizeMap({ ..., disabled: disabledCb.checked })`。
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `cd tests/e2e && bunx playwright test specs/admin-disable.spec.js`
 Expected: PASS
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add public/admin.html tests/e2e/specs/admin-disable.spec.js
@@ -700,7 +700,7 @@ git commit -m "feat(admin): 端点/映射编辑器与保存链支持 disabled �
 - Produces: 编辑模式切换按钮文案 `禁用`/`启用`，aria-label 精确为 `禁用端点 <path>` / `启用端点 <path>` / `禁用映射 <pattern>` / `启用映射 <pattern>`；点击只翻转 `working` 对应 `disabled` 并 `rerender()`（不落盘，仍需保存）。
 - Produces: Playground 端点下拉对有效禁用选项（自身禁用或别名目标禁用）追加 `（已禁用）` 后缀；`doResolve` 404 且 `data.error === 'ENDPOINT_DISABLED'` 时错误文案 `端点已禁用`，否则沿用 `端点不存在`。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 在 `tests/e2e/specs/admin-disable.spec.js` 追加（依赖前一个用例留下的 `/e2e-disable`：端点禁用 true、映射 `^e2e-off-` 禁用 true）：
 
@@ -789,12 +789,12 @@ test('别名目标禁用显示与 Playground 禁用标注/错误', async ({ page
 });
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cd tests/e2e && bunx playwright test specs/admin-disable.spec.js`
 Expected: FAIL（无禁用徽标/切换按钮；Playground 无 `（已禁用）` 标注与错误文案）
 
-- [ ] **Step 3: 实现 `public/admin.html`**
+- [x] **Step 3: 实现 `public/admin.html`**
 
 - 加助手（放在 `isAliasEp` 附近）：`aliasTargetDisabled(ep, list)`（`isAliasEp(ep)` 时在 `list || working` 找 `alias_target` 对应端点并返回 `!!target.disabled`）与 `epEffectiveDisabled(ep, list)`（`!!ep.disabled || aliasTargetDisabled(ep, list)`）。
 - `renderEndpointsRead` 与 `renderEndpointsEdit`：`headLeft` 的 `h3.endpoint-path` 之后按状态追加徽标（`ep.disabled` → `badge('已禁用', 'badge-warn')`；否则 `aliasTargetDisabled(ep, list)` → `badge('目标端点已禁用', 'badge-warn')`）；有效禁用时卡片加置灰 class。
@@ -811,12 +811,12 @@ if (res.status === 404) {
 }
 ```
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `cd tests/e2e && bunx playwright test specs/admin-disable.spec.js`
 Expected: PASS
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add public/admin.html tests/e2e/specs/admin-disable.spec.js
@@ -834,7 +834,7 @@ git commit -m "feat(admin): 展示端点/映射禁用状态并提供快捷切换
 **Interfaces:**
 - 无代码接口变化。
 
-- [ ] **Step 1: 更新文档**
+- [x] **Step 1: 更新文档**
 
 - `README.md` / `README.en.md`：
   - 端点字段与映射字段说明补充 `disabled`（布尔、缺省启用、非布尔拒载）；语义写清：禁用端点请求 404 `Endpoint disabled`、不向后匹配其他端点；禁用映射跳过解析、全部不命中回退 `default_backend`；全映射禁用等价无 mappings；别名自身与目标禁用规则；三条 reload/保存路径生效；管理页徽标/切换/复选框与 Playground 标注/错误；禁用绑定从高峰面板移除并在重新启用后不恢复赦免。
@@ -844,19 +844,19 @@ git commit -m "feat(admin): 展示端点/映射禁用状态并提供快捷切换
 - `impersonator.env.example` 端点配置组注释：`alias_target` 可配字段补 `disabled`；加 `disabled` 端点/映射选项说明与示例。
 - 设计文档状态行 `状态：待批准` 改为 `状态：已批准`。
 
-- [ ] **Step 2: 确认文档变更**
+- [x] **Step 2: 确认文档变更**
 
 Run: `rg -n "disabled" README.md README.en.md impersonator.env.example docs/superpowers/specs/2026-12-27-endpoint-mapping-disable-design.md`
 Expected: 四个文件均命中相关说明
 
-- [ ] **Step 3: 提交**
+- [x] **Step 3: 提交**
 
 ```bash
 git add README.md README.en.md impersonator.env.example docs/superpowers/specs/2026-12-27-endpoint-mapping-disable-design.md
 git commit -m "docs: 补充端点与映射禁用字段说明"
 ```
 
-- [ ] **Step 4: 全量回归**
+- [x] **Step 4: 全量回归**
 
 Run: `TZ=Asia/Shanghai bun test --timeout 60000 tests/unit tests/integration`
 Expected: 全部 PASS
