@@ -293,6 +293,34 @@ describe('buildConfig', () => {
                 { pattern: 'a', target_backend: 'api', target_protocol: 'gemini' }] }]),
         }), (e) => e.message === '端点 [/x] 映射 [a] target_protocol 取值无效: gemini');
     });
+    it('端点/映射 disabled 字段:布尔通过、缺省不物化、非布尔拒载、禁用项仍校验', () => {
+        const cfg = config.buildConfig({
+            BACKENDS: JSON.stringify({ api: { target: 'https://api.example.com/v1/' } }),
+            ENDPOINTS: JSON.stringify([
+                { path: '/x', default_backend: 'api', disabled: true, mappings: [
+                    { pattern: 'a', target_backend: 'api', disabled: false },
+                    { pattern: 'b', target_backend: 'api', disabled: true },
+                ] },
+                { path: '/y', default_backend: 'api', mappings: [{ pattern: 'p', target_backend: 'api' }] },
+                { path: '/z', alias_target: '/x', disabled: true },
+            ]),
+        });
+        assert.equal(cfg.endpoints[0].disabled, true);
+        assert.equal(cfg.endpoints[0].mappings[0].disabled, false);
+        assert.equal(cfg.endpoints[0].mappings[1].disabled, true);
+        assert.ok(!('disabled' in cfg.endpoints[1]), '缺省不得物化 disabled');
+        assert.ok(!('disabled' in cfg.endpoints[1].mappings[0]));
+        assert.equal(cfg.endpoints[2].disabled, true, '别名端点允许 disabled');
+        const base = { BACKENDS: JSON.stringify({ api: { target: 'https://api.example.com/v1/' } }) };
+        for (const bad of ['true', 1, null, {}]) {
+            assert.throws(() => config.buildConfig({ ...base, ENDPOINTS: JSON.stringify([{ path: '/x', default_backend: 'api', disabled: bad }]) }),
+                (e) => e.message === '端点 [/x] disabled 须为布尔值');
+            assert.throws(() => config.buildConfig({ ...base, ENDPOINTS: JSON.stringify([{ path: '/x', default_backend: 'api', mappings: [{ pattern: 'p', target_backend: 'api', disabled: bad }] }]) }),
+                (e) => e.message === '端点 [/x] 映射 [p] disabled 须为布尔值');
+        }
+        assert.throws(() => config.buildConfig({ ...base, ENDPOINTS: JSON.stringify([{ path: '/x', default_backend: 'api', mappings: [{ pattern: '(', disabled: true }] }]) }), /正则编译失败/);
+        assert.throws(() => config.buildConfig({ ...base, ENDPOINTS: JSON.stringify([{ path: '/x', default_backend: 'api', mappings: [{ pattern: 'p', target_backend: 'missing', disabled: true }] }]) }), /未定义的后端 \[missing\]/);
+    });
     it('别名端点:等价默认字段放行,实质覆盖按原始输入拒载', () => {
         const ok = config.buildConfig({
             BACKENDS: JSON.stringify({ api: { target: 'https://api.example.com/v1/' } }),

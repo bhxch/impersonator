@@ -200,12 +200,14 @@ function buildSanitizedConfig(BACKENDS, ENDPOINTS) {
             inboundBearer: maskTokenForDisplay(ep.inboundBearer),
             inboundApiKey: maskTokenForDisplay(ep.inboundApiKey),
             peak: displayPeak(ep._peak),
+            disabled: !!ep.disabled,
             mappings: (ep.mappings || []).map(m => ({
                 pattern: m.pattern,
                 target_backend: m.target_backend || null,
                 target_model: m.target_model || null,
                 target_protocol: m.target_protocol || null,
                 peak: displayPeak(m._peak),
+                disabled: !!m.disabled,
             })),
         })),
     };

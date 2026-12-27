@@ -185,7 +185,18 @@ describe('buildSanitizedConfig', () => {
         assert.equal(ep.inboundBearer, 'inbo...2345'); // 前4+后4（既有掩码规则）
         assert.equal(ep.inboundApiKey, '***'); // 短值（≤2 字符）：整体掩码，不回显原字符
         assert.equal(ep.maxRetryAfter, 5); // 端点级 maxRetryAfter 进白名单
-        assert.deepEqual(ep.mappings, [{ pattern: 'opus', target_backend: 'fixed-key', target_model: 'glm-5.3-flash', target_protocol: null, peak: null }]);
+        assert.deepEqual(ep.mappings, [{ pattern: 'opus', target_backend: 'fixed-key', target_model: 'glm-5.3-flash', target_protocol: null, peak: null, disabled: false }]);
+    });
+
+    it('disabled 字段按布尔回显（缺省 false、true 原样）', () => {
+        const eps = [
+            { path: '/off', protocol: 'passthrough', disabled: true, mappings: [{ pattern: 'p', disabled: true, regex: /p/ }] },
+            { path: '/on', protocol: 'passthrough' },
+        ];
+        const out = admin.buildSanitizedConfig(BACKENDS, eps).endpoints;
+        assert.equal(out[0].disabled, true);
+        assert.equal(out[0].mappings[0].disabled, true);
+        assert.equal(out[1].disabled, false);
     });
 
     it('端点别名与映射协议覆盖字段输出', () => {

@@ -8,8 +8,8 @@ const crypto = require('crypto');
 // 端点白名单字段：落盘唯一形态，其余（含 matchPath 等提交期标记）一律剥离；
 // peak（端点/映射级高峰窗口）属三层绑定中下两级，随端点与映射透传落盘
 const EP_FIELDS = ['path', 'alias_target', 'protocol', 'stripPathPrefix', 'responseModel', 'maxRetryAfter',
-    'default_backend', 'inboundBearer', 'inboundApiKey', 'peak', 'mappings'];
-const MAP_FIELDS = ['pattern', 'target_backend', 'target_model', 'target_protocol', 'peak'];
+    'default_backend', 'inboundBearer', 'inboundApiKey', 'peak', 'mappings', 'disabled'];
+const MAP_FIELDS = ['pattern', 'target_backend', 'target_model', 'target_protocol', 'peak', 'disabled'];
 
 // 乐观锁失败文案：saveChain 的 409 对象与路由快速路径共用单一出处（防字面漂移）
 const REV_STALE_ERROR = '配置已被其他保存更新，请刷新后重试';

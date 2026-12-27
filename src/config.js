@@ -225,6 +225,12 @@ function buildConfig(env) {
             ? BACKEND_PROTOCOL_ALIASES[protocol]
             : protocol;
     });
+    // 端点禁用标记校验：disabled 只接受布尔（键缺席 = 启用，不物化默认）
+    endpoints.forEach(ep => {
+        if (ep.disabled !== undefined && typeof ep.disabled !== 'boolean') {
+            throw new Error(`端点 [${ep.path}] disabled 须为布尔值`);
+        }
+    });
     // 端点别名(alias_target)校验:必须按原始输入、协议归一之前判定(归一后 protocol 一律物化为
     // passthrough/anthropic-compat,无法再区分声明与默认)。别名是薄指针,行为字段继承目标端点:
     // 等价默认值放行,实质覆盖拒载;随后校验引用完整性(目标存在、非别名、非自身)与前缀重叠告警。
@@ -327,6 +333,9 @@ function buildConfig(env) {
     endpoints.forEach(ep => {
         if (ep.mappings) {
             ep.mappings.forEach(m => {
+                if (m.disabled !== undefined && typeof m.disabled !== 'boolean') {
+                    throw new Error(`端点 [${ep.path}] 映射 [${m.pattern}] disabled 须为布尔值`);
+                }
                 m._peak = parsePeakConfig(m.peak, `端点 [${ep.path}] 映射 [${m.pattern}]`);
                 try {
                     m.regex = new RegExp(m.pattern);
