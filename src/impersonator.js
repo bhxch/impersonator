@@ -1444,7 +1444,7 @@ const server = http.createServer(async (req, res) => {
         return;
     }
 
-    if (entryEndpoint.disabled === true) {
+    if (entryEndpoint.disabled) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Endpoint disabled' }));
         return;
@@ -1465,7 +1465,7 @@ const server = http.createServer(async (req, res) => {
         endpoint = aliasTarget;
         resolvedAliasTarget = aliasTarget.path;
     }
-    if (endpoint.disabled === true) {
+    if (endpoint.disabled) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Endpoint disabled' }));
         return;
