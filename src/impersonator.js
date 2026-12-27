@@ -409,10 +409,12 @@ function findBindingPeak(cfg, level, key) {
         return null;
     }
     for (const ep of cfg.endpoints) {
+        if (ep.disabled) continue;
         if (level === 'endpoint') {
             if (ep._peak && peak.bindingKey('endpoint', ep.path) === key) return ep._peak;
         } else {
             for (const m of ep.mappings || []) {
+                if (m.disabled) continue;
                 if (m._peak && peak.bindingKey('mapping', ep.path, m.pattern) === key) return m._peak;
             }
         }
@@ -840,7 +842,7 @@ async function handleAdminRequest(req, res, pathname, cfg) {
                 holidayLookup: d => holidayCal.isOffDay(d),
                 nowMs: Date.now(),
             });
-            if (result.error === 'ENDPOINT_NOT_FOUND') return adminJson(res, 404, result);
+            if (result.error === 'ENDPOINT_NOT_FOUND' || result.error === 'ENDPOINT_DISABLED') return adminJson(res, 404, result);
             return adminJson(res, 200, result);
         }
         // 抓包开关：admin 会话 + sudo。运行时内存态即时生效，不进配置快照不等 reload；

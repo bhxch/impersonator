@@ -154,4 +154,39 @@ describe('端点与映射禁用', () => {
         }
         assert.equal(mock.requests().length, 0);
     });
+
+    it('resolve：禁用端点/别名目标禁用返回 404 ENDPOINT_DISABLED；禁用映射按跳过结果渲染', async () => {
+        const off = await adminFetch('POST', '/_admin/api/resolve', { endpointPath: '/blocked', model: 'x' });
+        assert.equal(off.status, 404);
+        assert.deepEqual(await off.json(), { error: 'ENDPOINT_DISABLED' });
+        const via = await adminFetch('POST', '/_admin/api/resolve', { endpointPath: '/via', model: 'x' });
+        assert.equal(via.status, 404);
+        assert.deepEqual(await via.json(), { error: 'ENDPOINT_DISABLED' });
+        const skipped = await adminFetch('POST', '/_admin/api/resolve', { endpointPath: '/on', model: 'gone' });
+        assert.equal(skipped.status, 200);
+        const sj = await skipped.json();
+        assert.equal(sj.matched, false);
+        assert.equal(sj.finalModel, 'gone');
+        assert.equal(sj.targetBackendId, 'up');
+        const hit = await adminFetch('POST', '/_admin/api/resolve', { endpointPath: '/on', model: 'm-1-hit' });
+        assert.equal(hit.status, 200);
+        const hj = await hit.json();
+        assert.equal(hj.matched, true);
+        assert.equal(hj.pattern, '^m-');
+        assert.equal(hj.finalModel, 'second');
+    });
+
+    it('peak.bindings 不列禁用端点/映射；禁用绑定 once 赦免 404', async () => {
+        const cfg = await (await adminFetch('GET', '/_admin/api/config')).json();
+        const keys = cfg.peak.bindings.map(b => b.key);
+        assert.ok(!keys.includes(peakMod.bindingKey('endpoint', '/peak-off')));
+        assert.ok(!keys.includes(peakMod.bindingKey('mapping', '/peak-off', '^p')));
+        assert.ok(!keys.includes(peakMod.bindingKey('mapping', '/on', '^gone$')));
+        assert.ok(keys.includes(peakMod.bindingKey('endpoint', '/peak-live')));
+        const ex = await adminFetch('POST', '/_admin/api/peak/exempt', {
+            level: 'endpoint', key: peakMod.bindingKey('endpoint', '/peak-off'), mode: 'once',
+        });
+        assert.equal(ex.status, 404);
+        assert.deepEqual(await ex.json(), { error: '未找到该绑定的高峰配置' });
+    });
 });

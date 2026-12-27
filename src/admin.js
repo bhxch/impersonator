@@ -254,10 +254,12 @@ function buildPeakBindings(BACKENDS, ENDPOINTS, peakBackendSource, peakOverridde
         }
     }
     for (const ep of ENDPOINTS) {
+        if (ep.disabled) continue;
         if (ep._peak) {
             out.push(entry('endpoint', peak.bindingKey('endpoint', ep.path), ep.path, epSrc, true, ep._peak));
         }
         for (const m of ep.mappings || []) {
+            if (m.disabled) continue;
             if (m._peak) {
                 out.push(entry('mapping', peak.bindingKey('mapping', ep.path, m.pattern), `${ep.path} :: ${m.pattern}`, epSrc, true, m._peak));
             }
@@ -288,11 +290,13 @@ function buildPeakBindings(BACKENDS, ENDPOINTS, peakBackendSource, peakOverridde
 function resolvePlayground(BACKENDS, ENDPOINTS, endpointPath, model, peakCtx) {
     const entry = ENDPOINTS.find(e => e.path === endpointPath);
     if (!entry) return { error: 'ENDPOINT_NOT_FOUND' };
+    if (entry.disabled) return { error: 'ENDPOINT_DISABLED' };
     let ep = entry;
     let resolvedTargetPath = null;
     if (typeof entry.alias_target === 'string') {
         ep = ENDPOINTS.find(e => e.path === entry.alias_target);
         if (!ep) return { error: 'ENDPOINT_NOT_FOUND' }; // 配置期已校验,理论不可达
+        if (ep.disabled) return { error: 'ENDPOINT_DISABLED' };
         resolvedTargetPath = ep.path;
     }
     const mapping = resolveMapping(ep, model);

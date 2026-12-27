@@ -466,6 +466,27 @@ describe('resolvePlayground', () => {
         const onlyAlias = [{ path: '/door', alias_target: '/missing' }];
         assert.deepEqual(admin.resolvePlayground(BACKENDS, onlyAlias, '/door', 'x'), { error: 'ENDPOINT_NOT_FOUND' });
     });
+
+    it('禁用端点与别名目标禁用返回 ENDPOINT_DISABLED；禁用映射跳过', () => {
+        const eps = [
+            { path: '/off', default_backend: 'glm-b', disabled: true, mappings: [] },
+            { path: '/blocked', default_backend: 'glm-b', disabled: true, mappings: [] },
+            { path: '/via', alias_target: '/blocked' },
+            { path: '/m', default_backend: 'glm-b', protocol: 'passthrough', mappings: [
+                { pattern: 'opus', disabled: true, target_backend: 'ds-b', target_model: 'never', regex: /opus/ },
+                { pattern: 'sonnet', target_backend: 'ds-b', target_model: 'hit', regex: /sonnet/ },
+            ] },
+        ];
+        assert.deepEqual(admin.resolvePlayground(BACKENDS, eps, '/off', 'x'), { error: 'ENDPOINT_DISABLED' });
+        assert.deepEqual(admin.resolvePlayground(BACKENDS, eps, '/via', 'x'), { error: 'ENDPOINT_DISABLED' });
+        const skipped = admin.resolvePlayground(BACKENDS, eps, '/m', 'opus');
+        assert.equal(skipped.matched, false);
+        assert.equal(skipped.targetBackendId, 'glm-b');
+        assert.equal(skipped.finalModel, 'opus');
+        const next = admin.resolvePlayground(BACKENDS, eps, '/m', 'sonnet');
+        assert.equal(next.matched, true);
+        assert.equal(next.finalModel, 'hit');
+    });
 });
 
 describe('buildPeakBindings', () => {
@@ -503,6 +524,20 @@ describe('buildPeakBindings', () => {
         ]);
         assert.ok(!out.find(e => e.level === 'endpoint').label.includes('::'),
             'endpoint 层 label 不得带映射形态后缀');
+    });
+
+    it('禁用端点/映射不列入高峰绑定', () => {
+        const endpoints = [
+            { path: '/off', disabled: true, default_backend: 'glm-b', _peak: PEAK_NULL_TZ,
+              mappings: [{ pattern: 'p', regex: /p/, _peak: PEAK_NULL_TZ }] },
+            { path: '/on', default_backend: 'glm-b', _peak: PEAK_NULL_TZ, mappings: [
+                { pattern: 'off', disabled: true, regex: /off/, _peak: PEAK_NULL_TZ },
+                { pattern: 'live', regex: /live/, _peak: PEAK_NULL_TZ },
+            ] },
+        ];
+        const out = admin.buildPeakBindings(
+            { 'glm-b': { target: 'x', protocol: 'openai', _peak: null } }, endpoints, 'env', null, () => 0, true);
+        assert.deepEqual(out.map(e => [e.level, e.label]), [['endpoint', '/on'], ['mapping', '/on :: live']]);
     });
 });
 
