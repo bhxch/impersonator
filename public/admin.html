@@ -2185,6 +2185,7 @@ try {
             target_model: isNull(m.target_model) ? null : m.target_model,
             target_protocol: isNull(m.target_protocol) ? null : m.target_protocol,
             peak: normalizePeakRaw(m.peak),
+            disabled: !!m.disabled,
         };
     }
 
@@ -2203,6 +2204,7 @@ try {
                 stripPathPrefix: !!e.stripPathPrefix,
                 inboundBearer: isNull(e.inboundBearer) ? null : e.inboundBearer,
                 inboundApiKey: isNull(e.inboundApiKey) ? null : e.inboundApiKey,
+                disabled: !!e.disabled,
             };
         }
         return {
@@ -2216,6 +2218,7 @@ try {
             peak: normalizePeakRaw(e.peak),
             inboundBearer: isNull(e.inboundBearer) ? null : e.inboundBearer,
             inboundApiKey: isNull(e.inboundApiKey) ? null : e.inboundApiKey,
+            disabled: !!e.disabled,
             mappings: (Array.isArray(e.mappings) ? e.mappings : []).map(normalizeMap),
         };
     }
@@ -3086,6 +3089,12 @@ try {
         stripCb.checked = !isNew && !!src.stripPathPrefix;
         editForm.appendChild(formRow('stripPathPrefix（剥离路径前缀）', stripCb));
 
+        var disabledCb = document.createElement('input');
+        disabledCb.type = 'checkbox';
+        disabledCb.checked = !isNew && !!src.disabled;
+        disabledCb.setAttribute('aria-label', '端点 disabled');
+        editForm.appendChild(formRow('disabled（禁用该端点：请求返回 404 Endpoint disabled，不向后匹配其他端点）', disabledCb));
+
         var rmSel = buildSelect(['upstream', 'requested'], isNew ? 'upstream' : (src.responseModel || 'upstream'));
         var rmRow = formRow('responseModel', rmSel);
         editForm.appendChild(rmRow);
@@ -3125,13 +3134,13 @@ try {
 
         editForm.appendChild(buildEditActions());
         editApply = function () {
-            applyEndpointForm(idx, pathInput, aliasSel, protoSel, stripCb, rmSel, mraInput, dbSel, credBearer, credKey, peakCtl);
+            applyEndpointForm(idx, pathInput, aliasSel, protoSel, stripCb, rmSel, mraInput, dbSel, credBearer, credKey, peakCtl, disabledCb);
         };
         editorSnap = formSnapshot(editForm); // 打开时刻取样：Esc/遮罩脏确认与 beforeunload 比对基线
         openModal(editOverlay, { initialFocus: pathInput, labelledBy: 'edit-title', isDirty: editFormDirty, onClose: resetEditorFields });
     }
 
-    async function applyEndpointForm(idx, pathInput, aliasSel, protoSel, stripCb, rmSel, mraInput, dbSel, credBearer, credKey, peakCtl) {
+    async function applyEndpointForm(idx, pathInput, aliasSel, protoSel, stripCb, rmSel, mraInput, dbSel, credBearer, credKey, peakCtl, disabledCb) {
         var path = pathInput.value.trim();
         if (!path) return formFail('path 不能为空');
         if (path.charAt(0) !== '/') return formFail('path 需以 / 开头');
@@ -3191,6 +3200,7 @@ try {
                 stripPathPrefix: stripCb.checked,
                 inboundBearer: credOut.inboundBearer,
                 inboundApiKey: credOut.inboundApiKey,
+                disabled: disabledCb.checked,
             });
             if (idx >= 0) {
                 working[idx] = aliasObj;
@@ -3227,6 +3237,7 @@ try {
             peak: peakVal,
             inboundBearer: credOut.inboundBearer,
             inboundApiKey: credOut.inboundApiKey,
+            disabled: disabledCb.checked,
             mappings: idx >= 0 ? working[idx].mappings : [],
         });
         if (idx >= 0) {
@@ -3293,6 +3304,12 @@ try {
         tpSel.value = isNull(m.target_protocol) ? '' : m.target_protocol;
         editForm.appendChild(formRow('target_protocol（协议覆盖）', tpSel));
 
+        var disabledCb = document.createElement('input');
+        disabledCb.type = 'checkbox';
+        disabledCb.checked = mapIdx !== null && !!m.disabled;
+        disabledCb.setAttribute('aria-label', '映射 disabled');
+        editForm.appendChild(formRow('disabled（禁用该映射：解析时跳过，继续后续映射或兜底 default_backend）', disabledCb));
+
         var peakCtl = buildPeakEditor(mapIdx === null ? null : m.peak);
 
         editForm.appendChild(buildEditActions());
@@ -3308,7 +3325,7 @@ try {
             var pv = peakCtl.value();
             if (pv && pv.error) return formFail(pv.error);
             var tm = tmInput.value.trim();
-            var obj = normalizeMap({ pattern: pattern, target_backend: beSel.value || null, target_model: tm === '' ? null : tm, target_protocol: tpSel.value === '' ? null : tpSel.value, peak: pv });
+            var obj = normalizeMap({ pattern: pattern, target_backend: beSel.value || null, target_model: tm === '' ? null : tm, target_protocol: tpSel.value === '' ? null : tpSel.value, peak: pv, disabled: disabledCb.checked });
             if (mapIdx === null) working[epIdx].mappings.push(obj);
             else working[epIdx].mappings[mapIdx] = obj;
             closeEditor();
@@ -3401,6 +3418,7 @@ try {
                     path: ep.path,
                     alias_target: ep.alias_target,
                     stripPathPrefix: ep.stripPathPrefix,
+                    disabled: !!ep.disabled,
                 };
             } else {
                 sub = {
@@ -3412,6 +3430,7 @@ try {
                     maxRetryAfter: ep.maxRetryAfter,
                     default_backend: ep.default_backend,
                     peak: ep.peak, // null = 未绑定；{tz,windows} = 原样提交（服务端校验权威）
+                    disabled: !!ep.disabled,
                     mappings: ep.mappings.map(function (m) {
                         return {
                             pattern: m.pattern,
@@ -3419,6 +3438,7 @@ try {
                             target_model: m.target_model,
                             target_protocol: m.target_protocol,
                             peak: m.peak,
+                            disabled: !!m.disabled,
                         };
                     }),
                 };
