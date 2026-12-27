@@ -516,6 +516,21 @@ describe('peak 配置', () => {
             true,
             'mapping 层有 → true',
         );
+        assert.equal(
+            config.buildConfig({ BACKENDS: bk(), ENDPOINTS: JSON.stringify([{ path: '/e', default_backend: 'a', disabled: true, peak: PEAK }]) }).peakHasAny,
+            false,
+            '禁用端点的 peak 不生效 → false',
+        );
+        assert.equal(
+            config.buildConfig({ BACKENDS: bk(), ENDPOINTS: JSON.stringify([{ path: '/e', default_backend: 'a', disabled: true, mappings: [{ pattern: 'p', target_backend: 'a', peak: PEAK }] }]) }).peakHasAny,
+            false,
+            '禁用端点下的映射 peak 不生效 → false',
+        );
+        assert.equal(
+            config.buildConfig({ BACKENDS: bk(), ENDPOINTS: JSON.stringify([{ path: '/e', default_backend: 'a', mappings: [{ pattern: 'p', target_backend: 'a', disabled: true, peak: PEAK }] }]) }).peakHasAny,
+            false,
+            '禁用映射的 peak 不生效 → false',
+        );
         const overridden = config.buildConfig({ BACKENDS: bk(PEAK), BACKEND_PEAKS: '{}', ENDPOINTS: '[]' });
         assert.equal(overridden.peakHasAny, false, '仅剩被覆盖的 env peak（不生效）→ false');
     });

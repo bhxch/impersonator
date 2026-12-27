@@ -225,7 +225,8 @@ function buildConfig(env) {
             ? BACKEND_PROTOCOL_ALIASES[protocol]
             : protocol;
     });
-    // 端点禁用标记校验：disabled 只接受布尔（键缺席 = 启用，不物化默认）
+    // 端点禁用标记校验：disabled 只接受布尔（键缺席 = 启用，不物化默认）；
+    // 运行期各读取点一律按布尔真值判定（本处从严校验，不接受字符串 "true" 等）
     endpoints.forEach(ep => {
         if (ep.disabled !== undefined && typeof ep.disabled !== 'boolean') {
             throw new Error(`端点 [${ep.path}] disabled 须为布尔值`);
@@ -388,9 +389,10 @@ function buildConfig(env) {
     });
 
     // 任一层存在生效 _peak 即 true(T4-1):impersonator.js 闸门据此在无 peak 部署上短路,
-    // 非幂等请求零候选数组/闭包分配;peakOverriddenEnv 的被覆盖条目不生效,不计入。
+    // 非幂等请求零候选数组/闭包分配;peakOverriddenEnv 的被覆盖条目不生效,不计入;
+    // 禁用端点/映射不参与请求闸门,其 peak 同样不计入。
     const peakHasAny = Object.values(backends).some(b => b._peak)
-        || endpoints.some(ep => ep._peak || (ep.mappings || []).some(m => m._peak));
+        || endpoints.some(ep => !ep.disabled && (ep._peak || (ep.mappings || []).some(m => !m.disabled && m._peak)));
 
     return { listen, log, admin, capture, holidaySource, backends, endpoints, peakBackendSource, peakOverriddenEnv, peakHasAny };
 }
