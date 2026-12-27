@@ -204,6 +204,32 @@ function applyNewConfig(next) {
         .filter(([p, t]) => newPathSet.has(p) && newAliasTargets.get(p) !== t)
         .map(([p, t]) => `${p} ${t} -> ${newAliasTargets.has(p) ? newAliasTargets.get(p) : '(非别名)'}`);
     if (aliasChanged.length) console.log(`[${new Date().toISOString()}] 别名指向变更: ${aliasChanged.join(', ')}`);
+    // 禁用状态变更审计：两端都存在的端点按 path 比较；映射按 (pattern, 出现次序) 配对
+    const disabledLabel = (v) => (v ? '禁用' : '启用');
+    const oldEpByPath = new Map(config.endpoints.map(ep => [ep.path, ep]));
+    const disabledChanges = [];
+    for (const ep of next.endpoints) {
+        const prev = oldEpByPath.get(ep.path);
+        if (!prev) continue;
+        if (!!prev.disabled !== !!ep.disabled) {
+            disabledChanges.push(`端点 ${ep.path} ${disabledLabel(prev.disabled)}->${disabledLabel(ep.disabled)}`);
+        }
+        if (!Array.isArray(prev.mappings) || !Array.isArray(ep.mappings)) continue;
+        const oldByPattern = new Map();
+        for (const m of prev.mappings) {
+            if (!oldByPattern.has(m.pattern)) oldByPattern.set(m.pattern, []);
+            oldByPattern.get(m.pattern).push(m);
+        }
+        const newCounts = new Map();
+        for (const m of ep.mappings) {
+            const nth = newCounts.get(m.pattern) || 0;
+            newCounts.set(m.pattern, nth + 1);
+            const pm = (oldByPattern.get(m.pattern) || [])[nth];
+            if (!pm || !!pm.disabled === !!m.disabled) continue;
+            disabledChanges.push(`映射 ${ep.path} :: ${m.pattern} ${disabledLabel(pm.disabled)}->${disabledLabel(m.disabled)}`);
+        }
+    }
+    if (disabledChanges.length) console.log(`[${new Date().toISOString()}] 禁用状态变更: ${disabledChanges.join(', ')}`);
     const prevHolidayRaw = config.holidaySource.raw; // 换源比对基准:须在赋值前捕获旧快照 raw
     config = next; // 单次赋值原子替换;在途请求持旧快照跑完,新请求用新配置
     revCounter++; // 新配置代数生效;上面的失败路径不经过此处,rev 保持不变

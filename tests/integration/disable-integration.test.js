@@ -65,6 +65,13 @@ describe('端点与映射禁用', () => {
         body: body === undefined ? undefined : JSON.stringify(body),
     });
 
+    const cfgJson = async () => (await adminFetch('GET', '/_admin/api/config')).json();
+    const reload = async () => {
+        const r = await adminFetch('POST', '/_admin/api/endpoints/reload');
+        assert.equal(r.status, 200);
+        await r.text();
+    };
+
     const post = (p, model, headers = {}) => fetch(svc.baseUrl + p, {
         method: 'POST',
         headers: { 'content-type': 'application/json', ...headers },
@@ -188,5 +195,110 @@ describe('端点与映射禁用', () => {
         });
         assert.equal(ex.status, 404);
         assert.deepEqual(await ex.json(), { error: '未找到该绑定的高峰配置' });
+    });
+
+    it('reload API：文件改 disabled 即时生效并审计日志；非法类型 500 保旧', async () => {
+        try {
+            writeEndpoints(initialEndpoints().map(ep => ep.path === '/on' ? { ...ep, disabled: true } : ep));
+            await reload();
+            await h.waitFor(() => {
+                if (!svc.stdout().includes('禁用状态变更: 端点 /on 启用->禁用')) throw new Error('尚无端点禁用审计日志');
+            }, 5000, '端点禁用审计日志');
+            const off = await post('/on/v1/chat/completions', 'm');
+            assert.equal(off.status, 404);
+            assert.deepEqual(await off.json(), { error: 'Endpoint disabled' });
+
+            writeEndpoints(initialEndpoints().map(ep => ep.path === '/on'
+                ? { ...ep, mappings: ep.mappings.map(m => m.pattern === '^m-1' ? { ...m, disabled: false } : m) } : ep));
+            await reload();
+            await h.waitFor(() => {
+                if (!svc.stdout().includes('映射 /on :: ^m-1 禁用->启用')) throw new Error('尚无映射启用审计日志');
+            }, 5000, '映射启用审计日志');
+            const enabled = await post('/on/v1/chat/completions', 'm-1-hit');
+            assert.equal(enabled.status, 200);
+            await enabled.text();
+            assert.equal(JSON.parse(lastUpstream().body).model, 'first', '启用后的映射生效');
+
+            writeEndpoints(initialEndpoints().map(ep => ep.path === '/on' ? { ...ep, disabled: 'yes' } : ep));
+            const bad = await adminFetch('POST', '/_admin/api/endpoints/reload');
+            assert.equal(bad.status, 500);
+            assert.match((await bad.json()).error, /端点 \[\/on\] disabled 须为布尔值/);
+            const still = await post('/on/v1/chat/completions', 'm');
+            assert.equal(still.status, 200, 'reload 失败保旧配置');
+            await still.text();
+        } finally {
+            writeEndpoints(initialEndpoints());
+            await reload();
+        }
+    });
+
+    it('SIGHUP：文件改 disabled 即时生效', async () => {
+        try {
+            writeEndpoints(initialEndpoints().map(ep => ep.path === '/on' ? { ...ep, disabled: true } : ep));
+            process.kill(svc.child.pid, 'SIGHUP');
+            await h.waitFor(async () => {
+                const r = await post('/on/v1/chat/completions', 'm');
+                await r.text();
+                if (r.status !== 404) throw new Error('status ' + r.status);
+            }, 5000, 'SIGHUP 禁用生效');
+        } finally {
+            writeEndpoints(initialEndpoints());
+            process.kill(svc.child.pid, 'SIGHUP');
+            await h.waitFor(async () => {
+                const r = await post('/on/v1/chat/completions', 'm');
+                await r.text();
+                if (r.status !== 200) throw new Error('status ' + r.status);
+            }, 5000, 'SIGHUP 恢复');
+        }
+    });
+
+    it('PUT 保存链：disabled 落盘、回显、生效并可逆', async () => {
+        try {
+            const cfg = await cfgJson();
+            const eps = initialEndpoints().map(ep => ep.path === '/on' ? { ...ep, disabled: true } : ep);
+            const put = await adminFetch('PUT', '/_admin/api/endpoints', { rev: cfg.rev, endpoints: eps, backendPeaks: {} });
+            assert.equal(put.status, 200);
+            await put.text();
+            const cfg2 = await cfgJson();
+            const on = cfg2.endpoints.find(e => e.path === '/on');
+            assert.equal(on.disabled, true);
+            assert.equal(on.mappings.find(m => m.pattern === '^gone$').disabled, true);
+            const file = JSON.parse(fs.readFileSync(epFile, 'utf8'));
+            assert.equal(file.endpoints.find(e => e.path === '/on').disabled, true, '落盘保留 disabled');
+            const off = await post('/on/v1/chat/completions', 'm');
+            assert.equal(off.status, 404);
+            await off.text();
+        } finally {
+            const cfg = await cfgJson();
+            const put = await adminFetch('PUT', '/_admin/api/endpoints', {
+                rev: cfg.rev, endpoints: initialEndpoints(), backendPeaks: {},
+            });
+            assert.equal(put.status, 200);
+            await put.text();
+        }
+    });
+
+    it('禁用带 peak 的端点后：绑定消失且既有赦免被 liveKeys 清理，重新启用不恢复', async () => {
+        const key = peakMod.bindingKey('endpoint', '/peak-live');
+        const until = Date.now() + 60000;
+        const ex = await adminFetch('POST', '/_admin/api/peak/exempt', { level: 'endpoint', key, mode: 'until', until });
+        assert.equal(ex.status, 200);
+        await ex.text();
+        assert.ok((await cfgJson()).peak.bindings.find(b => b.key === key).exemptUntil > 0);
+        try {
+            writeEndpoints(initialEndpoints().map(ep => ep.path === '/peak-live' ? { ...ep, disabled: true } : ep));
+            await reload();
+            const cfgOff = await cfgJson(); // GET config 触发 liveKeys 惰性清理
+            assert.ok(!cfgOff.peak.bindings.some(b => b.key === key), '禁用后绑定不列出');
+            writeEndpoints(initialEndpoints());
+            await reload();
+            const cfgOn = await cfgJson();
+            const back = cfgOn.peak.bindings.find(b => b.key === key);
+            assert.ok(back, '重新启用后绑定恢复');
+            assert.equal(back.exemptUntil, 0, '禁用期间赦免已被清理，不自动恢复');
+        } finally {
+            writeEndpoints(initialEndpoints());
+            await reload();
+        }
     });
 });
