@@ -14,7 +14,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 - 一台机器上不同会话可同时使用不同映射，互不干扰，无需来回切换配置
 - 模型映射与协议转换（Anthropic↔OpenAI Chat / Anthropic↔OpenAI Responses）均在网关侧完成，客户端无感
 - 端点级 `responseModel` 选项可控制响应中的模型名透传上游真实名（默认）还是回写客户端请求名，直连与协议转换均支持
-- 端点别名（`alias_target`）让多个入口共享同一份端点配置、运行时可切换指向；映射级 `target_protocol` 可为单个映射覆盖协议转换目标
+- 端点别名（`alias_target`）让多个入口共享同一份端点配置、运行时可切换指向；映射级 `target_protocol` 可为单个映射覆盖协议转换目标；端点与映射可加 `disabled` 临时停用
 - 内嵌管理控制台 `/_admin`：脱敏查看后端/端点配置，Playground 预览模型映射解析，可选口令保护；可选 sudo 模式解锁网页端点编辑与定时抓包，另有日志与请求流实时视图，以及落盘抓包结果的归档浏览
 
 端点与映射的具体配置见 `impersonator.env.example`，多会话多端点的使用实践见
@@ -60,12 +60,29 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 
 端点配置加 `alias_target`（值 = 目标端点 path，全等匹配）即成为别名端点——它是**薄指针**，不复制配置：命中别名的请求在运行期解析到目标端点，除入口 path、入站鉴权与观测字段外，行为与直连目标端点完全一致。目标必须是非别名端点，禁止别名链与环（指向自身同样拒绝）；引用完整性在配置期校验，失败会拒绝启动/重载并保留旧配置；别名 path 与其它端点 path 呈前缀重叠时仅告警（路由按数组顺序首中，靠前者优先）。
 
-- **可配字段**：仅 `path`、`alias_target`、`stripPathPrefix`、`inboundBearer`、`inboundApiKey`。其余行为字段（`protocol`、`mappings`、`default_backend`、`responseModel`、`peak`、`maxRetryAfter`）全部继承目标端点；别名上声明其**实质覆盖值会被配置校验拒载**，等价缺省值（如 `protocol: "passthrough"`、`mappings: []`、`default_backend`/`peak`/`maxRetryAfter` 缺省或为 null、`responseModel: "upstream"`）放行（兼容管理页往返序列化）
+- **可配字段**：仅 `path`、`alias_target`、`stripPathPrefix`、`inboundBearer`、`inboundApiKey`、`disabled`。其余行为字段（`protocol`、`mappings`、`default_backend`、`responseModel`、`peak`、`maxRetryAfter`）全部继承目标端点；别名上声明其**实质覆盖值会被配置校验拒载**，等价缺省值（如 `protocol: "passthrough"`、`mappings: []`、`default_backend`/`peak`/`maxRetryAfter` 缺省或为 null、`responseModel: "upstream"`）放行（兼容管理页往返序列化）
 - **行为继承**：protocol 模式、mappings、default_backend、responseModel、peak 与 maxRetryAfter 均取目标端点；**路径剥离按别名自身 path** 与 `stripPathPrefix` 执行（默认 false）。别名与映射级协议覆盖（`target_protocol`）可叠加：经别名访问与直连目标端点行为一致
 - **入站鉴权自治**：别名的 `inboundBearer` / `inboundApiKey` 独立于目标端点，未配置即免鉴权（按 path 命中，任何能访问服务的人均可敲）。⚠️ 安全提示：对外暴露时请给别名配置入站凭据，或确保其仅内网可达；切换目标端点不会改变别名自身的入站钥匙
 - **共享高峰窗口**：别名不另开高峰窗口池——经别名访问命中的端点级与映射级 peak 绑定键均取**目标端点 path**，与直连目标共享同一窗口（赦免互通）
 - **运行时改指向**：① 手改 `ENDPOINTS_FILE` 后 `systemctl reload impersonator`（SIGHUP）或调 `POST /_admin/api/endpoints/reload`（需 sudo 提权）；② 管理页端点列表中别名卡片的下拉「切换别名目标端点」→ 点工具栏「保存」（走现有 PUT 保存链）。两种方式均对后续请求立即生效
 - **观测**：日志的 `入口:` 字段与抓包 `endpoint` 标签均取**别名（入口）path**（记录客户端实际敲的门）；日志的 Token 是否记录取决于入口端点是否配置入站凭据（未配置才记 Token，与目标端点无关）；抓包记录另带 `resolvedAliasTarget`（目标端点 path，直连为 `null`）；抓包大 body 页的 `X-Capture-Endpoint-Protocol` 取目标端点协议
+
+## 端点与映射禁用（disabled）
+
+端点对象与映射对象均可加可选布尔字段 `disabled`（缺省或 `false` = 启用；非布尔值配置校验拒载）：
+
+- **禁用端点**：请求命中该端点（含经别名命中且目标端点禁用）返回 404 `{"error":"Endpoint disabled"}`，**不向后匹配其他端点**、不转发上游。入站凭据判定先于禁用判定（凭据不符沿用现状：401 或继续匹配后续端点）。
+- **禁用映射**：解析时跳过该映射，继续尝试后续映射；全部不中则回退端点 `default_backend`，模型名保持原样。全部映射禁用等价于无 mappings（passthrough 快路径）；禁用映射的映射级 peak 不参与高峰判定。
+- **别名**：别名自身可禁用；目标端点禁用时经别名访问同样 404。`disabled` 属别名可配字段。
+- **高峰**：禁用端点/映射不列入高峰绑定面板，对其 `once` 赦免返回 404；既有赦免记录随配置轮询惰性清理（含 `until` 预授），重新启用不自动恢复。
+- **重载与审计**：写在 `ENDPOINTS` 或 `ENDPOINTS_FILE` 中，SIGHUP、`POST /_admin/api/endpoints/reload`、管理页保存三条路径均生效并输出 `禁用状态变更` 审计日志；非法取值使整份配置被拒（reload 保旧）。
+- **管理页**：禁用卡片/映射行显示 `已禁用` 徽标（别名目标禁用显示 `目标端点已禁用`）并置灰；编辑模式卡片/映射行操作区提供「禁用/启用」切换、端点/映射编辑器有 `disabled` 复选框（改完点「保存」生效）；Playground 端点下拉对有效禁用项标注 `（已禁用）`，解析返回「端点已禁用」。
+
+```json
+{ "path": "/api", "disabled": true, "mappings": [
+  { "pattern": "^legacy-.*$", "target_model": "new-model", "disabled": true }
+] }
+```
 
 ## 管理页面
 
@@ -91,8 +108,8 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 配置 `SUDO_PASSWORD`（独立于查看用的 `ADMIN_PASSWORD`，建议取不同值）后，管理页面解锁写能力；未配置则维持只读，所有写接口一律 403：
 
 - **提权**：写操作前需输入 sudo 口令提权（`POST /_admin/api/sudo`），会话 15 分钟（HttpOnly Cookie，独立于登录会话），过期重新提权；提权失败与登录共享同一套 IP 限流。`ADMIN_PASSWORD` 未配置（页面开放）时写接口同样被 sudo 口令挡住——写权限有且只有这一把钥匙
-- **端点网页编辑**：新增/编辑端点与映射、按 pattern / target_model 查找替换与批量改目标后端的批量操作；端点卡片可折叠（按 path 记忆），端点与映射行可拖拽排序（鼠标拖动手柄，触屏长按后拖动；顺序写入保存链，↑/↓ 按钮保留）；保存经完整校验（凭据含掩码形态值、重复 path、坏正则、引用缺失均 400 拒绝）后 0660 原子写 `ENDPOINTS_FILE` 并热重载，全程审计日志；乐观锁（rev）防并发覆盖，过期提交返回 409 并附最新 rev；别名端点卡片带「别名 → 目标 path」徽标与「切换别名目标端点」下拉（改完点「保存」生效），新建/编辑端点模态可选 `alias_target`（留空 = 普通端点），映射编辑器带「协议覆盖」下拉（跟随后端 / openai / openai-responses / anthropic）；保存校验同时覆盖别名可配字段与引用完整性
-- **重载配置**：工具栏「重载配置」按钮（`POST /_admin/api/endpoints/reload`）仅重读 `ENDPOINTS_FILE` 并热重载，env 层维持原认知（systemd 等托管启动下进程 env 已固化，不必也不应重读 env 文件层）——agent/脚本直接修改配置 JSON 后调它即可免 SIGHUP 生效；重载前全量校验（JSON 语法 → 配置规则），失败保旧并返回首个具体错误，页面有未保存更改时先确认丢弃
+- **端点网页编辑**：新增/编辑端点与映射、按 pattern / target_model 查找替换与批量改目标后端的批量操作；端点卡片可折叠（按 path 记忆），端点与映射行可拖拽排序（鼠标拖动手柄，触屏长按后拖动；顺序写入保存链，↑/↓ 按钮保留）；保存经完整校验（凭据含掩码形态值、重复 path、坏正则、引用缺失均 400 拒绝）后 0660 原子写 `ENDPOINTS_FILE` 并热重载，全程审计日志；乐观锁（rev）防并发覆盖，过期提交返回 409 并附最新 rev；别名端点卡片带「别名 → 目标 path」徽标与「切换别名目标端点」下拉（改完点「保存」生效），新建/编辑端点模态可选 `alias_target`（留空 = 普通端点），映射编辑器带「协议覆盖」下拉（跟随后端 / openai / openai-responses / anthropic）；保存校验同时覆盖别名可配字段与引用完整性；端点卡片与映射行支持 `disabled` 禁用/启用切换（显示「已禁用」/「目标端点已禁用」徽标并置灰，编辑器有 `disabled` 复选框；改完点「保存」生效）
+- **重载配置**：工具栏「重载配置」按钮（`POST /_admin/api/endpoints/reload`）仅重读 `ENDPOINTS_FILE` 并热重载，env 层维持原认知（systemd 等托管启动下进程 env 已固化，不必也不应重读 env 文件层）——agent/脚本直接修改配置 JSON 后调它即可免 SIGHUP 生效；重载前全量校验（JSON 语法 → 配置规则），失败保旧并返回首个具体错误，页面有未保存更改时先确认丢弃；重载同步页面禁用状态，禁用变化输出 `禁用状态变更` 审计日志
 - **抓包开关**：见下方[抓包](#抓包)章节
 
 **`ENDPOINTS_FILE` 建议与 `ENV_FILE` 同用**：两种配置形态均支持热重载——`ENDPOINTS_FILE` 经 systemd `Environment=`（进程 env）配置而 `ENV_FILE` 未设时，SIGHUP 与网页保存同样正常重读配置；仍推荐同用，把全部配置统一纳入文件分层（第一文件敏感 key + 可写端点文件）管理。注意 `ENV_FILE` 有值但列表内文件全部不可读时，重载维持降级（仅刷新管理页面，不重读配置，对齐 nginx 防部分残缺语义）。
@@ -261,6 +278,7 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 | `tests/integration/proxy-responses-integration.test.js` | openai-responses 后端协议转换端到端集成测试（走 mock 上游：非流式/流式全链 / 错误体 / 出口形态 / Chat 回归） |
 | `tests/integration/mapping-protocol-override-integration.test.js` | 映射级 target_protocol 覆盖与 target_backend 回退集成测试（走 mock 上游） |
 | `tests/integration/alias-integration.test.js` | 端点别名委托集成测试（鉴权 / 剥离 / 映射 / 高峰共享 / 改指向 / 抓包） |
+| `tests/integration/disable-integration.test.js` | 端点与映射禁用集成测试（路由拒答 / 映射跳过 / reload 与 PUT / 高峰绑定与赦免清理） |
 | `tests/integration/admin-api-integration.test.js` | 管理 API 契约面集成测试（逐路由 × 鉴权分级 × 参数校验矩阵） |
 | `tests/integration/capture-api-integration.test.js` | 抓包与归档 API 契约面集成测试（筛选 / 分页 / 路径穿越 / 协议信号头） |
 | `tests/integration/peak-api-integration.test.js` | 高峰闸门与赦免契约面集成测试（三层绑定 / 赦免 / 撤销 / bindings 呈现） |
