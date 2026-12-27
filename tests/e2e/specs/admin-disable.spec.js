@@ -100,3 +100,86 @@ test('编辑器 disabled 复选框：新建端点/映射落盘往返，改其他
     expect(ep.mappings[0].disabled).toBe(true);
     expect(ep.mappings[0].target_model).toBe('kept-model');
 });
+
+test('卡片徽标与快捷切换：端点/映射禁用状态可切换并保存生效', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const card = cardOf(page, '/e2e-disable');
+    await expect(card.locator('.ep-head-left')).toContainText('已禁用');
+    const row = card.locator('.mappings-table tbody tr', { hasText: '^e2e-off-' });
+    await expect(row).toContainText('已禁用');
+
+    await card.locator('button[aria-label="启用端点 /e2e-disable"]').click();
+    await expect(card.locator('.ep-head-left')).not.toContainText('已禁用');
+    await row.locator('button[aria-label="启用映射 ^e2e-off-"]').click();
+    await expect(row).not.toContainText('已禁用');
+    await page.locator('#ep-save').click();
+    await expect(page.locator('#save-ok')).toContainText('已保存', { timeout: 15_000 });
+    let cfg = await (await page.request.get('/_admin/api/config')).json();
+    let ep = cfg.endpoints.find(e => e.path === '/e2e-disable');
+    expect(ep.disabled).toBe(false);
+    expect(ep.mappings[0].disabled).toBe(false);
+    const ok = await page.request.post('/e2e-disable/v1/chat/completions', { data: { model: 'e2e-off-x' } });
+    expect(ok.status()).toBe(200);
+
+    await card.locator('button[aria-label="禁用端点 /e2e-disable"]').click();
+    await page.locator('#ep-save').click();
+    await expect(page.locator('#save-ok')).toContainText('已保存', { timeout: 15_000 });
+    await expect(card.locator('.ep-head-left')).toContainText('已禁用');
+    const off = await page.request.post('/e2e-disable/v1/chat/completions', { data: { model: 'x' } });
+    expect(off.status()).toBe(404);
+    expect(await off.json()).toEqual({ error: 'Endpoint disabled' });
+});
+
+test('重载配置：外部修改 disabled 后页面与请求同步', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    const card = cardOf(page, '/e2e-disable');
+    const original = fs.readFileSync(creds.endpointsFile, 'utf8');
+    try {
+        const obj = JSON.parse(original);
+        const list = Array.isArray(obj) ? obj : obj.endpoints;
+        const ep = list.find(e => e.path === '/e2e-disable');
+        ep.disabled = false;
+        fs.writeFileSync(creds.endpointsFile, JSON.stringify(obj, null, 2));
+        await page.locator('#ep-reload').click();
+        await expect(card.locator('.ep-head-left')).not.toContainText('已禁用', { timeout: 15_000 });
+        const r1 = await page.request.post('/e2e-disable/v1/chat/completions', { data: { model: 'x' } });
+        expect(r1.status()).toBe(200);
+        ep.disabled = true;
+        fs.writeFileSync(creds.endpointsFile, JSON.stringify(obj, null, 2));
+        await page.locator('#ep-reload').click();
+        await expect(card.locator('.ep-head-left')).toContainText('已禁用', { timeout: 15_000 });
+        const r2 = await page.request.post('/e2e-disable/v1/chat/completions', { data: { model: 'x' } });
+        expect(r2.status()).toBe(404);
+    } finally {
+        fs.writeFileSync(creds.endpointsFile, original);
+        await page.locator('#ep-reload').click();
+        await expect(page.locator('#save-ok')).toContainText('配置已重载', { timeout: 15_000 });
+    }
+});
+
+test('别名目标禁用显示与 Playground 禁用标注/错误', async ({ page }) => {
+    await loginAndSudo(page, creds);
+    await page.locator('#ep-add').click();
+    await page.locator('#edit-form input[placeholder="/api/v1"]').fill('/e2e-disable-alias');
+    await page.locator('#edit-form .form-row', { hasText: 'alias_target' }).locator('select').selectOption('/e2e-disable');
+    await page.locator('#edit-form button[type=submit]').click();
+    await expect(page.locator('#edit-overlay')).not.toBeVisible();
+    await page.locator('#ep-save').click();
+    await expect(page.locator('#save-ok')).toContainText('已保存', { timeout: 15_000 });
+
+    const aliasCard = cardOf(page, '/e2e-disable-alias');
+    await expect(aliasCard.locator('.ep-head-left')).toContainText('目标端点已禁用');
+    await expect(aliasCard.locator('button[aria-label="禁用端点 /e2e-disable-alias"]')).toBeVisible();
+    const r = await page.request.post('/e2e-disable-alias/v1/chat/completions', { data: { model: 'x' } });
+    expect(r.status()).toBe(404);
+    expect(await r.json()).toEqual({ error: 'Endpoint disabled' });
+
+    await page.locator('#btn-playground').click();
+    await expect(page.locator('#playground-modal')).toBeVisible();
+    await expect(page.locator('#pg-endpoint option[value="/e2e-disable"]')).toContainText('（已禁用）');
+    await expect(page.locator('#pg-endpoint option[value="/e2e-disable-alias"]')).toContainText('（已禁用）');
+    await page.locator('#pg-endpoint').selectOption('/e2e-disable');
+    await page.locator('#pg-model').fill('x');
+    await page.locator('#pg-resolve').click();
+    await expect(page.locator('#pg-error')).toContainText('端点已禁用');
+});

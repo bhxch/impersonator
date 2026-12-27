@@ -189,6 +189,7 @@ button {
 button:disabled { opacity: 0.6; cursor: default; }
 /* 端点卡片 */
 .endpoint-card { margin-bottom: 14px; }
+.endpoint-card.item-disabled, .mappings-table tr.item-disabled { opacity: .65; }
 .endpoint-path { margin: 0 0 10px; font-size: 17px; font-weight: 600; }
 .badge-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
 .inbound-row {
@@ -1074,7 +1075,10 @@ try {
         var tbody = document.createElement('tbody');
         mappings.forEach(function (m) {
             var tr = document.createElement('tr');
-            tr.appendChild(el('td', 'mono cell-wrap', m.pattern));
+            if (m.disabled) tr.classList.add('item-disabled');
+            var patTd = el('td', 'mono cell-wrap', m.pattern);
+            if (m.disabled) patTd.appendChild(badge('已禁用', 'badge-warn'));
+            tr.appendChild(patTd);
             tr.appendChild(el('td', 'mono', isNull(m.target_backend) ? '-' : m.target_backend));
             var modelTd = el('td', 'cell-wrap');
             if (isNull(m.target_model)) {
@@ -1115,6 +1119,9 @@ try {
             var body = el('div', 'ep-body');
             headLeft.appendChild(foldBtnFor(ep.path, body, !!ft));
             headLeft.appendChild(el('h3', 'endpoint-path mono', ep.path));
+            if (ep.disabled) headLeft.appendChild(badge('已禁用', 'badge-warn'));
+            else if (aliasTargetDisabled(ep, list)) headLeft.appendChild(badge('目标端点已禁用', 'badge-warn'));
+            if (epEffectiveDisabled(ep, list)) card.classList.add('item-disabled');
             head.appendChild(headLeft);
             card.appendChild(head);
             card.appendChild(body);
@@ -1224,11 +1231,20 @@ try {
             dragHandle.setAttribute('aria-label', '拖拽排序端点 ' + ep.path);
             headLeft.appendChild(dragHandle);
             headLeft.appendChild(el('h3', 'endpoint-path mono', ep.path));
+            if (ep.disabled) headLeft.appendChild(badge('已禁用', 'badge-warn'));
+            else if (aliasTargetDisabled(ep, list)) headLeft.appendChild(badge('目标端点已禁用', 'badge-warn'));
+            if (epEffectiveDisabled(ep, list)) card.classList.add('item-disabled');
             head.appendChild(headLeft);
             var acts = el('div', 'ep-actions');
             acts.appendChild(actionBtn('↑', '上移该端点（顺序敏感，首中生效）', i === 0, function () { moveEndpoint(i, -1); }, '上移该端点'));
             acts.appendChild(actionBtn('↓', '下移该端点', i === list.length - 1, function () { moveEndpoint(i, 1); }, '下移该端点'));
             acts.appendChild(actionBtn('编辑', '编辑端点', false, function () { openEndpointEditor(i); }));
+            acts.appendChild(actionBtn(ep.disabled ? '启用' : '禁用',
+                !ep.disabled && aliasTargetDisabled(ep, list)
+                    ? '切换本端点自身禁用状态（别名目标端点当前已禁用，需在目标端点卡片启用）'
+                    : (ep.disabled ? '启用该端点' : '禁用该端点（请求返回 404 Endpoint disabled，不向后匹配其他端点）'),
+                false, function () { working[i].disabled = !working[i].disabled; rerender(); },
+                (ep.disabled ? '启用' : '禁用') + '端点 ' + ep.path));
             acts.appendChild(actionBtn('复制', '复制端点（凭据三态“保持不变”将继承被复制源现值）', false, function () { copyEndpoint(i); }));
             acts.appendChild(actionBtn('删除', '删除端点', false, function () { deleteEndpoint(i); }));
             head.appendChild(acts);
@@ -1348,6 +1364,7 @@ try {
         rows.forEach(function (m, mi) {
             var tr = document.createElement('tr');
             tr.setAttribute('data-map-idx', mi); // 拖拽提交按 DOM 序映射回映射下标（须为纯数字：enableDragReorder 用 Number 取）
+            if (m.disabled) tr.classList.add('item-disabled');
             if (rowMatches(m, ft)) tr.classList.add('row-match');
             var tdDrag = el('td', 'cell-drag');
             var rowHandle = el('span', 'drag-handle' + (ft ? ' drag-disabled' : ''), '⠿');
@@ -1370,6 +1387,7 @@ try {
             tr.appendChild(tdSel);
             var patTd = el('td', 'mono cell-wrap', m.pattern);
             try { new RegExp(m.pattern); } catch (e) { patTd.appendChild(el('span', 'regex-flag', '正则无效')); }
+            if (m.disabled) patTd.appendChild(badge('已禁用', 'badge-warn'));
             tr.appendChild(patTd);
             tr.appendChild(el('td', 'mono', isNull(m.target_backend) ? '-' : m.target_backend));
             var modelTd = el('td', 'cell-wrap');
@@ -1382,6 +1400,10 @@ try {
             tr.appendChild(el('td', 'mono', isNull(m.target_protocol) ? '-' : m.target_protocol));
             var opsTd = el('td', 'cell-ops');
             opsTd.appendChild(actionBtn('编辑', '编辑映射', false, function () { openMappingEditor(i, mi); }));
+            opsTd.appendChild(actionBtn(m.disabled ? '启用' : '禁用',
+                m.disabled ? '启用该映射' : '禁用该映射（解析时跳过，继续后续映射或兜底 default_backend）',
+                false, function () { working[i].mappings[mi].disabled = !working[i].mappings[mi].disabled; rerender(); },
+                (m.disabled ? '启用' : '禁用') + '映射 ' + m.pattern));
             opsTd.appendChild(actionBtn('删除', '删除映射', false, function () { deleteMapping(i, mi); }));
             opsTd.appendChild(actionBtn('↑', '上移该映射（首中语义靠前优先）', mi === 0, function () { moveMapping(i, mi, -1); }, '上移该映射'));
             opsTd.appendChild(actionBtn('↓', '下移该映射', mi === rows.length - 1, function () { moveMapping(i, mi, 1); }, '下移该映射'));
@@ -1401,11 +1423,14 @@ try {
         (Array.isArray(endpoints) ? endpoints : []).forEach(function (ep) {
             var opt = document.createElement('option');
             opt.value = ep.path;
+            var label;
             if (isAliasEp(ep)) {
-                opt.textContent = ep.path + '（别名 → ' + ep.alias_target + '）';
+                label = ep.path + '（别名 → ' + ep.alias_target + '）';
             } else {
-                opt.textContent = ep.path + '（' + (ep.protocol || 'openai') + '）';
+                label = ep.path + '（' + (ep.protocol || 'openai') + '）';
             }
+            if (epEffectiveDisabled(ep, endpoints)) label += '（已禁用）';
+            opt.textContent = label;
             pgEndpoint.appendChild(opt);
         });
     }
@@ -1508,7 +1533,10 @@ try {
             });
             if (res.status === 401) { setError(pgError, '会话已过期，请刷新页面重新登录'); return; }
             if (res.status === 400) { setError(pgError, '入参错误', res.data); return; }
-            if (res.status === 404) { setError(pgError, '端点不存在', res.data); return; }
+            if (res.status === 404) {
+                setError(pgError, res.data && res.data.error === 'ENDPOINT_DISABLED' ? '端点已禁用' : '端点不存在', res.data);
+                return;
+            }
             if (res.status !== 200 || !res.data || res.data.error) {
                 setError(pgError, '解析失败（HTTP ' + res.status + '）', res.data);
                 return;
@@ -2192,6 +2220,19 @@ try {
     // 别名端点判定（薄指针：alias_target 非空字符串）：管理页卡片/编辑器/序列化共用唯一出处
     function isAliasEp(e) {
         return !!e && typeof e.alias_target === 'string' && e.alias_target !== '';
+    }
+
+    function aliasTargetDisabled(ep, list) {
+        if (!isAliasEp(ep)) return false;
+        var arr = Array.isArray(list) ? list : (working || []);
+        for (var k = 0; k < arr.length; k++) {
+            if (arr[k].path === ep.alias_target) return !!arr[k].disabled;
+        }
+        return false;
+    }
+
+    function epEffectiveDisabled(ep, list) {
+        return !!ep.disabled || aliasTargetDisabled(ep, list);
     }
 
     // 端点白名单整形（固定键序）；working 中凭据字段只存三类值：服务端掩码（=保持不变）、
