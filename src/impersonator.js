@@ -1416,6 +1416,12 @@ const server = http.createServer(async (req, res) => {
         return;
     }
 
+    if (entryEndpoint.disabled === true) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Endpoint disabled' }));
+        return;
+    }
+
     // 别名(薄指针):行为字段(protocol 模式/mappings/default_backend/responseModel/peak/maxRetryAfter)
     // 取目标端点;入口端点贡献 path/stripPathPrefix/入站鉴权与观测标签
     let endpoint = entryEndpoint;
@@ -1431,6 +1437,11 @@ const server = http.createServer(async (req, res) => {
         endpoint = aliasTarget;
         resolvedAliasTarget = aliasTarget.path;
     }
+    if (endpoint.disabled === true) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Endpoint disabled' }));
+        return;
+    }
 
     // [C] 请求体三档：快路径（不读 body，字节透传）/ 档2（只取 model，原字节转发）/
     // 档3（改写或转换）。needsBody = JSON POST 且网关确需看 body（映射/取 model/协议转换）；
@@ -1441,7 +1452,7 @@ const server = http.createServer(async (req, res) => {
     let requestedModel = req.headers['x-model-id'] || req.headers['x-model-name'];
     let detectedModel = requestedModel;
     const isJsonPost = req.method === 'POST' && (req.headers['content-type'] || '').includes('application/json');
-    const hasMappings = Array.isArray(endpoint.mappings) && endpoint.mappings.length > 0;
+    const hasMappings = Array.isArray(endpoint.mappings) && endpoint.mappings.some(m => !m.disabled);
     const defaultBackendCfg = Object.hasOwn(cfg.backends, endpoint.default_backend) ? cfg.backends[endpoint.default_backend] : undefined;
     // 映射盲:带 target_protocol 映射的端点必有 mappings -> needsBody 恒真
     const defaultConverts = converter.conversionTarget(endpoint, defaultBackendCfg) !== null;

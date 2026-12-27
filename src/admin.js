@@ -141,6 +141,7 @@ function verifySudo(token, password) {
 function resolveMapping(endpoint, modelName) {
     if (!endpoint.mappings || !modelName) return null;
     for (const m of endpoint.mappings) {
+        if (m.disabled) continue;
         if (m.regex.test(modelName)) return m;
     }
     return null;

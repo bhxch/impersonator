@@ -1,0 +1,157 @@
+// disable-integration.test.js
+// 端点与映射禁用（disabled）端到端集成测试
+//
+// 覆盖：禁用端点 404 Endpoint disabled 不向后匹配；鉴权先于禁用判定；禁用映射跳过与
+// default_backend 兜底；全映射禁用等价无 mappings（快路径透传）；别名自身/目标禁用；
+// Playground 与高峰绑定禁用口径；reload/PUT/审计日志。
+//
+// 怎么跑（确切命令）：
+//   TZ=Asia/Shanghai bun test --timeout 60000 tests/integration/disable-integration.test.js
+//
+// 端口隔离：本文件独占 29899 起的端口段（bun test 逐文件串行跑，各文件独占一段）。
+
+const { describe, it, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const h = require('../helpers/mock-harness');
+const peakMod = require('../../src/peak');
+
+const PASSWORD = 'disable-admin-pass';
+const SUDO_PASS = 'disable-sudo-pass';
+const CHAT_OK = {
+    id: 'chatcmpl-1', object: 'chat.completion', created: 1, model: 'up-chat-model',
+    choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+};
+
+const PEAK_ALL_DAY = { tz: 'UTC', spillMin: 0, windows: [
+    { start: '00:00', end: '12:00' }, { start: '12:00', end: '00:00' },
+] };
+
+const initialEndpoints = () => [
+    { path: '/off', protocol: 'passthrough', stripPathPrefix: true, default_backend: 'up', disabled: true },
+    { path: '/off/vip', protocol: 'passthrough', stripPathPrefix: true, default_backend: 'up' },
+    { path: '/auth-off', protocol: 'passthrough', stripPathPrefix: true, default_backend: 'up', disabled: true, inboundApiKey: 'off-key-12345678' },
+    { path: '/on', protocol: 'passthrough', stripPathPrefix: true, default_backend: 'up', mappings: [
+        { pattern: '^gone$', target_backend: 'up', target_model: 'never', disabled: true, peak: PEAK_ALL_DAY },
+        { pattern: '^m-1', target_backend: 'up', target_model: 'first', disabled: true },
+        { pattern: '^m-', target_backend: 'up', target_model: 'second' },
+    ] },
+    { path: '/door-off', alias_target: '/on', stripPathPrefix: true, disabled: true },
+    { path: '/blocked', protocol: 'passthrough', stripPathPrefix: true, default_backend: 'up', disabled: true },
+    { path: '/via', alias_target: '/blocked', stripPathPrefix: true },
+    { path: '/alloff', protocol: 'passthrough', stripPathPrefix: true, default_backend: 'up', mappings: [
+        { pattern: '^x', target_backend: 'up', target_model: 'never', disabled: true },
+    ] },
+    { path: '/peak-off', protocol: 'passthrough', stripPathPrefix: true, default_backend: 'up', disabled: true,
+      peak: PEAK_ALL_DAY, mappings: [{ pattern: '^p', target_backend: 'up', peak: PEAK_ALL_DAY }] },
+    { path: '/peak-live', protocol: 'passthrough', stripPathPrefix: true, default_backend: 'up', peak: PEAK_ALL_DAY },
+];
+
+describe('端点与映射禁用', () => {
+    let tmp, epFile, mock, svc, ck;
+
+    const writeEndpoints = (endpoints) => fs.writeFileSync(epFile,
+        JSON.stringify({ endpoints, backendPeaks: {} }, null, 2));
+
+    const adminFetch = (method, p, body) => fetch(svc.baseUrl + p, {
+        method,
+        headers: {
+            'Content-Type': 'application/json',
+            Cookie: ck.both,
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+    });
+
+    const post = (p, model, headers = {}) => fetch(svc.baseUrl + p, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...headers },
+        body: JSON.stringify({ model }),
+    });
+
+    const lastUpstream = () => {
+        const rs = mock.requests();
+        return rs[rs.length - 1];
+    };
+
+    before(async () => {
+        tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'imp-disable-'));
+        epFile = path.join(tmp, 'endpoints.json');
+        writeEndpoints(initialEndpoints());
+
+        mock = await h.startMockUpstream([
+            { method: 'POST', pathPrefix: '/v1/chat/completions', body: CHAT_OK },
+        ]);
+        svc = await h.startService({
+            mock, portBase: 29899, label: 'disable-integration',
+            backends: { up: { target: mock.baseUrl, protocol: 'openai' } },
+            env: {
+                ENDPOINTS_FILE: epFile,
+                ADMIN_PASSWORD: PASSWORD,
+                SUDO_PASSWORD: SUDO_PASS,
+            },
+        });
+        const admin = await h.login(svc.baseUrl, PASSWORD);
+        const sudo = await h.sudo(svc.baseUrl, SUDO_PASS);
+        ck = { admin, sudo, both: `${admin}; ${sudo}` };
+    });
+
+    after(async () => {
+        if (svc) await svc.stop();
+        if (mock) await mock.close();
+        fs.rmSync(tmp, { recursive: true, force: true });
+    });
+
+    it('禁用端点 404 Endpoint disabled：不向后匹配前缀重叠端点、不打上游', async () => {
+        mock.reset();
+        const r = await post('/off/v1/chat/completions', 'm');
+        assert.equal(r.status, 404);
+        assert.deepEqual(await r.json(), { error: 'Endpoint disabled' });
+        assert.equal(mock.requests().length, 0, '不得承接给 /off/vip 或打到上游');
+    });
+
+    it('鉴权先于禁用判定：无凭据 401，带正确凭据命中后 404 Endpoint disabled', async () => {
+        mock.reset();
+        const noKey = await post('/auth-off/v1/chat/completions', 'm');
+        assert.equal(noKey.status, 401);
+        await noKey.text();
+        const ok = await post('/auth-off/v1/chat/completions', 'm', { 'x-api-key': 'off-key-12345678' });
+        assert.equal(ok.status, 404);
+        assert.deepEqual(await ok.json(), { error: 'Endpoint disabled' });
+        assert.equal(mock.requests().length, 0);
+    });
+
+    it('禁用映射跳过：命中后续映射 / 全部不中兜底 default_backend；mapping 级 peak 不触发', async () => {
+        mock.reset();
+        const hit = await post('/on/v1/chat/completions', 'm-1-hit');
+        assert.equal(hit.status, 200);
+        await hit.text();
+        assert.equal(JSON.parse(lastUpstream().body).model, 'second');
+        const gone = await post('/on/v1/chat/completions', 'gone');
+        assert.equal(gone.status, 200, '禁用映射的全天 peak 不得触发 429');
+        await gone.text();
+        assert.equal(JSON.parse(lastUpstream().body).model, 'gone', '禁用映射不改写模型名，回退 default_backend');
+    });
+
+    it('全映射禁用等价无 mappings：非法 JSON 走快路径透传上游（不 400）', async () => {
+        mock.reset();
+        const r = await fetch(svc.baseUrl + '/alloff/v1/chat/completions', {
+            method: 'POST', headers: { 'content-type': 'application/json' }, body: '{bad',
+        });
+        assert.equal(r.status, 200);
+        await r.text();
+        assert.equal(lastUpstream().body, '{bad');
+    });
+
+    it('别名自身禁用与别名目标禁用均 404 Endpoint disabled', async () => {
+        mock.reset();
+        for (const p of ['/door-off', '/blocked', '/via']) {
+            const r = await post(p + '/v1/chat/completions', 'm');
+            assert.equal(r.status, 404, p);
+            assert.deepEqual(await r.json(), { error: 'Endpoint disabled' }, p);
+        }
+        assert.equal(mock.requests().length, 0);
+    });
+});

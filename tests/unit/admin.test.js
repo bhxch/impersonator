@@ -215,6 +215,18 @@ describe('buildSanitizedConfig', () => {
     });
 });
 
+describe('resolveMapping', () => {
+    it('跳过 disabled 映射，继续命中后续启用映射；无启用命中返回 null', () => {
+        const ep = { mappings: [
+            { pattern: '^m-', disabled: true, regex: /^m-/ },
+            { pattern: 'm', target_model: 'second', regex: /m/ },
+            { pattern: '^gone$', disabled: true, regex: /^gone$/ },
+        ] };
+        assert.equal(admin.resolveMapping(ep, 'm-1').target_model, 'second');
+        assert.equal(admin.resolveMapping(ep, 'gone'), null);
+    });
+});
+
 describe('resolvePlayground', () => {
     const BACKENDS = {
         'glm-b': { target: 'https://newapi.example.com', protocol: 'openai' },
