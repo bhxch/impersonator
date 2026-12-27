@@ -12,7 +12,7 @@ const cardOf = (page, p) => page.locator('#endpoints-list .endpoint-card')
 
 test.describe.configure({ mode: 'serial' });
 
-// 清理兜底：移除本 spec 自建、path 以 /e2e-disable 开头的端点，避免污染后续 spec。
+// 清理兜底：移除本 spec 自建、path 以 /e2e-dis 开头的端点，避免污染后续 spec。
 test.afterAll(async () => {
     try {
         const base = `http://127.0.0.1:${creds.listenPort}`;
@@ -35,7 +35,7 @@ test.afterAll(async () => {
         if (cr.status !== 200) throw new Error('config HTTP ' + cr.status);
         const cfg = await cr.json();
         const eps = Array.isArray(cfg.endpoints) ? cfg.endpoints : [];
-        const remaining = eps.filter(e => !String(e.path).startsWith('/e2e-disable'));
+        const remaining = eps.filter(e => !String(e.path).startsWith('/e2e-dis'));
         if (remaining.length === eps.length) return;
         const put = await fetch(`${base}/_admin/api/endpoints`, {
             method: 'PUT',
@@ -160,26 +160,47 @@ test('重载配置：外部修改 disabled 后页面与请求同步', async ({ p
 test('别名目标禁用显示与 Playground 禁用标注/错误', async ({ page }) => {
     await loginAndSudo(page, creds);
     await page.locator('#ep-add').click();
-    await page.locator('#edit-form input[placeholder="/api/v1"]').fill('/e2e-disable-alias');
+    await page.locator('#edit-form input[placeholder="/api/v1"]').fill('/e2e-dis-alias');
     await page.locator('#edit-form .form-row', { hasText: 'alias_target' }).locator('select').selectOption('/e2e-disable');
     await page.locator('#edit-form button[type=submit]').click();
     await expect(page.locator('#edit-overlay')).not.toBeVisible();
     await page.locator('#ep-save').click();
     await expect(page.locator('#save-ok')).toContainText('已保存', { timeout: 15_000 });
 
-    const aliasCard = cardOf(page, '/e2e-disable-alias');
+    const aliasCard = cardOf(page, '/e2e-dis-alias');
     await expect(aliasCard.locator('.ep-head-left')).toContainText('目标端点已禁用');
-    await expect(aliasCard.locator('button[aria-label="禁用端点 /e2e-disable-alias"]')).toBeVisible();
-    const r = await page.request.post('/e2e-disable-alias/v1/chat/completions', { data: { model: 'x' } });
+    await expect(aliasCard.locator('button[aria-label="禁用端点 /e2e-dis-alias"]')).toBeVisible();
+    const r = await page.request.post('/e2e-dis-alias/v1/chat/completions', { data: { model: 'x' } });
     expect(r.status()).toBe(404);
     expect(await r.json()).toEqual({ error: 'Endpoint disabled' });
 
     await page.locator('#btn-playground').click();
     await expect(page.locator('#playground-modal')).toBeVisible();
     await expect(page.locator('#pg-endpoint option[value="/e2e-disable"]')).toContainText('（已禁用）');
-    await expect(page.locator('#pg-endpoint option[value="/e2e-disable-alias"]')).toContainText('（已禁用）');
+    await expect(page.locator('#pg-endpoint option[value="/e2e-dis-alias"]')).toContainText('（已禁用）');
     await page.locator('#pg-endpoint').selectOption('/e2e-disable');
     await page.locator('#pg-model').fill('x');
     await page.locator('#pg-resolve').click();
     await expect(page.locator('#pg-error')).toContainText('端点已禁用');
+
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#playground-modal')).not.toBeVisible();
+
+    // 别名自身 disabled 经管理页 PUT 保存链落盘：目标启用后别名仍因自身禁用 404，徽标取自身「已禁用」
+    await aliasCard.locator('button[aria-label="禁用端点 /e2e-dis-alias"]').click();
+    await page.locator('#ep-save').click();
+    await expect(page.locator('#save-ok')).toContainText('已保存', { timeout: 15_000 });
+    let cfg = await (await page.request.get('/_admin/api/config')).json();
+    expect(cfg.endpoints.find(e => e.path === '/e2e-dis-alias').disabled).toBe(true);
+    await cardOf(page, '/e2e-disable').locator('button[aria-label="启用端点 /e2e-disable"]').click();
+    await page.locator('#ep-save').click();
+    await expect(page.locator('#save-ok')).toContainText('已保存', { timeout: 15_000 });
+    cfg = await (await page.request.get('/_admin/api/config')).json();
+    expect(cfg.endpoints.find(e => e.path === '/e2e-disable').disabled).toBe(false);
+    expect(cfg.endpoints.find(e => e.path === '/e2e-dis-alias').disabled).toBe(true);
+    await expect(aliasCard.locator('.ep-head-left')).toContainText('已禁用');
+    await expect(aliasCard.locator('.ep-head-left')).not.toContainText('目标端点已禁用');
+    const r2 = await page.request.post('/e2e-dis-alias/v1/chat/completions', { data: { model: 'x' } });
+    expect(r2.status()).toBe(404);
+    expect(await r2.json()).toEqual({ error: 'Endpoint disabled' });
 });
