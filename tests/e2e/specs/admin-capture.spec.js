@@ -381,7 +381,7 @@ test('抓包页详情:四侧 body 段(含客户端响应体 clientResponseBody)'
 
     // /mock/anthropic 是 anthropic-compat 端点：客户端发 Anthropic 形态、上游收 OpenAI 形态
     // → 响应被转换 → 客户端侧字节单独记录（clientResponseBody）
-    await api.post(`${PROXY}/mock/anthropic`, {
+    await api.post(`${PROXY}/mock/anthropic/v1/messages`, {
         headers: { authorization: 'Bearer inbound-e2e-token', 'content-type': 'application/json' },
         data: { model: 'claude-fourth-side', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] },
     });

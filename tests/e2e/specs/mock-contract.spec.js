@@ -162,7 +162,7 @@ test('协议转换部署:客户端 Anthropic 形态 ↔ 上游 OpenAI 形态(路
     const finalModel = (await page.locator('#pg-final-model').textContent()).trim();
 
     // 客户端发 Anthropic 形态
-    const res = await api.post(`${PROXY}/mock/anthropic/messages`, {
+    const res = await api.post(`${PROXY}/mock/anthropic/v1/messages`, {
         headers: { 'x-api-key': 'contract-anthropic-key', 'content-type': 'application/json' },
         data: {
             model: 'claude-anthropic-case',
@@ -175,7 +175,7 @@ test('协议转换部署:客户端 Anthropic 形态 ↔ 上游 OpenAI 形态(路
     // 上游实收从 mock /__requests 核对:转换端点会把 echo 响应也转成 Anthropic message,
     // 客户端侧拿不到原始 echo 对象
     // 路径改写:Anthropic 的 /messages → OpenAI 的 /chat/completions
-    const hit = await lastUpstream('/mock/anthropic/chat/completions');
+    const hit = await lastUpstream('/mock/anthropic/v1/chat/completions');
     expect(hit, '上游须收到改写后的 OpenAI 路径').toBeTruthy();
     // 上游收到的是 OpenAI 形态
     const upstreamBody = JSON.parse(hit.body);

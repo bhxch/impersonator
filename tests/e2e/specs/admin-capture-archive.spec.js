@@ -466,7 +466,7 @@ test('body 段三档 tab：结构化 / JSON / 原文', async ({ page }) => {
         system: '你是助手',
         messages: [{ role: 'user', content: [{ type: 'text', text: '你好' }] }],
     };
-    const flushed = await seedOneRecord(page, '/mock/anthropic', body);
+    const flushed = await seedOneRecord(page, '/mock/anthropic/v1/messages', body);
 
     const reqSec = await openArchiveSec(page, flushed.name, '请求体 requestBody');
 
@@ -715,7 +715,7 @@ test('大 body 独立页:超 64MB 二次确认(取消不加载正文 / 确认照
 // families.js 对未知族是"内部处理"的，但对畸形正文仍可能抛——IR 的 notices 覆盖不到这一路。
 test('族解析器抛错:结构化档给明确告警(不空白、不吞异常)', async ({ page }) => {
     await loginAndSudo(page, creds);
-    const flushed = await seedOneRecord(page, '/mock/anthropic', {
+    const flushed = await seedOneRecord(page, '/mock/anthropic/v1/messages', {
         model: 'claude-parse-boom', max_tokens: 64, system: 's',
         messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
     });
@@ -826,7 +826,7 @@ test('块数护栏溢出:提示带"在新页面查看"入口(指向该记录的�
 test('大 body 页:权威协议信号定族(典型 Anthropic 请求体无需手动选)', async ({ page }) => {
     await loginAndSudo(page, creds);
     // anthropic-compat 端点 + 典型 Anthropic 请求体（无 system/tools/thinking）
-    const flushed = await seedOneRecord(page, '/mock/anthropic', {
+    const flushed = await seedOneRecord(page, '/mock/anthropic/v1/messages', {
         model: 'claude-nosignal', max_tokens: 64,
         messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
     });

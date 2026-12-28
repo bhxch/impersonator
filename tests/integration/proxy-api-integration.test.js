@@ -361,7 +361,7 @@ describe('出站请求头构造(hop-by-hop 剥离 / Host / 凭据大小写保真
         const direct = headerMap(lastUp().rawHeaders);
         assert.equal(direct['accept-encoding'], 'gzip, deflate', '直连端点应原样保留 accept-encoding');
 
-        await request(svc.baseUrl, '/hc/v1/x', { headers: { 'accept-encoding': 'gzip, deflate' } });
+        await request(svc.baseUrl, '/hc/v1/messages', { headers: { 'accept-encoding': 'gzip, deflate' } });
         const conv = headerMap(lastUp().rawHeaders);
         assert.equal(conv['accept-encoding'], undefined, '协议转换端点应删除 accept-encoding(正文需重新序列化)');
     });
@@ -790,7 +790,7 @@ describe('协议转换接线(转换后 Content-Length / 上游错误转 Anthropi
     });
 
     it('上游返回 >=400 → 响应转成 Anthropic 错误格式,状态码保持上游值', async () => {
-        const r = await request(svc.baseUrl, '/cv/err', {
+        const r = await request(svc.baseUrl, '/cv/err/messages', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ model: 'claude-x', max_tokens: 10, messages: [] }),
@@ -801,7 +801,7 @@ describe('协议转换接线(转换后 Content-Length / 上游错误转 Anthropi
     });
 
     it('上游返回非 JSON 正文 → 客户端逐字节收到上游原文(不 500、不空体)', async () => {
-        const r = await request(svc.baseUrl, '/cv/text', {
+        const r = await request(svc.baseUrl, '/cv/text/messages', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ model: 'claude-x', max_tokens: 10, messages: [] }),

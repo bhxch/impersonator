@@ -40,6 +40,8 @@ AI 模型代理网关，支持多后端、多端点、模型映射和 Anthropic�
 - `openai-responses`（配置别名 `responses`）：Anthropic Messages ↔ OpenAI Responses，路径 `/messages` → `/responses`
 - `anthropic`：Anthropic 原生透传，不转换
 
+协议转换仅对 Anthropic Messages 路径生效：请求路径以 `/messages` 结尾（`/messages`、`/v1/messages` 或带端点前缀的对应路径）以及 `/messages/count_tokens`。同一端点上的其他路径（如 OpenAI Chat 的 `/v1/chat/completions`）按 OpenAI 形态原样透传——请求体、响应与凭据头都不改写。
+
 映射级 `target_protocol` 可取值 `openai` / `openai-responses`（输入简写 `responses` 自动归一）/ `anthropic`，非法值配置校验拒载，缺省 = 跟随后端 `protocol`；只影响命中该映射的请求。取 `anthropic` 时该映射不转换、原样直传（路径不改写、转换头不清理），与「anthropic-compat 端点 + anthropic 后端」行为一致。该覆盖仅在端点 `anthropic-compat` 时生效——`passthrough` 端点仍零转换。
 
 映射缺 `target_backend` 时现回退到端点 `default_backend`（此前这类配置合法但运行期必 502）；两者皆空时仍 502 `Backend not configured`。回退对全部缺 `target_backend` 的映射生效（不限于带 `target_protocol` 的映射），Playground 同口径。

@@ -31,7 +31,7 @@ const INBOUND_BEARER = 'inbound-bearer-integ-1234567890';
 // → 缓冲出口收集未完成场景），2s 后销毁收尾---
 const upstreamRecords = [];
 const echoServer = http.createServer((req, res) => {
-    if (req.url.endsWith('/sse')) {
+    if (req.url.endsWith('/sse') || req.url.startsWith('/sse/')) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
         const chunks = [
             { id: 'chatcmpl-sse', object: 'chat.completion.chunk', created: 1, model: 'echo', pad: 'x'.repeat(600),
@@ -50,7 +50,7 @@ const echoServer = http.createServer((req, res) => {
         }, 120);
         return;
     }
-    if (req.url.endsWith('/hang')) {
+    if (req.url.endsWith('/hang') || req.url.startsWith('/hang/')) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.write('{"partial":');
         const t = setTimeout(() => res.destroy(), 2000);
@@ -1346,8 +1346,8 @@ describe('抓包路由与热路径', () => {
         assert.equal(rOn.status, 200);
         await (await fetch(`${capUrl}/_admin/api/capture/stream`, { headers: { Cookie: capAdmin } })).json(); // 惰性窗口
 
-        // anthropic 端点 + stream:true + messages 数组 → 转换 SSE 路径(上游 echo /sse)
-        const r = await fetch(`${capUrl}/glm/sse`, {
+        // anthropic 端点 + stream:true + messages 数组 → 转换 SSE 路径(上游 echo /sse/chat/completions)
+        const r = await fetch(`${capUrl}/glm/sse/messages`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${INBOUND_BEARER}` },
             body: JSON.stringify({ model: 'm1', stream: true, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] }),
@@ -1365,8 +1365,8 @@ describe('抓包路由与热路径', () => {
         const file = capFile(2);
         await untilStable(file);
         const recs = (await readZst(file)).split('\n').filter(Boolean).map(l => JSON.parse(l));
-        const rec = recs.find(x => x.path === '/glm/sse');
-        assert.ok(rec, '应存在 /glm/sse 转换 SSE 记录');
+        const rec = recs.find(x => x.path === '/glm/sse/messages');
+        assert.ok(rec, '应存在 /glm/sse/messages 转换 SSE 记录');
         assert.equal(rec.protocolConverted, true);
         assert.equal(rec.stream, true);
         assert.ok(rec.requestBody.includes('"stream":true'), 'requestBody 应为收到的原始 anthropic 报文');
@@ -1380,10 +1380,10 @@ describe('抓包路由与热路径', () => {
         assert.equal(rOn.status, 200);
         await (await fetch(`${capUrl}/_admin/api/capture/stream`, { headers: { Cookie: capAdmin } })).json();
 
-        // /glm/hang:上游挂起响应;转换 JSON 缓冲出口在缓冲期不发响应头,客户端在途即中止 →
+        // /glm/hang/messages:上游挂起响应;转换 JSON 缓冲出口在缓冲期不发响应头,客户端在途即中止 →
         // 兜底 res close 组装(不能等响应头:缓冲出口在 'end' 前不给客户端任何字节)
         const ac = new AbortController();
-        const p = fetch(`${capUrl}/glm/hang`, {
+        const p = fetch(`${capUrl}/glm/hang/messages`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${INBOUND_BEARER}` },
             body: JSON.stringify({ model: 'hang-probe', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] }),

@@ -214,6 +214,26 @@ describe('代理转发主链路 · 协议转换端到端(客户端 Anthropic ⇄
         })), 'Content-Length 不应等于原始 Anthropic 正文长度');
     });
 
+    it('OpenAI Chat 路径(/chat/completions)打 anthropic-compat 端点:不触发转换,请求与响应原样透传', async () => {
+        const beforeCount = mockJson.requests().length;
+        const rawBody = '{"model":"gpt-x",  "messages":[{"role":"user","content":"hi"}]}';
+
+        const res = await fetch(`${svc.baseUrl}/ai/v1/chat/completions`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'bearer client-tok-A' },
+            body: rawBody,
+        });
+        const text = await res.text();
+
+        assert.equal(res.status, 200);
+        assert.equal(text, JSON.stringify(OPENAI_JSON), 'OpenAI Chat 响应应原样返回,不被转成 Anthropic message');
+        const reqs = mockJson.requests();
+        assert.equal(reqs.length, beforeCount + 1, '应转发一次到上游');
+        const up = reqs[reqs.length - 1];
+        assert.equal(up.path, '/v1/chat/completions', '路径原样转发,不改写');
+        assert.equal(up.body, rawBody, '请求体原样透传,不做 Anthropic→OpenAI 转换');
+    });
+
     it('count_tokens:转换端点本地估算响应,不转发上游(不再 404)', async () => {
         const beforeCount = mockJson.requests().length;
         const body = {
@@ -648,9 +668,9 @@ describe('代理转发主链路 · 上游响应语义(透传/钳制/剥离/错�
 
     before(async () => {
         mock = await h.startMockUpstream([
-            { method: 'POST', path: '/v1/rl', status: 429, headers: Object.assign({ 'retry-after': '999', 'x-keep': 'keep-me' }, STRIP_HEADERS), body: { error: { message: 'rate limited', type: 'rate_limit_error' } } },
-            { method: 'POST', path: '/v1/err', status: 500, body: { error: { message: 'boom', type: 'server_error' } } },
-            { method: 'POST', path: '/v1/text', status: 200, headers: { 'Content-Type': 'text/plain' }, body: 'not json at all' },
+            { method: 'POST', pathPrefix: '/v1/rl', status: 429, headers: Object.assign({ 'retry-after': '999', 'x-keep': 'keep-me' }, STRIP_HEADERS), body: { error: { message: 'rate limited', type: 'rate_limit_error' } } },
+            { method: 'POST', pathPrefix: '/v1/err', status: 500, body: { error: { message: 'boom', type: 'server_error' } } },
+            { method: 'POST', pathPrefix: '/v1/text', status: 200, headers: { 'Content-Type': 'text/plain' }, body: 'not json at all' },
             { method: 'POST', path: '/v1/ok', status: 200, body: { id: 'x', model: 'upstream-model', choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } } },
             { method: 'POST', path: '/v1/raw', status: 200, body: RAW_BODY },
         ]);
@@ -710,21 +730,21 @@ describe('代理转发主链路 · 上游响应语义(透传/钳制/剥离/错�
     });
 
     it('协议转换下上游 500 → Anthropic 错误格式,状态码保持上游值', async () => {
-        const res = await post('/conv/v1/err');
+        const res = await post('/conv/v1/err/messages');
         assert.equal(res.status, 500, '状态码保持上游值');
         // 上游 type='server_error' 不在 Anthropic 合法类型集 → 按 HTTP 500 归一为 api_error(§6)
         assert.deepEqual(await res.json(), { type: 'error', error: { type: 'api_error', message: 'boom' } });
     });
 
     it('协议转换下上游 429 → 状态码与 Retry-After 都在,正文转 Anthropic 错误格式', async () => {
-        const res = await post('/conv/v1/rl');
+        const res = await post('/conv/v1/rl/messages');
         assert.equal(res.status, 429);
         assert.equal(res.headers.get('retry-after'), '999');
         assert.deepEqual(await res.json(), { type: 'error', error: { type: 'rate_limit_error', message: 'rate limited' } });
     });
 
     it('协议转换下上游返回非 JSON 正文 → 客户端收到上游原文(不 500、不空体)', async () => {
-        const res = await post('/conv/v1/text');
+        const res = await post('/conv/v1/text/messages');
         assert.equal(res.status, 200);
         assert.equal(await res.text(), 'not json at all');
     });
@@ -841,7 +861,7 @@ describe('代理转发主链路 · 路径拼装与出站请求细节', () => {
         assert.equal(rec.headers['accept-encoding'], 'gzip, deflate', '直连场景保留客户端 Accept-Encoding');
 
         await rawRequest(svc.port, {
-            urlPath: '/conv/v1/x',
+            urlPath: '/conv/v1/messages',
             headers: { 'content-type': 'application/json', 'content-length': '2', 'accept-encoding': 'gzip, deflate' },
             body: '{}',
         });

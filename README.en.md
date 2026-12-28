@@ -39,6 +39,8 @@ When an endpoint uses `anthropic-compat`, the gateway picks the conversion targe
 - `openai-responses` (config alias `responses`): Anthropic Messages ↔ OpenAI Responses; path `/messages` → `/responses`
 - `anthropic`: native Anthropic passthrough, no conversion
 
+Protocol conversion only applies to Anthropic Messages paths: request paths ending in `/messages` (`/messages`, `/v1/messages`, or the same with an endpoint prefix) and `/messages/count_tokens`. Other paths on the same endpoint (for example the OpenAI Chat path `/v1/chat/completions`) pass through as OpenAI form untouched — request body, response, and credential headers are all left as-is.
+
 Mapping-level `target_protocol` accepts `openai` / `openai-responses` (input shorthand `responses` is normalized automatically) / `anthropic`; invalid values are rejected by config validation, and when absent the backend `protocol` applies. It only affects requests hitting that mapping. `anthropic` means no conversion for that mapping — native passthrough (path not rewritten, conversion headers not stripped), matching the "anthropic-compat endpoint + anthropic backend" behavior. This override only takes effect on `anthropic-compat` endpoints — `passthrough` endpoints still do zero conversion.
 
 When a mapping omits `target_backend`, it now falls back to the endpoint's `default_backend` (previously such config was valid but always returned 502 at runtime); when both are empty the gateway still returns 502 `Backend not configured`. The fallback applies to every mapping without `target_backend` (not only those with `target_protocol`), and Playground follows the same rule.

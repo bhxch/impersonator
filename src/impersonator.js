@@ -1369,6 +1369,11 @@ const server = http.createServer(async (req, res) => {
     const logPrefix = `[${new Date().toISOString()}] [${req.socket.remoteAddress}]`;
     const url = new URL(req.url, `http://${req.headers.host}`);
     const pathname = url.pathname;
+    // 协议转换只对 Anthropic Messages 路径生效（端点前缀由入口端点自己剥离，这里看完整
+    // pathname）：/messages 或 /v1/messages（含 /messages/count_tokens）。其余路径（如 OpenAI
+    // Chat 的 /chat/completions、/v1/responses）按 OpenAI 形态原样透传，不转换请求或响应。
+    const isAnthropicMessagesPath = pathname.endsWith('/messages')
+        || pathname.endsWith('/messages/count_tokens');
 
     // [0] 管理页面分支：/_admin 前缀走只读配置页，不进入代理流程
     if (pathname === '/_admin' || pathname.startsWith('/_admin/')) {
@@ -1483,7 +1488,8 @@ const server = http.createServer(async (req, res) => {
     const hasMappings = Array.isArray(endpoint.mappings) && endpoint.mappings.some(m => !m.disabled);
     const defaultBackendCfg = Object.hasOwn(cfg.backends, endpoint.default_backend) ? cfg.backends[endpoint.default_backend] : undefined;
     // 映射盲:带 target_protocol 映射的端点必有 mappings -> needsBody 恒真
-    const defaultConverts = converter.conversionTarget(endpoint, defaultBackendCfg) !== null;
+    const defaultConverts = isAnthropicMessagesPath
+        && converter.conversionTarget(endpoint, defaultBackendCfg) !== null;
     const wantsModelFromBody = endpoint.responseModel === 'requested' && !requestedModel;
     const needsBody = isJsonPost && (hasMappings || wantsModelFromBody || defaultConverts);
     // mapping 作用域提升：仅 needsBody 解析成功时赋值，其余路径恒 null，
@@ -1639,7 +1645,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     // [C-2] 协议转换
-    convTarget = converter.conversionTarget(endpoint, backendConfig, mapping);
+    convTarget = isAnthropicMessagesPath
+        ? converter.conversionTarget(endpoint, backendConfig, mapping)
+        : null;
     needsConversion = convTarget !== null;
     const convCtx = needsConversion ? {} : null;
 
