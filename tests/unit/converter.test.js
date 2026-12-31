@@ -1095,6 +1095,52 @@ describe('estimateInputTokens', () => {
         assert.equal(estimateInputTokens(makePdf(3000000)), 1034);
     });
 
+    it('媒体块的 title/context 等附属文本按普通文本计,且不随 base64 长度变化', () => {
+        const img = (n) => ({
+            messages: [{ role: 'user', content: [
+                { type: 'image', title: '架构图', source: { type: 'base64', media_type: 'image/png', data: 'A'.repeat(n) } }
+            ] }]
+        });
+        assert.equal(estimateInputTokens(img(4)), 1039);
+        assert.equal(estimateInputTokens(img(500000)), 1039);
+        const doc = (n) => ({
+            messages: [{ role: 'user', content: [
+                { type: 'document', title: 'PDF 标题', context: '这是一段很长的中文文档说明',
+                    source: { type: 'base64', media_type: 'application/pdf', data: 'C'.repeat(n) } }
+            ] }]
+        });
+        assert.equal(estimateInputTokens(doc(4)), 1054);
+        assert.equal(estimateInputTokens(doc(3000000)), 1054);
+    });
+
+    it('全角标点按 CJK 加权,ASCII 混排按各自字符类计', () => {
+        const body = { messages: [{ role: 'user', content: 'hello，world。你好！' }] };
+        assert.equal(estimateInputTokens(body), 16);
+    });
+
+    it('tool_result 内嵌 document 计数且忽略 base64 长度', () => {
+        const make = (n) => ({
+            messages: [{ role: 'user', content: [{
+                type: 'tool_result', tool_use_id: 't1',
+                content: [
+                    { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'D'.repeat(n) } }
+                ]
+            }] }]
+        });
+        assert.equal(estimateInputTokens(make(4)), 1049);
+        assert.equal(estimateInputTokens(make(3000000)), 1049);
+    });
+
+    it('多个媒体块逐块累加,不遗漏不重复', () => {
+        const body = {
+            messages: [{ role: 'user', content: [
+                { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'A'.repeat(10) } },
+                { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'B'.repeat(10) } }
+            ] }]
+        };
+        assert.equal(estimateInputTokens(body), 2060);
+    });
+
     it('thinking.signature 与 redacted_thinking 加密数据不计,thinking 正文计入', () => {
         const make = (n) => ({
             messages: [{ role: 'assistant', content: [

@@ -295,6 +295,20 @@ function estimateTextTokens(str) {
     return cjk / EST_CJK_CHARS_PER_TOKEN + other / EST_OTHER_CHARS_PER_TOKEN;
 }
 
+// 媒体块记固定 token 后，保留 title/context 等附属文本字段按普通文本计；
+// 剔除 source（base64/url 数据）与 cache_control、type 等非文本元数据。
+// 无附属字段时返回 null，避免给 JSON 骨架多算字符。
+function collectMediaExtras(block, state) {
+    const out = {};
+    let hasExtras = false;
+    for (const [k, v] of Object.entries(block)) {
+        if (k === 'source' || k === 'cache_control' || k === 'type') continue;
+        out[k] = collectEstimate(v, state);
+        hasExtras = true;
+    }
+    return hasExtras ? out : null;
+}
+
 // 递归净化待估算结构：媒体块只记固定 token，不把 base64 带进 JSON；
 // thinking.signature 与 redacted_thinking 的密文不计。返回可安全 stringify 的结构。
 function collectEstimate(value, state) {
@@ -304,7 +318,7 @@ function collectEstimate(value, state) {
     const type = value.type;
     if (type === 'image' && isPlainObject(value.source)) {
         state.mediaTokens += EST_IMAGE_TOKENS;
-        return null;
+        return collectMediaExtras(value, state);
     }
     if (type === 'document' && isPlainObject(value.source)) {
         if (value.source.type === 'text' && typeof value.source.data === 'string') {
@@ -313,7 +327,7 @@ function collectEstimate(value, state) {
             return out;
         }
         state.mediaTokens += EST_DOCUMENT_TOKENS;
-        return null;
+        return collectMediaExtras(value, state);
     }
     if (type === 'redacted_thinking') return null;
     const out = {};
