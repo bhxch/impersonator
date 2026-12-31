@@ -1041,17 +1041,82 @@ describe('estimateInputTokens', () => {
             messages: [{ role: 'user', content: 'Hi' }],
             tools: [{ name: 'search', input_schema: { type: 'object' } }]
         };
-        const expected = Math.ceil(JSON.stringify([
-            body.system, body.messages, body.tools
-        ]).length / 4);
-        assert.equal(estimateInputTokens(body), expected);
+        assert.equal(estimateInputTokens(body), 30);
     });
 
     it('should handle body with only messages', () => {
         const body = { messages: [{ role: 'user', content: 'Hello world' }] };
-        const expected = Math.ceil(JSON.stringify([body.messages]).length / 4);
-        assert.equal(estimateInputTokens(body), expected);
-        assert.ok(expected > 0);
+        assert.equal(estimateInputTokens(body), 12);
+    });
+
+    it('图片块固定 1024 token,忽略 base64 长度', () => {
+        const make = (n) => ({
+            model: 'claude-x',
+            messages: [{ role: 'user', content: [
+                { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'A'.repeat(n) } }
+            ] }]
+        });
+        assert.equal(estimateInputTokens(make(4)), 1034);
+        assert.equal(estimateInputTokens(make(2000000)), 1034, 'base64 体积不得进入估算');
+    });
+
+    it('中文按 CJK 字符加权计数,不再低估约 4 倍', () => {
+        const body = { messages: [{ role: 'user', content: '你好世界'.repeat(25) }] };
+        assert.equal(estimateInputTokens(body), 93);
+        assert.ok(estimateInputTokens(body) > Math.ceil(JSON.stringify([body.messages]).length / 4));
+    });
+
+    it('tool_result 内嵌套的图片同样计数', () => {
+        const body = {
+            messages: [{ role: 'user', content: [{
+                type: 'tool_result', tool_use_id: 't1',
+                content: [
+                    { type: 'text', text: 'ok' },
+                    { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'B'.repeat(500000) } }
+                ]
+            }] }]
+        };
+        assert.equal(estimateInputTokens(body), 1057);
+    });
+
+    it('document:文本源按文本计,base64 源每块固定 1024 且忽略数据长度', () => {
+        const textDoc = {
+            messages: [{ role: 'user', content: [
+                { type: 'document', source: { type: 'text', media_type: 'text/plain', data: 'hello document' } }
+            ] }]
+        };
+        assert.equal(estimateInputTokens(textDoc), 35);
+        const makePdf = (n) => ({
+            messages: [{ role: 'user', content: [
+                { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'C'.repeat(n) } }
+            ] }]
+        });
+        assert.equal(estimateInputTokens(makePdf(4)), 1034);
+        assert.equal(estimateInputTokens(makePdf(3000000)), 1034);
+    });
+
+    it('thinking.signature 与 redacted_thinking 加密数据不计,thinking 正文计入', () => {
+        const make = (n) => ({
+            messages: [{ role: 'assistant', content: [
+                { type: 'thinking', thinking: 'let me think', signature: 'S'.repeat(n) },
+                { type: 'text', text: 'answer' }
+            ] }]
+        });
+        assert.equal(estimateInputTokens(make(4)), 32);
+        assert.equal(estimateInputTokens(make(100000)), 32);
+        const redacted = {
+            messages: [{ role: 'assistant', content: [
+                { type: 'redacted_thinking', data: 'R'.repeat(100000) }
+            ] }]
+        };
+        assert.ok(estimateInputTokens(redacted) < 20, 'redacted_thinking 加密数据不计入');
+    });
+
+    it('空/非法 body 返回 0 不抛异常', () => {
+        assert.equal(estimateInputTokens({}), 0);
+        assert.equal(estimateInputTokens(null), 0);
+        assert.equal(estimateInputTokens(undefined), 0);
+        assert.equal(estimateInputTokens('not-an-object'), 0);
     });
 });
 

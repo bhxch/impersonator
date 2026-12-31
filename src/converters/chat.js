@@ -277,16 +277,64 @@ function mapChatFinishReason(finishReason, hasToolUse) {
     return hasToolUse ? 'tool_use' : 'end_turn';
 }
 
+// 输入 token 估算：图片/非文本文档每块固定 token（取 DeepSeek 硬上限 1024，贴近
+// 主流 1k–2.5k/张量级）；文本按字符分类：CJK 约 1.2 字/token，其余约 3.6 字符/token。
+const EST_IMAGE_TOKENS = 1024;
+const EST_DOCUMENT_TOKENS = 1024;
+const EST_CJK_CHARS_PER_TOKEN = 1.2;
+const EST_OTHER_CHARS_PER_TOKEN = 3.6;
+const EST_CJK_RE = /[\u2E80-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF]/;
+
+function estimateTextTokens(str) {
+    let cjk = 0;
+    let other = 0;
+    for (const ch of str) {
+        if (EST_CJK_RE.test(ch)) cjk++;
+        else other++;
+    }
+    return cjk / EST_CJK_CHARS_PER_TOKEN + other / EST_OTHER_CHARS_PER_TOKEN;
+}
+
+// 递归净化待估算结构：媒体块只记固定 token，不把 base64 带进 JSON；
+// thinking.signature 与 redacted_thinking 的密文不计。返回可安全 stringify 的结构。
+function collectEstimate(value, state) {
+    if (typeof value === 'string') return value;
+    if (Array.isArray(value)) return value.map(v => collectEstimate(v, state));
+    if (!isPlainObject(value)) return value;
+    const type = value.type;
+    if (type === 'image' && isPlainObject(value.source)) {
+        state.mediaTokens += EST_IMAGE_TOKENS;
+        return null;
+    }
+    if (type === 'document' && isPlainObject(value.source)) {
+        if (value.source.type === 'text' && typeof value.source.data === 'string') {
+            const out = {};
+            for (const [k, v] of Object.entries(value)) out[k] = collectEstimate(v, state);
+            return out;
+        }
+        state.mediaTokens += EST_DOCUMENT_TOKENS;
+        return null;
+    }
+    if (type === 'redacted_thinking') return null;
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+        if (k === 'signature' && type === 'thinking') continue;
+        out[k] = collectEstimate(v, state);
+    }
+    return out;
+}
+
 /**
- * Rough estimate of input token count for an Anthropic request body.
- * Only a placeholder for message_start.usage.input_tokens in streaming — the
- * accurate value arrives later via stream_options.include_usage and is patched
- * into message_delta. Counts chars/4 over system + messages + tools.
+ * 估算 Anthropic 请求体的输入 token 数：message_start 占位与 count_tokens 共用。
+ * 结构化遍历 system/messages/tools，媒体块固定 token，文本按 CJK/非 CJK 加权。
  */
 function estimateInputTokens(anthropicBody) {
+    const state = { mediaTokens: 0 };
     const parts = [anthropicBody?.system, anthropicBody?.messages, anthropicBody?.tools]
-        .filter(p => p !== undefined && p !== null);
-    return Math.ceil(JSON.stringify(parts).length / 4);
+        .filter(p => p !== undefined && p !== null)
+        .map(p => collectEstimate(p, state));
+    if (parts.length === 0) return state.mediaTokens;
+    return Math.ceil(state.mediaTokens + estimateTextTokens(JSON.stringify(parts)));
 }
 
 /**
