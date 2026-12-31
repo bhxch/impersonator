@@ -255,6 +255,29 @@ describe('代理转发主链路 · 协议转换端到端(客户端 Anthropic ⇄
         assert.equal(mockJson.requests().length, beforeCount, '不应向上游转发 count_tokens 请求');
     });
 
+    it('count_tokens:base64 图片固定约 1024 token,不按 base64 长度虚高', async () => {
+        const beforeCount = mockJson.requests().length;
+        const body = {
+            model: 'claude-x',
+            messages: [{ role: 'user', content: [
+                { type: 'text', text: 'look' },
+                { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'A'.repeat(500000) } },
+            ] }],
+        };
+        const res = await fetch(`${svc.baseUrl}/ai/v1/messages/count_tokens`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+        });
+        assert.equal(res.status, 200);
+        const out = await res.json();
+        assert.equal(out.input_tokens, require('../../src/converter').estimateInputTokens(body),
+            'count_tokens 与 message_start 占位共用同一估算口径');
+        assert.ok(out.input_tokens >= 1024 && out.input_tokens < 1200,
+            `图片应固定约 1024 token,而非随 base64 增长: ${out.input_tokens}`);
+        assert.equal(mockJson.requests().length, beforeCount, '不应向上游转发 count_tokens 请求');
+    });
+
     it('流式全链:客户端收到 Anthropic 形态事件流,不含上游 OpenAI 原始 chunk', async () => {
         const beforeCount = mockSse.requests().length;
 
